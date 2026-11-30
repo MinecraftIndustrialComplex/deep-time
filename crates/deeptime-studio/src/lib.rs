@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Standalone worldbuilding atlas and interactive HTML5 3D globe bundle exporter.
-//! Zero Minecraft or `mic-native` dependencies.
+//! Standalone worldbuilding atlas, live HTTP/SSE planetary workbench server, and interactive
+//! HTML5 3D globe bundle exporter. Zero Minecraft or `mic-native` dependencies.
+
+pub mod render;
+pub mod server;
+
+pub use server::StudioServer;
 
 use deeptime_core::PlanetWorld;
 use deeptime_format::export::sample_color_ramp;

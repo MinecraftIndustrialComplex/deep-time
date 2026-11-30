@@ -3,8 +3,9 @@
 
 use deeptime_core::{Impulse, PlanetSpec, RayonExecutor, SimSession, normalize3};
 use deeptime_format::ExportOptions;
-use deeptime_studio::export_studio_bundle;
+use deeptime_studio::{StudioServer, export_studio_bundle};
 use std::env;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -202,8 +203,40 @@ fn main() {
                 out.display()
             );
         }
+        "watch" => {
+            let bind = parse_arg(&args[2..], "--bind").unwrap_or_else(|| "127.0.0.1".into());
+            let port: u16 = parse_arg(&args[2..], "--port")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8642);
+            let web_dir = parse_arg(&args[2..], "--web-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let local = PathBuf::from("crates/deeptime-studio/web");
+                    if local.exists() {
+                        local
+                    } else {
+                        PathBuf::from(concat!(
+                            env!("CARGO_MANIFEST_DIR"),
+                            "/../deeptime-studio/web"
+                        ))
+                    }
+                });
+            let addr: SocketAddr = format!("{bind}:{port}")
+                .parse()
+                .expect("invalid --bind/--port address");
+            let server = StudioServer::new(web_dir);
+            if !has_flag(&args[2..], "--empty") {
+                let spec = build_spec(&args[2..]);
+                let id = server.start_run(spec);
+                eprintln!("Queued initial planetary simulation run: {id}");
+            }
+            server.bind_and_serve(addr).expect("studio server failed");
+        }
         _ => {
             println!("Deep Time V2 CLI");
+            println!(
+                "  deeptime watch    --port 8642 --preset earthlike --seed 42 --res 32 --myr 500"
+            );
             println!(
                 "  deeptime run      --preset earthlike --seed 42 --res 32 --myr 500 --out target/planet"
             );

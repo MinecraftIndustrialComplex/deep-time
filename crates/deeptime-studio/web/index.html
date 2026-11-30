@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>Deep Time · V2 Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%230b1118' stroke='%23e8a25a' stroke-width='2'/%3E%3Cpath d='M5 18c5-3 9 2 13-1s6-4 9-2' stroke='%235cc8e0' stroke-width='2' fill='none'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="booting">
+    <div id="viewport" aria-label="Planet viewport"></div>
+    <div id="vignette"></div>
+    <div id="loadbar"><i></i></div>
+
+    <!-- ============================== top bar -->
+    <header id="topbar" class="glass">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+          <circle cx="16" cy="16" r="12.5" fill="none" stroke="currentColor" stroke-width="1.4" opacity=".55" />
+          <path d="M4.2 18.5c4.6-2.7 8.4 1.6 12.2-.9s5.8-3.6 11.4-1.6" fill="none" stroke="var(--cyan)" stroke-width="1.6" />
+          <path d="M6.6 9.5c3.4 1.4 6.2-.9 9.4.4 3 1.3 5.2 1 9.4-.8" fill="none" stroke="var(--amber)" stroke-width="1.6" />
+          <circle cx="16" cy="16" r="2" fill="var(--amber)" />
+        </svg>
+        <div class="brand-t"><b>DEEP TIME</b><span>V2 STUDIO</span></div>
+      </div>
+      <button id="runChip" class="run-chip" title="Runs">
+        <i class="status-dot"></i><span class="rc-id">No run</span><span class="rc-meta"></span>
+        <span class="rc-prog"><i></i></span>
+      </button>
+      <div class="flex1"></div>
+      <div class="seg tools" id="tools" role="toolbar" aria-label="Tools">
+        <button data-tool="inspect" class="on" title="Inspect point (I)"><span data-icon="inspect"></span><span>Inspect</span><kbd>I</kbd></button>
+        <button data-tool="section" title="Slice cross-section (S)"><span data-icon="slice"></span><span>Slice</span><kbd>S</kbd></button>
+        <button data-tool="nuke" class="t-nuke" title="Drop nuke: fallout + soot (N)"><span data-icon="nuke"></span><span>Nuke</span><kbd>N</kbd></button>
+        <button data-tool="impact" class="t-impact" title="Asteroid impact (M)"><span data-icon="impact"></span><span>Impact</span><kbd>M</kbd></button>
+      </div>
+      <div class="flex1"></div>
+      <div class="seg view" id="viewSeg" role="tablist" aria-label="Projection">
+        <button data-mode="globe" class="on" title="3D globe (G)"><span data-icon="globe"></span><span>Globe</span></button>
+        <button data-mode="map" title="2D equirectangular map (G)"><span data-icon="map"></span><span>Map</span></button>
+      </div>
+      <button class="icon-btn" id="helpBtn" title="Keyboard shortcuts (?)"><span data-icon="keyboard"></span></button>
+      <div id="conn" class="conn" title="Server connection"><i></i><span>Connecting</span></div>
+    </header>
+
+    <div id="toolHint" class="tool-hint glass" aria-live="polite"></div>
+
+    <!-- ============================== left rail -->
+    <nav id="leftStrip" class="strip left glass" aria-label="Left panels">
+      <button data-tab="runs" title="Runs"><span data-icon="runs"></span><em>Runs</em></button>
+      <button data-tab="create" title="New planet"><span data-icon="plus"></span><em>New</em></button>
+      <button data-tab="layers" title="Layers &amp; legend"><span data-icon="layers"></span><em>Layers</em></button>
+      <button data-tab="dynamics" title="Live dynamics sandbox"><span data-icon="sun"></span><em>Live</em></button>
+    </nav>
+    <aside id="leftRail" class="rail left glass">
+      <div class="rail-head"><h2 id="leftTitle">Runs</h2><button class="icon-btn sm" data-close="left" title="Collapse ([)"><span data-icon="chevL"></span></button></div>
+      <div class="rail-body">
+        <section class="tab" id="tab-runs"></section>
+        <section class="tab" id="tab-create"></section>
+        <section class="tab" id="tab-layers"></section>
+        <section class="tab" id="tab-dynamics"></section>
+      </div>
+    </aside>
+
+    <!-- ============================== right rail -->
+    <nav id="rightStrip" class="strip right glass" aria-label="Right panels">
+      <button data-tab="inspect" title="Point inspector"><span data-icon="inspect"></span><em>Point</em></button>
+      <button data-tab="section" title="Cross-section"><span data-icon="section"></span><em>Section</em></button>
+      <button data-tab="history" title="Sites &amp; causal history"><span data-icon="history"></span><em>History</em></button>
+      <button data-tab="validation" title="Earth validation scorecard"><span data-icon="check"></span><em>Score</em></button>
+    </nav>
+    <aside id="rightRail" class="rail right glass">
+      <div class="rail-head"><h2 id="rightTitle">Point</h2><button class="icon-btn sm" data-close="right" title="Collapse (])"><span data-icon="chevR"></span></button></div>
+      <div class="rail-body">
+        <section class="tab" id="tab-inspect"></section>
+        <section class="tab" id="tab-section"></section>
+        <section class="tab" id="tab-history"></section>
+        <section class="tab" id="tab-validation"></section>
+      </div>
+    </aside>
+
+    <!-- ============================== floating HUD -->
+    <div id="legend" class="legend glass"></div>
+    <div id="hud" class="hud glass idle"><span id="hudPos">—</span><span id="hudElev"></span></div>
+    <div id="zoomCtl" class="zoom glass">
+      <button data-zoom="in" title="Zoom in">+</button>
+      <button data-zoom="out" title="Zoom out">−</button>
+      <button data-zoom="reset" title="Reset view"><span data-icon="target"></span></button>
+    </div>
+
+    <!-- ============================== cross-section drawer -->
+    <section id="drawer" class="drawer glass" aria-label="Cross-section">
+      <div class="drawer-head">
+        <span data-icon="section" class="accent-amber"></span>
+        <h3>Geological cross-section</h3>
+        <span id="drawerMeta" class="mono muted"></span>
+        <div class="flex1"></div>
+        <div id="drawerLegend" class="chips"></div>
+        <button class="icon-btn sm" id="drawerTall" title="Taller"><span data-icon="expand"></span></button>
+        <button class="icon-btn sm" id="drawerClose" title="Close"><span data-icon="x"></span></button>
+      </div>
+      <div class="drawer-body"><canvas id="sectionCanvas"></canvas></div>
+      <div id="sectionReadout" class="readout mono"></div>
+    </section>
+
+    <!-- ============================== time scrubber -->
+    <footer id="dock" class="dock glass">
+      <div class="dock-row">
+        <div class="transport">
+          <button class="icon-btn" id="btnPrev" title="Previous keyframe (←)"><span data-icon="prev"></span></button>
+          <button class="play" id="btnPlay" title="Play / pause timelapse (Space)"><span data-icon="play"></span></button>
+          <button class="icon-btn" id="btnNext" title="Next keyframe (→)"><span data-icon="next"></span></button>
+        </div>
+        <div class="clock">
+          <div class="clock-t mono"><span id="clockT">—</span><small>Myr</small></div>
+          <div class="clock-f mono" id="clockF">frame — / —</div>
+        </div>
+        <div class="track" id="track">
+          <canvas id="trackCanvas"></canvas>
+          <div class="track-progress" id="trackProgress"></div>
+          <div class="thumb" id="thumb"><i></i></div>
+        </div>
+        <div class="dock-right">
+          <button class="pill" id="btnLive" title="Follow live keyframes (L)"><span data-icon="live"></span><span>Follow live</span></button>
+          <button class="pill mono" id="btnSpeed" title="Playback speed">1×</button>
+        </div>
+      </div>
+      <div class="dock-stats" id="dockStats"></div>
+    </footer>
+
+    <div id="empty" class="empty-state"></div>
+
+    <div id="help" class="modal" role="dialog" aria-label="Keyboard shortcuts">
+      <div class="modal-card glass">
+        <div class="modal-head"><h3>Keyboard</h3><button class="icon-btn sm" data-close="help"><span data-icon="x"></span></button></div>
+        <dl class="keys">
+          <dt><kbd>Space</kbd></dt><dd>Play / pause the timelapse</dd>
+          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Step keyframes</dd>
+          <dt><kbd>L</kbd></dt><dd>Follow live keyframes</dd>
+          <dt><kbd>G</kbd></dt><dd>Toggle 3D globe / 2D map</dd>
+          <dt><kbd>I</kbd> <kbd>S</kbd> <kbd>N</kbd> <kbd>M</kbd></dt><dd>Inspect · Slice · Nuke · Impact tools</dd>
+          <dt><kbd>Esc</kbd></dt><dd>Cancel tool, close dialogs</dd>
+          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Collapse left / right rail</dd>
+          <dt><kbd>R</kbd></dt><dd>Toggle auto-rotate</dd>
+          <dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Switch geological layer</dd>
+          <dt><kbd>Shift</kbd>+<kbd>Space</kbd></dt><dd>Play / pause seasons (live dynamics)</dd>
+          <dt><kbd>?</kbd></dt><dd>This sheet</dd>
+        </dl>
+      </div>
+    </div>
+
+    <div id="toasts" aria-live="polite"></div>
+  </div>
+
+  <script src="util.js"></script>
+  <script src="api.js"></script>
+  <script src="globe.js"></script>
+  <script src="map2d.js"></script>
+  <script src="viewport.js"></script>
+  <script src="section.js"></script>
+  <script src="panels.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

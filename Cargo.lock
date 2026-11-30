@@ -145,6 +145,8 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-core",
  "deeptime-format",
+ "deeptime-synth",
+ "png",
  "serde",
  "serde_json",
 ]

@@ -1,6 +1,6 @@
 [package]
 name = "deeptime-studio"
-description = "Standalone worldbuilding atlas and interactive HTML5 3D globe bundle exporter for Deep Time V2"
+description = "Standalone worldbuilding atlas, live HTTP/SSE planetary workbench server, and interactive 3D globe viewer for Deep Time V2"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,8 @@ repository.workspace = true
 
 [dependencies]
 deeptime-core.workspace = true
+deeptime-synth.workspace = true
 deeptime-format.workspace = true
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
