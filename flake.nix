@@ -46,6 +46,9 @@
             pkgs.llvmPackages.clang-unwrapped
             pkgs.llvmPackages.lld
             pkgs.llvmPackages.llvm
+            pkgs.mold
+            pkgs.sccache
+            pkgs.cargo-nextest
             pkgs.cargo-deny
             pkgs.jdk21
             pkgs.python3

@@ -34,4 +34,6 @@ ignore = []
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = []
+allow-git = [
+    "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git",
+]

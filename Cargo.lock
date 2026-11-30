@@ -85,6 +85,9 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-core",
  "deeptime-format",
+ "deeptime-kernel",
+ "deeptime-live",
+ "deeptime-model",
  "deeptime-studio",
  "deeptime-synth",
  "serde_json",
@@ -107,15 +110,38 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-core",
  "deeptime-format",
+ "deeptime-live",
+ "deeptime-model",
  "deeptime-synth",
+ "serde_json",
 ]
 
 [[package]]
 name = "deeptime-format"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "deeptime-model",
  "lz4_flex",
  "png",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deeptime-kernel"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-model",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deeptime-live"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-model",
  "serde",
  "serde_json",
 ]
@@ -126,6 +152,9 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-core",
  "deeptime-format",
+ "deeptime-kernel",
+ "deeptime-live",
+ "deeptime-model",
  "deeptime-synth",
  "jni",
  "mic-native-abi",
@@ -136,8 +165,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "deeptime-model"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-noddy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deeptime-noddy"
 version = "2.0.0-alpha.1"
+
+[[package]]
+name = "deeptime-physics"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-noddy",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "deeptime-studio"
@@ -145,6 +194,8 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-core",
  "deeptime-format",
+ "deeptime-live",
+ "deeptime-model",
  "deeptime-synth",
  "png",
  "serde",
@@ -157,8 +208,11 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-core",
  "deeptime-format",
+ "deeptime-live",
+ "deeptime-model",
  "deeptime-noddy",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -263,14 +317,17 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mic-native-abi"
 version = "0.2.0"
+source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=fecb894ad12fa10ad22f2c099a2a6d7c59a654a9#fecb894ad12fa10ad22f2c099a2a6d7c59a654a9"
 
 [[package]]
 name = "mic-native-bridge"
 version = "0.2.0"
+source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=fecb894ad12fa10ad22f2c099a2a6d7c59a654a9#fecb894ad12fa10ad22f2c099a2a6d7c59a654a9"
 
 [[package]]
 name = "mic-native-rt"
 version = "0.2.0"
+source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=fecb894ad12fa10ad22f2c099a2a6d7c59a654a9#fecb894ad12fa10ad22f2c099a2a6d7c59a654a9"
 dependencies = [
  "arc-swap",
  "mic-native-abi",

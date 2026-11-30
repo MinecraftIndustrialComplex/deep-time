@@ -12,6 +12,9 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+deeptime-model.workspace = true
+deeptime-live.workspace = true
 deeptime-core.workspace = true
 deeptime-synth.workspace = true
 deeptime-format.workspace = true
+serde_json.workspace = true

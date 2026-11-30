@@ -1,16 +1,21 @@
 [workspace]
 resolver = "3"
 members = [
-    # Tier 1: Pure Rust planetary simulation & synthesis engine (zero Minecraft, zero mic-native)
+    # Tier 1: Pure Rust planetary model, format, kernel, physics, live overlay, synthesis & FFI
+    # (zero Minecraft, zero mic-native)
     "crates/deeptime-noddy",
+    "crates/deeptime-model",
     "crates/deeptime-format",
+    "crates/deeptime-kernel",
+    "crates/deeptime-physics",
     "crates/deeptime-core",
+    "crates/deeptime-live",
     "crates/deeptime-synth",
     "crates/deeptime-ffi",
     # Tier 2: Standalone worldbuilding CLI & studio (zero Minecraft)
     "crates/deeptime-cli",
     "crates/deeptime-studio",
-    # Tier 3: Minecraft bridge plugin on mic-native + mic-native-bridge
+    # Tier 3: Minecraft / Orbis bridge plugin on mic-native + mic-native-bridge
     "crates/deeptime-mc-plugin",
 ]
 
@@ -23,19 +28,23 @@ publish = false
 repository = "https://github.com/MinecraftIndustrialComplex/deep-time"
 
 [workspace.metadata.deeptime]
-format_version = "2.0"
+format_version = "3.0"
 
 [workspace.dependencies]
 deeptime-noddy = { path = "crates/deeptime-noddy" }
+deeptime-model = { path = "crates/deeptime-model" }
 deeptime-format = { path = "crates/deeptime-format" }
+deeptime-kernel = { path = "crates/deeptime-kernel" }
+deeptime-physics = { path = "crates/deeptime-physics" }
 deeptime-core = { path = "crates/deeptime-core" }
+deeptime-live = { path = "crates/deeptime-live" }
 deeptime-synth = { path = "crates/deeptime-synth" }
 deeptime-studio = { path = "crates/deeptime-studio" }
 
-# Tier 3 only (never imported by Tier 1 or Tier 2)
-mic-native-abi = { path = "../mic-native/crates/mic-native-abi" }
-mic-native-rt = { path = "../mic-native/crates/mic-native-rt" }
-mic-native-bridge = { path = "../mic-native/crates/mic-native-bridge" }
+# Tier 3 only (never imported by Tier 1 or Tier 2), pinned by commit for standalone & worktree builds
+mic-native-abi = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "fecb894ad12fa10ad22f2c099a2a6d7c59a654a9" }
+mic-native-rt = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "fecb894ad12fa10ad22f2c099a2a6d7c59a654a9" }
+mic-native-bridge = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "fecb894ad12fa10ad22f2c099a2a6d7c59a654a9" }
 
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
@@ -55,6 +64,7 @@ codegen-units = 1
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
