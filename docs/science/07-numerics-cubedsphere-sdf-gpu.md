@@ -1,0 +1,1005 @@
+# 07. Numerics: Cubed-Sphere Multigrid, Marker-In-Cell, On-Demand 3D SDF Synthesis, CPU/`wgpu` Parity, Scientific Workbench
+
+Status: research specification (Agent #7), 2026-11-29. No Rust source was edited. Everything here is a
+recommendation for the V2 implementers; nothing is a standing rule.
+
+Evidence tags used throughout:
+
+- **[read]** read from the V2 code at `master` (effc54318) or from `v1.0-archive`.
+- **[script]** reproduced by an independent Python re-implementation of the V2 formulas, run for this note
+  (`/tmp/cr/chk.py`, `chk2.py`, `chk3.py`; the Rust code itself was not built or run).
+- **[V1-measured]** a number V1 measured and recorded in `v1.0-archive:docs/design/gpu-compute.md`.
+- **[estimate]** a model-based estimate from stated unit costs. **No wall-clock number in this note is a
+  measurement of V2.** Section 5.6 gives the measurement protocol that replaces estimates with data.
+- Citation tags (section 7): `verified-web` (title, authors, year, venue, DOI matched in the Crossref API, or the
+  page was fetched, in this session), `from-v1-bib` (listed in V1's `docs/science/bibliography.md`),
+  `needs-doi-check` (cited from memory; metadata not confirmed here).
+
+---
+
+## 0. Executive summary
+
+1. **The current V2 differential operators are not consistent on the cubed sphere (audit finding, [script]).**
+   `mesh.rs::grad_scalar`, `div_vec3` and `laplacian_scalar` assume the line joining two cell centres is
+   orthogonal to the shared edge. On the equal-angle gnomonic grid the coordinate lines meet at
+   `cos(theta) = -XY / sqrt((1+X^2)(1+Y^2))` (X = tan alpha, Y = tan beta), up to 120 degrees at the 8 cube corners.
+   The error does **not** shrink with N. Test field `f = a . n` on face +Z, relative error of the existing formulas:
+
+   | location | gradient error | spurious div of a rigid rotation (true 0, in units of omega) | TPFA Laplacian error |
+   |---|---|---|---|
+   | face centre | 0.0001 (N=64), shrinks 1/N | 0.0085, shrinks 1/N | 0.0018 |
+   | xi = eta = 0.5 | **0.155** (N=64), 0.151 (N=128) | **0.216**, 0.214 | **0.18**, 0.176 |
+   | corner cell | **0.44 to 0.47** | **0.20** | **0.28** |
+
+   Gradients feed lithosphere GPE forcing (`lithosphere.rs:499-500`), climate lapse/orography (`climate.rs:388, 445`);
+   divergence feeds `div_per_myr` and uplift (`lithosphere.rs:374`); the Laplacian feeds surface diffusion
+   (`surface.rs:493`). The existing unit test only checks constant fields (trivially zero), so it cannot see this.
+   Replacing them with a least-squares gradient, a face-normal flux divergence, and a metric-tensor (or V1 finite-element)
+   Laplacian brings all three to 1e-5 to 1e-4 at N=128 [script] (section 1.4).
+2. **Multigrid is cheap and well matched to the grid.** The equal-angle grid nests exactly (coarse cell = 4 fine cells),
+   so `N=128 -> 64 -> 32 -> 16 -> 8` needs only area-weighted restriction and bilinear prolongation. Chebyshev
+   smoothers (not red-black Gauss-Seidel) are the default: thread-count independent, GPU friendly, and robust at
+   seam-induced colour conflicts (section 2).
+3. **Flexure does not need multigrid for most lithosphere.** With a Winkler foundation the biharmonic operator has
+   `kappa ~ 1 + 16 (alpha/dx)^4`; for `Te = 25 km` (alpha ~ 65 km) CG converges in about 5 to 15 iterations.
+   Multigrid only pays for cratons (`Te >= 50 km`). More important: at N=64 a `Te = 25 km` flexural wavelength
+   (about 410 km) is only 2.6 cells, so flexure is under-resolved; N=128 is marginal (section 2.4).
+4. **MIC is already Lagrangian for categorical labels, which is exactly what prevents V1's `PLT-664` margin walk**
+   (a nearest-old-sample resampling of categorical labels random-walks interfaces). V2's risks are different and
+   listed in section 3.2: majority-vote ties that favour continent, a grid projection that is a hard vote rather than a
+   conservative P2G, density that is uniform per *cell* (not per *area*), count thresholds that are area-blind, and
+   CFL > 1 tunnelling at `dt = 2 Myr`.
+5. **Scale bridge.** Natural Wonders become sparse `Feature` records bucketed per macro cell (CSR, O(1) lookup per chunk)
+   with a bounded 3D SDF modifier evaluated only inside feature AABBs. Ordinary chunks keep today's 2.5D path and its
+   three `MNC1` fast-skips untouched (section 4).
+6. **GPU is optional and, at N=64/128, not faster than CPU+Rayon** ([estimate] backed by [V1-measured]: V1's diffusion
+   V-cycle gained 1.2x and broke even over a full run because transfers ate the gain). The `wgpu` path is specified
+   for N>=256 and for a fully device-resident step loop; the CPU path is the reference (section 5).
+7. **Workbench:** a disk-persisted `.dtrun` directory (immutable frames, LZ4+byte-shuffle layers, content-addressed tile
+   cache), a layer registry with a dependency graph for 55+ layers, an A/B diff endpoint, and a `DTVA` v2 sectioned
+   voxel stream for the `area3d` slicer, generated by a **shared engine-agnostic material evaluator** so slicer and
+   game cannot diverge (section 6).
+
+Open decisions for founders are collected in section 8 (one of them, automatic GPU to CPU fallback, needs explicit approval).
+
+---
+
+## 1. Unified cubed-sphere math, ghost-cell halo exchange, cube-corner treatment
+
+### 1.1 Geometry (verified formulas)
+
+Face chart `(xi, eta) in [-1,1]^2`, `alpha = xi*pi/4`, `beta = eta*pi/4`, `X = tan alpha`, `Y = tan beta`,
+`delta = 1 + X^2 + Y^2`. The V2 map in `mesh.rs::face_xi_eta_to_dir` is the gnomonic map normalised to the sphere
+(Ronchi et al. 1996; equiangular variant Rancic et al. 1996, Nair et al. 2005). Derived (and numerically checked
+against `mesh.rs` areas, [script]):
+
+```
+g_aa = (1+X^2)^2 (1+Y^2) / delta^2          g_bb = (1+X^2)(1+Y^2)^2 / delta^2
+g_ab = -X Y (1+X^2)(1+Y^2) / delta^2         sqrt(g) = (1+X^2)(1+Y^2) / delta^(3/2)
+cos(theta_ab) = -X Y / sqrt((1+X^2)(1+Y^2))
+inverse: g^aa = delta/(1+X^2)   g^ab = X Y delta / ((1+X^2)(1+Y^2))   g^bb = delta/(1+Y^2)
+```
+
+Consequences used below:
+
+- Cell area ratio max/min = `3^(3/2)/4 = 1.299` (face centre to cube corner). Corner-cell area is 0.770 of the centre cell.
+- The grid is orthogonal only on the face axes `X=0` or `Y=0`; the coordinate-line angle reaches exactly 120 degrees at
+  a cube corner (three faces x 120 degrees = 360).
+- Earth scale (R = 6371 km): N=64 has 24,576 cells, mean spacing 144.1 km, face-centre edge 156.4 km (corner cell about
+  137 km by area); N=128 has 98,304 cells, 72.0 km, 78.2 km (corner about 69 km). These are the "78 to 155 km macro
+  cells" of the brief.
+
+### 1.2 What `mesh.rs` does today [read]
+
+- `CubedSphere` stores per-cell `pos/east/north` (f64 3-vectors), `area_unit` (exact spherical excess, Van Oosterom &
+  Strackee), `nbr4`/`nbr8` (built geometrically with `locate()`, so cross-face adjacency is derived, not hand-coded;
+  the 24 cells touching a cube corner (3 per corner x 8 corners) have `nbr8_len = 7`),
+  `edge_len_unit`, `dist_unit`, `edge_dir` (unit tangent from cell centre toward neighbour centre).
+- `locate()` is two `atan` per call. `sample_f32()` is bilinear in `(xi, eta)` with cross-face lookups by re-locating
+  the neighbour centre direction; seam-continuous by construction.
+- Memory per cell: 353 B (`usize` neighbour tables dominate): 8.7 MB at N=64, 34.7 MB at N=128.
+
+The topology machinery is sound (symmetry of `nbr4` is tested). The defect is in the *operators* (1.4).
+
+### 1.3 Storage layout for CPU and GPU parity
+
+Flat SoA with a halo, one buffer per field:
+
+```
+index(face, i, j) = face * S*S + (j + H) * S + (i + H),   S = N + 2H,  H = 2
+```
+
+| N | cells 6N^2 | padded 6(N+4)^2 | overhead | f32 field |
+|---|---|---|---|---|
+| 64 | 24,576 | 27,744 | 12.9 % | 108 KB |
+| 128 | 98,304 | 104,544 | 6.3 % | 408 KB |
+
+Halo width 2 supports the 9-point operators (width 1) and limited MUSCL-type advection for moisture/tracers (width 2;
+Putman & Lin use PPM with wider stencils and explicit corner fill). Row stride `S*4 B` need not be 256-B aligned; the
+GPU kernels use one thread per cell and do not depend on coalescing across rows.
+
+**Halo exchange is table-driven, derived from `locate()` exactly as `nbr4` is today:**
+
+- `halo_src: Vec<u32>` of length `6 * 4 * N * H` (edge halos): flat source index per halo cell.
+  N=64: 3,072 entries; N=128: 6,144. Built once per N by stepping outside the face in chart coordinates and calling
+  `locate()` (no hand-written face rotation tables, so no orientation bugs).
+- **Scalars and Cartesian tangent vectors need no rotation.** V2 already stores velocity as 3D Cartesian tangent
+  vectors (`vel_m_yr: Vec<[f32;3]>`); keep that. (Covariant `(u_xi, u_eta)` components would need a 2x2 rotation per
+  edge segment, a classic source of seam bugs.)
+- Corner halos (H x H squares at the 24 face-corners; 3 faces meet at each cube corner so no unique cell exists): fill
+  with the Putman & Lin `fill_corners` rule (take the along-x neighbour's value "turned about the corner"). V1 already
+  implements this: `v1.0-archive:crates/deeptime-core/src/sphere/cube.rs`, `corner_source`. Only wide-stencil
+  advection reads corner halos; the Laplacian/gradient/divergence in 1.4 do not.
+- Exchange cost: about `24 N H` copies per field per call (3,072 at N=64): microseconds. One exchange per smoother
+  sweep, per advection stage, per P2G.
+
+### 1.4 Consistent operators (replace `grad_scalar`, `div_vec3`, `laplacian_scalar`)
+
+All three fixes were prototyped and measured [script] on `f = a . n` (exact `grad_s f = a - (a.n)n`,
+`lap_s f = -2 f`) and on the rigid rotation `v = omega x n` (exact `div_s v = 0`), at the same three locations:
+
+| operator | formula | N=32 / 64 / 128, xi=eta=0.5 |
+|---|---|---|
+| gradient | per-cell least squares in the tangent plane over the 4 (cardinal) or 8 neighbours: `g = pinv(sum dx dx^T) sum dx (f_k - f_0)`, `dx = P (q_k - p)`, `P = I - p p^T`. Precompute weights `W_k` (3 f32 per neighbour) once per mesh. | 2.5e-4 / 6e-5 / 1e-5 (O(h^2)) |
+| divergence | flux form with the true **face outward normal** `n_f = normalize((c_b - c_a) x p)` (edge corner points `c_a, c_b`), not the centre-to-centre tangent: `div v = (1/A) sum_f ((v_0 + v_k)/2 . n_f) l_f` | 1.3e-4 / 3e-5 / 1e-5 |
+| Laplacian | metric-tensor 9-point form below, or V1's finite-element operator | see below |
+
+Metric-tensor Laplace-Beltrami in the equiangular chart (derived from the inverse metric above; unit sphere):
+
+```
+lap f = delta^(3/2) / ((1+X^2)(1+Y^2)) * [ d_a F + d_b G ]
+F = ( (1+Y^2) d_a f + X Y d_b f ) / sqrt(delta)        (flux through an alpha-face)
+G = ( X Y d_a f + (1+X^2) d_b f ) / sqrt(delta)        (flux through a beta-face)
+```
+
+with X, Y, delta evaluated at the face midpoint, `d_a f` the one-sided difference across the face, and `d_b f` at an
+alpha-face the average of the two centred differences (the 4-cell cross average). Measured relative error against
+`-2f` [script]: N=32 / 64 / 128 at the centre `5e-4 / 1.3e-4 / 3e-5`; at `xi=eta=0.5` `2.3e-4 / 6e-5 / 2e-5`; one cell
+inside the corner `1.2e-3 / 4.0e-4 / 1.2e-4` (second order). Compare the current two-point flux: `0.18` flat in N.
+
+**The 8 cube corners.** At a cube corner vertex only three cells meet, so the 4-cell cross average is missing a cell
+(this is the 7-neighbour case in `nbr8_len`). Two defensible closures, both symmetric so the operator stays
+SPD and conservative:
+
+- **(A, recommended) Energy-based operator, as V1's `CubeGrid::lap` [read: `v1.0-archive:.../sphere/cube.rs`,
+  `surface/cube/diffusion.rs` header]:** linear finite elements on the quads of cell centres, both diagonal cuts averaged,
+  the triangle of the three centres taken whole at a cube corner, lumped mass = cell area. Symmetric positive
+  semi-definite by construction, row sums zero (conserves `sum A f`), no ghost cell anywhere. V1 ran this in
+  production (its tests check that the side weights stay positive).
+- **(B) Metric 9-point interior + 3-cell vertex closure:** at the 24 corner-adjacent faces replace the missing diagonal
+  value by the unweighted mean of the other two cells meeting at the vertex. Locally first order (a handful of cells),
+  second order elsewhere; if used, assemble `(L + L^T)/2` for the 24 affected rows to keep symmetry.
+
+Global convergence is second order in weak norms with first-order pointwise error at the 8 irregular (valence-3) vertices,
+the usual cubed-sphere behaviour (Ullrich et al. 2010 report second order overall with the corner treatment).
+
+### 1.5 Invariants that catch ghost-cell and corner bugs (acceptance tests)
+
+1. **Symmetry:** `<A u, v>_A == <u, A v>_A` to 1e-12 for random `u, v` (area-weighted), including the 24 corner cells.
+2. **Conservation:** `sum_i A_i (Lf)_i = 0` to 1e-10 for any f.
+3. **Cube-symmetry equivariance:** the mesh has the 24-element rotation symmetry of the cube. For each symmetry `S`
+   (cell permutation, derived from `locate(R p)`), `A (f o S) == (A f) o S`. This single test catches wrong
+   halo orientation, wrong corner fill and asymmetric closures. Cheap: 24 permutations.
+4. **Manufactured solutions:** `f = Y_1m, Y_2m, Y_3m` (spherical harmonics, `lap f = -l(l+1) f`); report L2/Linf slope vs N
+   in {16, 32, 64, 128}; require slope >= 1.9 (L2) and report the corner-cell Linf separately.
+5. **Rigid-rotation null space:** discrete strain rate of `v = omega x n` is zero to O(h^2) (Section 2.3 uses this).
+6. **Seam transparency:** solve `lap u = f` with `f = Y_2m`; max error on seam cells <= 2x the interior mean error.
+
+---
+
+## 2. Geometric multigrid solver architecture
+
+### 2.1 Hierarchy and transfer operators
+
+The equal-angle grid nests: level `l` has `N_l = N / 2^l` cells per face edge, and the `xi`-lines of the coarse grid are
+a subset of the fine ones. Therefore coarsening never crosses a face and the coarse cell is the exact union of 4 fine cells
+(V1 used the same 2x2 blocks, `surface/cube/multigrid.rs`; V2's `coarsen_scalar` already does the area-weighted average and
+asserts even `N`).
+
+- **Levels:** N=128: 128, 64, 32, 16, 8 (5 levels, 98,304 + 24,576 + 6,144 + 1,536 + 384 cells); N=64: 64, 32, 16, 8 (4 levels).
+  `CubedSphere::new` requires `N >= 4`; the coarsest level 8 (384 cells) is solved by 20 to 40 Chebyshev/CG iterations
+  (about 0.2 MFlop, 0.1 ms), **not** by a direct factorisation: re-factorising a dense 384 x 384 matrix every Picard iteration
+  (about 19 MFlop) costs more than a whole V-cycle.
+- **Restriction** `R`: area-weighted sum for residuals/extensive quantities, area-weighted mean for coefficients.
+- **Prolongation** `P = R^T`-compatible bilinear interpolation in `(xi, eta)`; across a face edge, the missing fine-side
+  neighbour comes from the halo exchange (no special case); at a cube corner use the 3-cell weights renormalised to sum 1
+  (partition of unity), and assemble `R = P^T` with area scaling so the cycle stays symmetric (needed for CG preconditioning).
+  V1 used piecewise-constant prolongation with a coupling scale factor and aggregation (`SCALE`, 2x2 blocks) as a
+  preconditioner of CG; that works but converges more slowly than bilinear transfer.
+- **Coarse operators:** rediscretisation of the section 1.4 operator on each level's own mesh for smooth coefficients; for
+  jump coefficients (viscosity contrasts up to 1e6, land/sea diffusivity jumps) use Galerkin `A_c = R A P` or
+  harmonic-mean face coefficients, otherwise coarse operators misjudge jumps.
+- **Cycle:** one symmetric V-cycle (nu1 = nu2 = 1 to 2 Chebyshev steps of degree 2) used as a **preconditioner of CG** for
+  SPD problems (diffusion, flexure, thin-sheet viscous operator, EBM Helmholtz). F-cycles only if the CG iteration count
+  exceeds about 12 (very stiff cratons); they cost about 1.5x a V-cycle and rarely help a PCG outer loop
+  (Briggs et al. 2000; Trottenberg et al. 2001).
+
+### 2.2 Smoothers
+
+| smoother | CPU Rayon | `wgpu` | note |
+|---|---|---|---|
+| Chebyshev on `D^-1 A`, degree 2 to 3, eigenvalue window `[lambda_max/4, 1.1 lambda_max]`, `lambda_max` by 10 power iterations per assembly | yes | yes | needs only SpMV; **bitwise independent of thread count and of dispatch order**; Adams et al. 2003 and Baker et al. 2011 find it the most robust parallel smoother |
+| 4-colour Gauss-Seidel (colour = `(i&1, j&1)`; the 9-point stencil never couples same-colour cells) | yes (serial or row-banded) | yes | at face seams colour parity can disagree after axis swaps, making seam cells Jacobi-like (hybrid GS-Jacobi without damping is not guaranteed to converge); use only damped |
+| red-black GS | **not valid** for the 9-point stencil (diagonal couplings); valid only for a 5-point operator | | do not use with the section 1.4 Laplacian |
+| damped Jacobi (V1: omega, nu sweeps) | yes | yes | simplest; slower than Chebyshev; keep as fallback |
+
+### 2.3 Thin-sheet viscoplastic lithosphere (replaces the current relaxation in `lithosphere.rs`)
+
+Model: vertically integrated viscous sheet (England & McKenzie 1982; Houseman & England 1986; Bird's SHELLS lineage,
+Kong & Bird 1995), 2D on the sphere surface, unknown tangent velocity `v`. With vertical averaging of incompressible
+flow the sheet is 2D-compressible (thickness changes), so the system is a **single elliptic vector equation, no pressure,
+no saddle point**:
+
+```
+div_s( eta_bar (grad v + grad v^T + 2 (div v) I) )  =  -body force (GPE gradient, ridge push, slab pull, basal drag)
+eta_bar = integral over the lithosphere thickness of eta_eff dz, with eta_eff = min(eta_duct(T), tau_y(D) / (2 eps_II));
+the nonlinearity is resolved by Picard iteration
+```
+
+- **Discretisation:** Cartesian tangent DOFs (3 f32 per cell, projected onto the tangent plane each sweep). Strain rate
+  `E = sym(P (grad_G v) P)` from the **least-squares vertex/cell gradient of each Cartesian component** (section 1.4),
+  stress `sigma = eta_bar (2E + 2 tr(E) I)`, momentum balance as face-normal flux of the tangential stress. Taking the
+  tangential projection of the flux sum is the covariant divergence exactly, so no Christoffel symbols and no
+  per-edge component rotation are needed. Rigid rotations `v = omega x n` give `E = 0` to O(h^2): they are the 3-dimensional
+  null space and the discrete representation of a **plate Euler pole**, so the solver must either deflate them each
+  cycle (project out the 3 Killing fields, no-net-rotation gauge) or pin a reference plate. Without this, CG stagnates
+  on the singular system.
+- **Nonlinearity:** Picard with relaxation `eta^(k+1) = eta^k^(1-w) eta_new^w`, w about 0.5 to 0.7; viscosity stored as
+  `log10(eta)` in f32; face coefficients by harmonic mean. Expect 4 to 8 Picard iterations per step, each one PCG solve of
+  about 8 iterations preconditioned by one V-cycle. Newton is not needed at this resolution.
+- **Where does the Euler-pole marker rotation sit?** In V2 today markers rotate rigidly per plate (`rodrigues_rotate`
+  about `plate_omega`), and `update_velocities_and_strain` derives `vel/div/strain` from the plate velocities. The thin-sheet
+  solve would produce a continuum `v`, from which a plate's Euler pole is the best-fit rigid rotation of its markers
+  (3x3 least squares of `v_m = omega x p_m`); deformation inside a plate then enters as a residual velocity advecting
+  markers. Reconciling rigid-plate kinematics with continuum deformation is a modelling decision outside this note;
+  the numerics here support either.
+
+### 2.4 Biharmonic flexure `D lap(lap w) + k w = q`
+
+Winkler foundation `k = Delta_rho g` (about 2.2e4 Pa/m for infill 1000 kg/m^3 water, 2.3e4 to 3.0e4 for sediment/air).
+Flexural parameter `alpha = (4 D / k)^(1/4)`, `D = E Te^3 / (12 (1 - nu^2))`.
+
+| Te | D | alpha | flexural wavelength 2 pi alpha | cells at N=64 (156 km) | cells at N=128 (78 km) |
+|---|---|---|---|---|---|
+| 10 km | 6.2e21 N m | 37 km | 233 km | 1.5 | 3.0 |
+| 25 km | 9.7e22 | 65 km | 410 km | **2.6** | 5.2 |
+| 50 km | 7.8e23 | 109 km | 686 km | 4.4 | 8.8 |
+| 100 km | 6.2e24 | 184 km | 1,160 km | 7.4 | 14.8 |
+
+(E = 70 GPa, nu = 0.25, Delta_rho about 2270 kg/m^3.) **Resolution finding:** a 4th-order operator wants about 8 to 10
+cells per wavelength; at N=64 only cratonic lithosphere (Te >= 80 km) is resolved and at N=128 `Te >= 40 km` is. For
+thinner plates the 4th-order term is sub-grid and the discretisation collapses (correctly) to local Airy isostasy: with
+`alpha < dx/2` the operator is `k w ~ q`. The current code's "mild flexural smoothing" is then a reasonable stand-in at
+N=64 for `Te < 25 km`, and a real solve is warranted at N=128 only for foreland basins (`alpha` 100 to 190 km).
+
+**Solver choice.** Apply the operator as the product `L (D L w)` (two applications of the section 1.4 Laplacian), which is
+SPD for `D >= 0`; this treats variable `D` as `lap(D lap w)` (drops the `(1-nu)` gradient-of-D terms; error is
+O(grad D / D * dx), acceptable at plate-scale `Te` contrasts; documented approximation). Condition number
+`kappa ~ 1 + (D/k) lambda_max^2 = 1 + 16 (alpha/dx)^4`, with `lambda_max ~ 8/dx^2`:
+
+| Te | N=64 `kappa` | N=128 `kappa` | PCG iterations (diag-Jacobi/Chebyshev) |
+|---|---|---|---|
+| 25 km | 1.5 | 11.5 | 5 to 15 |
+| 50 km | 6.3 | 90 | 12 to 30 |
+| 100 km | 34 | 530 | 40 to 80 (use MG) |
+
+So: plain Chebyshev-preconditioned CG for `Te <= 50 km`; the same geometric hierarchy with the *product* operator
+rediscretised per level and **cubic** prolongation (the order rule `m_P + m_R > 2m` fails for bilinear transfers on a
+4th-order operator) for cratons. Alternatively the mixed form `lap w = m; D lap m + k w = q` solved by a coupled
+MG-preconditioned GMRES. Recommendation: Chebyshev-CG first; add MG only if profiling shows cratonic solves dominating.
+
+### 2.5 Implicit diffusion (hillslope, marine, tracer diffusion)
+
+Backward Euler with lumped mass: `(M + dt K) x = M b`, `K` the section 1.4 operator times face diffusivity, `M = A`.
+V1 already did this and proved the right post-fix: **after the final CG residual, redistribute the residual so
+`sum A x = sum A b` to round-off** (`surface/cube/diffusion.rs` header: "Volume ... kept to round-off"). Adopt verbatim:
+conservation to 1e-12 matters for the sediment budget and for continental felsic volume. Diffusivity at a face =
+arithmetic mean of the two cells; on a diagonal coupling use the least of the surrounding side means (keeps SPD where
+diffusivity jumps at the coast, V1's rule).
+
+### 2.6 2D energy balance model and tracer transport
+
+- **EBM:** `C dT/dt = S(1 - alpha(T)) - (A + B T) + div(D grad T)`. The existing code does 45 in-place Gauss-Seidel sweeps
+  (`climate.rs:161`, comment "converges at ANY N"). That is not true: GS reduces the lowest modes only at a rate
+  `1 - O((dx/L_d)^2)` where the damping length `L_d = sqrt(D/B)` (North-type values `D ~ 0.55`, `B ~ 2` W m^-2 K^-1 give
+  `L_d ~ 0.5 rad ~ 3300 km`) so about `(L_d/dx)^2` sweeps are needed: roughly 450 at N=64 and 1800 at N=128 [estimate].
+  45 sweeps under-converge increasingly with N. Use one V-cycle-preconditioned CG per Picard iteration of the ice-albedo
+  nonlinearity (3 to 5 iterations), or direct spectral (degree-1/2 Legendre) EBM as a validation baseline (North et al. 1981
+  `needs-doi-check`).
+- **Tracers / moisture:** flux-form finite volume with halo width 2: first-order upwind (as now) or MUSCL with a
+  limiter; scheme and corner fill follow Putman & Lin 2007; DG alternative Nair et al. 2005 (heavier, not needed at 24k-98k
+  cells). Mass conservation is exact for flux form with a single shared flux per edge (store the face flux once; both
+  cells use it with opposite sign).
+
+### 2.7 Per-solver iteration budget (feeds section 5)
+
+| solver | outer iterations per tectonic step | inner PCG iterations | preconditioner |
+|---|---|---|---|
+| thin-sheet viscoplastic (3-component) | 4 to 8 Picard | 8 | 1 V-cycle (3 components, vector operator costs about 3x scalar) |
+| flexure | 1 | 5 to 80 (Te dependent) | Chebyshev (or V-cycle for cratons) |
+| diffusion (hillslope + marine + sediment) | 1 to 3 solves | 4 to 6 | 1 V-cycle |
+| EBM (12 months, per climate update, not per tectonic step) | 3 to 5 Picard x 12 | 4 to 6 | 1 V-cycle |
+
+No retry, backoff, or auto-disable behaviours are proposed here: tolerances and iteration limits are ordinary solver
+parameters set in the spec, and a non-converged solve is reported in the step diagnostics, not silently altered.
+
+---
+
+## 3. Marker-in-cell: SoA layout and conservation guarantees
+
+### 3.1 Current state [read: `lithosphere.rs`]
+
+- `CrustMarker` (AoS, 56 B incl. padding): `pos [f64;3]`, `plate_id u16`, `is_cont bool`, six f32 (`h_felsic, h_mafic, h_sed,
+  h_keel, age, fantasy0`), `area_weight f32`. Seeded 4 per cell (`n*4`: 98,304 at N=64, 393,216 at N=128: the 100k to 400k of the brief).
+- Per step: rigid Rodrigues rotation per plate (exact on S^2, isometry, so area/density is preserved in the continuum);
+  three full rebins with `Vec<Vec<usize>>` (`cell_buckets`, 98k heap vectors at N=128, rebuilt 3x per step); resolve
+  ridge spawns, subduction culls, collision extrusion; project to grid by **count vote**.
+- The `step()` receives `_exec: &dyn Executor` but does not use it: the lithosphere step is serial.
+
+### 3.2 Findings (what can make a continental margin drift in V2)
+
+1. **Hard majority vote with ties favouring continent** (`cont_cnt * 2 >= bucket.len()` at `lithosphere.rs:~905`). A 2:2
+   cell becomes fully continental (`h_felsic` = mean of the continental markers, full-cell area); a 1:3 cell becomes
+   oceanic and its continental marker's felsic volume vanishes from the grid (`h_felsic = 0`) while staying in the marker
+   set. Grid felsic volume therefore differs from marker felsic volume by a margin-geometry-dependent, **sign-biased** amount
+   (ties up). `initial_felsic_vol_m3` monitoring on the grid cannot see the real conservation law.
+2. **Erosion back-projection amplifies at margins.** Step 0 applies the cell-mean change `df` to every continental marker
+   in the cell, but `df` was measured on the cell's grid value; for a cell holding 1 continental and 3 oceanic markers the
+   conservation-correct per-marker change differs by a factor equal to the continental fraction.
+3. **Density is uniform per cell, not per area.** Seeding is 4 per cell regardless of cell area, so initial density is
+   proportional to `1/A_c` (corner cells 30 % denser). Rigid rotation preserves area measure, so markers then flow toward
+   uniform-per-area density; the absolute count thresholds (`len() <= 1` triggers ridge spawn; `> 5` triggers crowding
+   extrusion) are applied to counts, so they behave differently in the 24 corner-adjacent faces than in face centres.
+   `area_weight = 0.25 * A_seed` is stored but not used for P2G.
+4. **Tunnelling:** `dt = 2 Myr` and 10 cm/yr is 200 km, 1.3 cells at N=64 and 2.6 at N=128; a thin arc or micro-continent can
+   pass through another plate between rebins without ever sharing a cell.
+5. **No resampling of categorical labels exists** (good): `is_cont` and `plate_id` are carried by the marker. This is the
+   structural reason V2 does not reproduce V1's margin walk (3.5).
+
+### 3.3 Target SoA layout
+
+```rust
+struct Markers {                 // M = 4 * 6 N^2 nominal (98,304 at N=64; 393,216 at N=128)
+    // hot: touched by rotate + locate every (sub)step: 26 B/marker
+    px: Vec<f64>, py: Vec<f64>, pz: Vec<f64>,   // unit vector, f64 on CPU (drift: f32 gives 0.4 m/step; 250 steps ~ 6 m, harmless,
+                                                //   but f64 keeps cross-platform determinism and costs 9 MB at N=128)
+    plate: Vec<u16>,
+    // warm: touched by binning/P2G: 8 B
+    cell: Vec<u32>,              // cached owning cell, refreshed each rebin
+    flags: Vec<u8>,              // bit0 is_cont, bit1 hyperextended/class, bit2 arc, ...
+    // cold: attributes, 28 B
+    area: Vec<f32>,              // exact area represented (a_m); sum_m a_m = 4 pi at all times (checked)
+    h_felsic: Vec<f32>, h_mafic: Vec<f32>, h_sed: Vec<f32>, h_keel: Vec<f32>, age: Vec<f32>, fantasy0: Vec<f32>,
+}
+```
+
+About 59 B/marker: 5.8 MB at N=64 and 23.2 MB at N=128 (a second `u32` permutation array for the sort adds 1.6 MB).
+The win over AoS is not size but **cache behaviour**: the rotate pass streams 26 B instead of 56 B and vectorises
+(`px,py,pz` plus a per-plate rotation matrix gather).
+
+**Binning without `Vec<Vec<_>>`:** counting sort by cell id into `cell_start[6N^2+1]` and `order[M]`
+(stable, deterministic, two passes of a 17-bit key; per-thread histograms merged in fixed order for Rayon).
+Replace `atan` in `locate` with a lookup of the `N+1` precomputed `tan` boundaries (binary search over 7 comparisons,
+no transcendental): about 10 to 15 ns versus about 40 ns [estimate]. Markers move 1 to 3 cells/step, so sorting every step
+is cheap and keeps the array spatially coherent.
+
+### 3.4 Conservation guarantees
+
+- **Area:** `sum_m a_m = 4 pi` (unit sphere) exactly; split gives children `a/2`, merge sums. Rigid rotation preserves
+  each `a_m`. Assert to 1e-12 each step.
+- **Conservative P2G.** For an *extensive* quantity `q_m` (thickness x area, i.e. volume `V_m = h_m a_m`), scatter with
+  weights **normalised over the marker's own stencil** `w_mc = tent(dxi) tent(deta) / sum_c' (...)`, `sum_c w_mc = 1`.
+  Then `sum_c V_c = sum_m V_m` holds identically, including at cube corners (3-cell stencil renormalised) and across face
+  edges. Grid thickness is `H_c = V_c / A_c`. For *intensive* attributes (age, temperature) use cell-side normalisation
+  `q_c = sum w q / sum w`. This replaces the hard vote and eliminates findings 1 and 2.
+- **Fractions and coastline:** `phi_c = sum_m w_mc a_m [is_cont] / A_c` is a smooth continental fraction in [0,1] (bilinear
+  tent kernel, partition of unity). The coast is the `phi = 0.5` contour (marching squares in `(xi,eta)`), giving sub-cell
+  position instead of cell-edge position. Cell classification for solvers uses `phi` weighting, not a vote.
+- **Conservative G2P (grid change onto markers),** e.g. erosion `dH_c`: interpolate bilinearly to markers
+  `d_m`, compute the implied `sum_m a_m d_m w` per cell, and add the residual back proportionally to weights (V1's
+  residual redistribution idea). Then `sum_m a_m d_m == sum_c A_c dH_c`.
+- **Voronoi area preservation vs tent kernels.** A spherical Voronoi/Delaunay marker tessellation (Du et al. 1999 centroidal
+  Voronoi ideas) gives exact per-marker areas but needs O(M log M) topology each step and complex splitting; the tent
+  kernel gives smooth conservative transfer in O(M). Use Voronoi **only as a diagnostic**: at keyframes, rasterise each
+  cell into 4x4 subsamples (1.6 M points at N=128), assign nearest marker via the cell buckets (about 0.2 s), and compare
+  the resulting continental area to `sum a_m [is_cont]` and to the `phi` integral; the difference is the area-drift metric.
+- **FLIP-style hybrid:** because markers carry only slowly changing material properties and move rigidly per plate
+  (no velocity transfer), PIC/FLIP smoothing issues (Brackbill & Ruppel 1986; Hu et al. 2018 MLS-MPM) do not apply to
+  velocity; they inform only the tent-kernel choice (linear weights avoid the cell-crossing noise of piecewise-constant weights).
+
+### 3.5 Population control without drifting margins (the PLT-664 lesson)
+
+What V1 measured (ledger `PLT-664`, decision log 2026-11-01): resampling a categorical label from the **nearest old
+sample** is unbiased in felsic mass but makes each interface a random walk: isolated columns "wander past the start's edge,
+27 after one resampling and 130 after 24" (about a fraction of a spacing each time), flecks and holes accumulate, and a one-way
+margin conversion ratchet built a zone around each fleck. V1's fix (PLT-852) was level sets with each piece's area kept,
+and a conservative remap lost 22 to 82 % of small bodies. The lesson for V2: **never regenerate a categorical label from
+neighbours**. Rules:
+
+1. **Label-preserving merge:** merge two markers only if `(plate, is_cont, class flags)` are equal; merged position is the
+   area-weighted normalised mean, merged `area = a1 + a2`, attributes area-weighted.
+2. **Label-preserving split:** a marker with `a > a_max` splits into two with `a/2` each, offset by +/- `0.25 * sqrt(a)` along the
+   direction of **least** local label gradient (gradient of `phi`), so the pair does not straddle the interface; centre of
+   mass and attributes are conserved, so the first moment of every class is exactly conserved.
+3. **Targets are per area:** `n_target(c) = 4 * A_c / A_mean` (3.1 in corner cells, 4.0 at face centre); split above
+   `2 n_target`, merge below `0.5 n_target`. Seeding uses area-proportional counts with blue-noise jitter (`4 A_c/A_mean`
+   markers, rounded stochastically with a per-cell seeded RNG) so initial density is uniform per area.
+4. **Spawn (ridge) and cull (subduction)** are the only operations that create/destroy labels; both conserve `sum a_m` by
+   assigning the removed/created area explicitly and are reported in an area ledger (`created, destroyed, net`).
+5. **Substep to avoid tunnelling:** `n_sub = ceil(v_max dt / (0.5 dx_min))`: 3 to 6 at N=64 and 6 to 10 at N=128 for
+   10 to 20 cm/yr and `dt = 2 Myr`. Pure rotation substeps cost about 15 ns/marker; rebin and collision resolution run each
+   substep only in cells with markers of more than one plate (boundary cells), which is a small fraction.
+6. **Margin walk acceptance harness (port V1's idea):** on a supercontinent initial condition with zero velocity, run 250
+   steps of the full population control; require static-margin edge count per spacing drift < 3 % (V1's metric: 2.16 to 2.13),
+   felsic marker area drift < 1e-9, and the largest landmass area drift < 0.5 %. Second test: rigid rotation of a 2000 km
+   continent about an axis through a cube corner for 250 steps: centroid error vs the analytic rotation < 0.05 dx,
+   area (`phi` integral) drift < 0.5 %.
+
+### 3.6 Determinism and threading
+
+`Executor` (Rayon in Tier 1/2, `mic-native` pools in Tier 3) must give identical results at any thread count:
+per-cell seeded RNG (`hash(seed, step, cell)`, never a shared stream), fixed-chunk reduction order (chunk by cell range,
+reduce chunks in index order), stable counting sort. V1 stated the same requirement for its V-cycle
+("a fixed list in a fixed order, so the cycle is the same at any thread count"). It is also a prerequisite for meaningful
+A/B diffs in the workbench (section 6.3).
+
+---
+
+## 4. O(1) spatial indexing and the local 3D SDF evaluation contract
+
+### 4.1 Scale bridge numbers
+
+World circumference `C` blocks (configurable; handoff lists 16,384 to 65,536; studio terrain preview uses 196,608). Metres per
+block (E-W at the equator) `m_b = 2 pi R / C = 40,030 km / C`:
+
+| C | m per block | macro cell N=64 (156 km) | macro cell N=128 (78 km) | 16-block chunk |
+|---|---|---|---|---|
+| 16,384 | 2,443 | 64 blocks (4 chunks) | 32 blocks (2 chunks) | 39 km |
+| 65,536 | 611 | 256 blocks (16 chunks) | 128 blocks (8 chunks) | 9.8 km |
+| 196,608 | 203.6 | 768 blocks (48 chunks) | 384 blocks (24 chunks) | 3.3 km |
+
+Vertical is independent: `land_m_per_unit = 10.5`, `ocean_m_per_unit = 30` (HeightMapping). At `C = 196,608` the
+vertical exaggeration is `203.6/10.5 = 19.4`. **Real-world geometry cannot be used as-is:** a 100 m wide waterfall is half a
+block wide while its 980 m drop is 93 blocks tall. Wonders must be authored in a game-isotropic block frame (4.2); a
+design default of minimum playable dimensions (river >= 3 blocks wide and >= 2 deep, cave >= 3x3, pool radius >= 4,
+fall >= 6) is suggested, as a reversible authoring default, not a rule.
+
+The world is mapped **equirectangular/cylindrical** (`cylindrical_to_dir`): E-W metres per block is `m_b cos(lat)`, so a feature
+defined geodesically would look stretched by `1/cos(lat)` in blocks (5.7x at 80 degrees). Decision flagged in section 8:
+recommended = define Natural Wonders in a local isotropic block frame anchored at `(lat, lon, azimuth)`; macro-derived
+features (rivers from drainage, basins) stay in sphere space and are rasterised through `dir`.
+
+### 4.2 Feature records and the index
+
+```rust
+#[repr(C)]
+struct Feature {                       // 48 B, in features.dtf (mmap-able, sorted by id)
+    id: u32, kind: u16, flags: u16,
+    seed: u64,
+    anchor: [f32; 2],                  // lat, lon radians
+    azimuth: f32, _pad: f32,
+    aabb: [i32; 6],                    // block-space x0,y0,z0,x1,y1,z1, INCLUDING the max blend margin
+    payload_off: u32, payload_len: u32 // parametric params or polyline vertices (f32 pairs)
+}
+```
+
+Kinds (index footprint is the AABB; one record never spans more than the macro cell it is filed under, plus its margin):
+
+| kind | geometry | 3D modifier (active only in AABB) | typical AABB at C=196,608 |
+|---|---|---|---|
+| river centreline / delta / fan | polyline per macro cell, width/depth profile; delta = fan of distributaries | none (2.5D carve, already in `sample_column`) | corridor 40 to 100 blocks wide, 300+ long |
+| waterfall / knickpoint | 1D lip point, drop `h`, plunge-pool radius | undercut cavern behind the sheet (ellipsoid subtract), plunge pool bowl, overhanging lip | pool r 40 + undercut 12; y from pool floor - 10 to lip + 6 |
+| escarpment / tepui | polyline cliff line + height + strata recession profile | cliff-and-bench strata overhangs via `x_c(y)` recession (4.4) | 20 to 60 blocks wide band |
+| volcano / caldera | centre, cone profile, caldera radius/depth | lava tubes (capsule chain), vents, caldera lake | r 120 to 400 |
+| crater / impact structure | centre, rim radius, depth, peak ring | none (2.5D); optional ejecta overhang | r 30 to 300 |
+| karst zone | polygon | cenote shafts (cylinder + bell ellipsoid, smooth union), towers (added capsules), spaghetti caves | 200 x 200 |
+| reef / atoll | ring polygon, lagoon | none (2.5D) except overhanging reef-wall notches | 100 to 600 |
+| natural arch | spanning capsule/torus | torus subtract through a fin | 30 x 15 x 40 |
+| noddy structure | `deeptime-noddy` event window | strata dips only; no extra SDF | per tectonic province |
+| pluton / ore body | ellipsoid / tabular body with grade | material assignment only (`ore_grade`), not geometry | from `deeptime.sites` |
+
+**Index: two-level bucket, O(1) per chunk.**
+
+- Level 0 (CSR over macro cells, `6N^2` entries): `cell_feat_start: Vec<u32>` (length `6N^2 + 1`) and `cell_feat_ids: Vec<u32>`.
+  A feature is filed in every macro cell its AABB (in lat/lon through the cylindrical map) overlaps; long linear features
+  are split into per-cell segments at bake time so records stay small. Size at N=128: 393 KB for starts plus
+  `4 B x total entries`; with 10^5 features and about 3 cells each, about 1.6 MB.
+- Chunk lookup: `chunk(cx, cz) -> dir (centre) -> mesh.locate(dir) -> candidates`, about 100 ns once per chunk, then an AABB
+  overlap test on each candidate (4 integer compares). Expected candidates per cell: 1 to 30.
+- Level 1 (only for macro cells with more than 16 records): a 16 x 16 sub-grid per cell (24 chunks per side at
+  N=128, C=196,608 gives sub-cells of 1.5 chunks) built lazily and cached; falls back to a linear scan otherwise.
+- Alternative considered: a cubed-sphere face quadtree (S2 cell hierarchy: 6 faces, quadtree levels 0 to 30, Hilbert-ordered
+  64-bit ids; s2geometry.io `verified-web`). It gives scale-free hierarchical queries and is the right choice if features
+  need range queries across many scales (e.g. "all features within 50 km"), but for chunk-resolution point queries the CSR
+  bucket is one array read versus a log-depth walk; keep S2-style ids as the **on-disk key** (sortable, mergeable between
+  runs) if cross-run feature sharing is needed.
+
+### 4.3 The evaluation contract
+
+```rust
+// deeptime-synth (Tier 1: no block ids, no MC concepts; materials are engine-agnostic ids)
+pub struct ChunkFeatureView<'a> { pub features: &'a [&'a Feature], pub y_min: i32, pub y_max: i32 /* union of AABBs */ }
+
+impl PlanetSynthesizer {
+    /// O(1): macro-cell bucket + AABB tests. Empty view => caller takes the existing 2.5D path unchanged.
+    pub fn chunk_features(&self, cx: i32, cz: i32, circ: f64) -> ChunkFeatureView<'_>;
+    /// Pure function of (world position, feature records, seed): no chunk-local state, no allocation.
+    pub fn voxel_material(&self, col: &ColumnSample, x: i32, y: i32, z: i32, view: &ChunkFeatureView) -> Material;
+    /// Interval test for whole 16^3 sections against all features: Inside | Outside | Mixed.
+    pub fn section_class(&self, view: &ChunkFeatureView, sx: i32, sy: i32, sz: i32) -> SectionClass;
+}
+```
+
+**Composition** (per voxel, only inside an AABB; elsewhere the existing `y <= H(x,z)` rule is used unchanged):
+
+```
+s_base   = (y - H(x,z)) / sqrt(1 + |grad H|^2)     // signed distance to the heightfield, 1-Lipschitz bound; > 0 = air
+s        = s_base
+for f in view.features inside AABB:
+    s = smax(s, -f.carve_sdf(p), k_f)              // subtract caves, pools, shafts, arches (smooth max)
+    s = smin(s,  f.add_sdf(p),   k_f)              // add towers, rim ridges, tepui walls (smooth min)
+solid = s < 0
+```
+
+`smin(a,b,k) = min(a,b) - h^2 k/4, h = max(k - |a-b|, 0)/k` (quadratic polynomial smooth minimum, Quilez, `verified-web`);
+`smax(a,b,k) = -smin(-a,-b,k)`. The blend radius `k` of each feature is included in its AABB margin, which makes the
+result a pure function of the world position: **two chunks that overlap a feature compute identical voxels** (acceptance test
+below). Prior art for combining a base heightfield with bounded implicit 3D primitives: Peytavie et al. 2009 (arches and
+material layers), Becher et al. 2017 (feature-based volumetric terrain), Paris et al. 2019 (implicit 3D features for terrain
+amplification) (section 7).
+
+**Cost model and fast paths.**
+
+- Ordinary chunk: `view` is empty: **zero extra work**, today's 1 to 2 ms path (4.5), including `EmptyAir`,
+  `SingleValue` deep-rock, and open-ocean `SingleValue` skips.
+- Feature chunk: only the voxels in `(chunk footprint) x (AABB y-range)` are evaluated; the section classification
+  first tests the 9 sample points (8 corners and centre) of each 16^3 section against each feature SDF with Lipschitz bound `L`
+  (1 for true SDF primitives, `1 + A f` for noise-perturbed ones): if `|s| > L * 0.5 * 16 * sqrt(3) = 13.9 L` the section
+  is wholly inside or outside and is written as `SingleValue`/`EmptyAir` with no per-voxel work. Only **mixed** sections
+  evaluate 4,096 voxels. Per-voxel cost with 1 to 3 SDFs and one noise octave: about 30 to 80 ns [estimate]; a worst
+  case of 12 mixed sections x 4,096 x 60 ns = 3 ms. Wonder chunks are well under 0.1 % of all chunks, so mean throughput is
+  unchanged.
+- Existing skip tests in `chunk_fill.rs` must treat feature AABBs as obstacles: `chunk_max_y = max(chunk_max_y, view.y_max)`
+  (towers/arches rise above the surface), and the deep-bedrock `SingleValue` skip is valid only if the section does not
+  intersect any AABB (caves below `chunk_min_bed_y - 96`).
+
+### 4.4 Overhangs, caves and strata: the SDF recipes
+
+- **Plunge pool + undercut waterfall:** heightfield carve for the pool bowl (`H -= depth * smoothstep(r)`), plus an
+  ellipsoid subtract behind the falling sheet (centre at the base, semi-axes `(w/2, h_under, d_under)`) smooth-maxed into the cliff;
+  the lip is an added half-capsule so the water edge overhangs by `d_under`.
+- **Cliff-and-bench strata (escarpment/tepui):** the cliff face is `x_c(y) = x_0 + sum_k r_k(y)` where `r_k` is the recession
+  of stratum `k` set by `deeptime-noddy` erodibility contrast (existing `rock_def.erodibility`): soft shale recedes
+  (negative `r_k`), resistant caprock overhangs. `s_cliff = (x - x_c(y)) * sign` is non-monotone in `y`, which is
+  exactly an overhang a 2.5D heightfield cannot represent. Bench = a flat `H` shelf at each caprock base.
+- **Cenote / karst:** vertical cylinder `s = sqrt(x^2+z^2) - r(y)` with bell flare `r(y)` below the water table, smooth-unioned
+  with an ellipsoid chamber; towers are added capsules clipped by the heightfield; spaghetti caves reuse the existing
+  two-noise `n1^2 + n2^2 < thr` test, but **restricted to the karst AABB** and gated by `cave_factor`, instead of being
+  evaluated for every deep voxel.
+- **Lava tubes:** capsule chain along a downslope path from the vent, radius 2 to 6 blocks, with a thin shell wall
+  (`abs(s_tube) < wall` assigns basalt).
+- **Material assignment inside the AABB** uses the existing `structure.cells[cell].rock_at(...)` strata and the deposits'
+  `ore_grade`; feature SDF decides solid/air only.
+
+### 4.5 Throughput budget for the ordinary path (and how to protect it)
+
+Today `synthesize_patch` calls `sample_column` 256 times per chunk; each call locates the cell, does about 10 bilinear mesh
+samples (2 `atan` and up to 4 `lookup`s each, more at seams), and evaluates about 6 band-limited multi-octave noises, so roughly
+2 to 3 us/column [estimate] (0.5 to 0.8 ms/chunk) plus 15 to 25 active sections of block filling (0.3 to 0.5 ms): consistent with the
+documented target of 1 to 1.5 ms per 80-section chunk, not measured here. Highest-value, feature-independent optimisation:
+
+- **`ChunkMacroContext`:** a 16-block chunk (3.3 km at C=196,608) lies inside one or at most four macro cells (78 to 156 km).
+  Sample all macro fields (`elevation, glacial, discharge, h_felsic, h_sed, crater, fantasy, 4 dynamics fields`) on a
+  5x5 lattice once per chunk and bilinearly interpolate in block space per column. That replaces about 10 x 256 `sample_f32`
+  calls by about 10 x 25 plus a cheap bilinear per column, estimated to cut column time by about 50 %.
+- Hoist octave rolloff tests (`bandlimited_*`: `cells_per_wave` is chunk-constant because `sample_spacing_rad` is constant
+  within a chunk): compute the active octave count once per chunk per noise.
+- Keep the three `MNC1` fast-skips; the active-section count, not 80, drives cost.
+
+### 4.6 `mic-native-bridge` `MNC1` and `deeptime-ffi` impact
+
+- `ChunkHeader.flags` (currently 0) may carry `bit0 = has_3d_features` for diagnostics/prefetch policy; the `MNC1` byte format
+  itself does not change: features only change which sections are materialised.
+- `surfaceY[256]`/`oceanFloorY[256]` heightmap arrays in the header are **column maxima** and must be computed from the voxels
+  when a feature adds overhangs above the surface (top-most non-air) so `WORLD_SURFACE_WG` stays valid; for carve-only features
+  they are unchanged. Feature code returns per-column `top_y/bottom_y` so no 1,280-block rescan is needed.
+- `deeptime-ffi`: `deeptime_query_point_3d` gains a v2 query struct with `flags` and `Point3DSample` gets
+  `feature_id: u32` and `is_overhang: bool`; keep v1 symbols for ABI stability.
+- Tier isolation: `deeptime-synth` returns `Material` (`kind, rock_id, ore_grade, ...`), never block ids. Today
+  `chunk_fill.rs` also hard-codes the grass/dirt/sand/snow layering (a Tier 3 file deciding geology). Move that layering to
+  `deeptime-synth` as an engine-agnostic `SurfaceCover` enum so the **same function** feeds `MNC1`, the DTVA slicer (6.5) and
+  the DH LOD bridge.
+
+### 4.7 Acceptance tests
+
+1. **Seam determinism:** for random voxels inside a feature AABB, evaluating via two different chunk windows gives bit-identical
+   `Material`.
+2. **Zero-cost proof:** for chunks with an empty `ChunkFeatureView`, output `MNC1` bytes are byte-identical to the pre-feature code
+   (golden hash over 10,000 random chunks), and a Criterion bench shows no regression.
+3. **Skip soundness:** randomised comparison of `section_class` against exhaustive 4,096-voxel evaluation: zero false
+   `Inside/Outside` classifications over 1e6 sections (Lipschitz bound must be conservative).
+4. **Overhang correctness:** a waterfall fixture has air under the lip for `y` below the lip at the cliff `x`, water in the pool,
+   and a monotone-in-`y` heightfield column elsewhere.
+
+---
+
+## 5. Concrete memory and performance budgets
+
+### 5.1 Memory (R = 6371 km, f32 fields unless stated)
+
+| item | N=64 (24,576 cells) | N=128 (98,304 cells) | note |
+|---|---|---|---|
+| one f32 field | 98 KB | 393 KB | |
+| mesh geometry today | 8.7 MB | 34.7 MB | 353 B/cell, `usize` tables [read] |
+| geometry + operators proposed (fine level; weights `f32`, `nbr8` `u32`, LS gradient `W_k`, face normals) | 5.7 MB | 22.8 MB | about 232 B/cell |
+| multigrid levels (geometry + coefficients, sum 1/4 + 1/16 + ...) | +1.9 MB | +7.6 MB | |
+| ~90 live f32-equivalent state fields (lithosphere ~25, surface ~20, climate ~20, dynamics ~15, solver ~10) | 8.8 MB | 35 MB | 360 B/cell |
+| solver workspace (MG vectors: x, b, r, tmp per level; 3-component Stokes) | 3.7 MB | 15 MB | about 150 B/cell |
+| markers SoA, 59 B (plus sort permutation) | 5.8 MB (+0.4) | 23.2 MB (+1.6) | M = 98,304 / 393,216 |
+| one `SimKeyframe` (15 f32 + vel 12 B + `plate_id` 2 B + koppen 1 B + `rock_id` 2 B = 77 B/cell) | 1.9 MB | 7.6 MB | |
+| 27 keyframes held in RAM (current studio: `frame_stride = total/25`) | 51 MB | **204 MB** | what `RunData.frames` retains today |
+| **working set, keyframes on disk (3 LRU)** | **about 35 MB** | **about 140 MB** | well under the <1 GB target |
+| **working set, keyframes in RAM (today)** | about 80 MB | about 340 MB | |
+| GPU-resident (fields + operators, no markers) | about 20 MB | about 70 MB | vs V1 `DEFAULT_BUDGET` 3 GiB: not a constraint |
+
+### 5.2 Per-cycle cost model (single core unless stated) [estimate]
+
+Unit costs assumed: 9-point matrix-free sweep (9 coefficient reads + neighbour reads, about 45 B/cell) 10 GB/s per core;
+Rayon parallel-region overhead 10 to 20 us each; marker rotate 40 ns, `locate` 12 ns (tan-LUT), counting sort 30 ns,
+P2G 40 ns.
+
+| quantity | N=64 | N=128 |
+|---|---|---|
+| fine-level sweep | 0.11 ms | 0.44 ms |
+| V-cycle (about 8.7 sweep-equivalents, includes 1.33 geometric factor) | 0.96 ms | 3.8 ms |
+| 3-component V-cycle (Stokes) | 2.9 ms | 11.4 ms |
+| Rayon V-cycle, 8 cores (40 parallel regions x 15 us = 0.6 ms overhead) | not worthwhile (about 0.9 ms), **keep single-threaded** | about 1.1 ms (3.5x), worthwhile |
+| thin-sheet solve per step: 5 Picard x 8 PCG x V-cycle3 | 115 ms | 456 ms |
+| flexure + diffusion + misc (about 30 % extra) | +35 ms | +140 ms |
+| markers per step (125 ns x M, includes substep rotates) | 12 ms | 49 ms |
+| **per tectonic step** | **about 160 ms** | **about 645 ms** |
+| **250 steps (500 Myr, dt = 2 Myr) single core** | **about 40 s** | **about 160 s** |
+| 250 steps, Rayon 8 cores (parallel over markers and N=128 cycles; N=64 parallel over independent solves) | about 25 s | about 45 s |
+| EBM (per climate update: 12 x 4 Picard x V-cycle) | 46 ms | 180 ms |
+
+These bracket the documented target (V2 `ARCHITECTURE.md`: N=64 "tens of seconds to about 2 minutes", <256 MB) but are not a
+measurement; they assume the section 1.4 operators and Chebyshev-preconditioned CG replace the current relaxations, and
+that the current serial `Vec<Vec<usize>>` binning is replaced (section 3.3). The existing `lithosphere::step` is serial.
+
+### 5.3 `wgpu` compute parity: dispatch sizing
+
+Kernel layout: workgroup `16 x 16 x 1` (256 invocations, the WebGPU-guaranteed maximum; same as V1's `WORKGROUP = 16`),
+`global_invocation_id.z = face`.
+
+| level N | dispatch `(ceil(N/16), ceil(N/16), 6)` | groups | threads |
+|---|---|---|---|
+| 128 | (8, 8, 6) | 384 | 98,304 |
+| 64 | (4, 4, 6) | 96 | 24,576 |
+| 32 | (2, 2, 6) | 24 | 6,144 |
+| 16 | (1, 1, 6) | 6 | 1,536 |
+| 8 | (1, 1, 6), 64 of 256 threads active | 6 | 384 |
+| halo exchange | `(ceil(N H / 64), 4, 6)`, workgroup 64 | 6 to 24 | `24 N H` |
+
+V1's `BAND_CELLS = 1 << 22` banding (a guard against the ~2 s OS GPU watchdog) is irrelevant here (98k cells), but harmless.
+Constraints to design for: WebGPU default `maxStorageBuffersPerShaderStage = 8` (`verified-web`, W3C WebGPU spec): a kernel
+cannot bind 20 field buffers; pack fields into **one large storage buffer with per-field offsets** (or request the adapter's
+full limits as V1 does: `required_limits = adapter.limits()`). WGSL core has no `f64` and only `u32/i32` atomics
+(`needs-doi-check`: confirm against the WGSL spec): consequences are (a) all global sums (mass conservation, CG dot products)
+use a fixed-order two-stage tree reduction with Kahan/compensated or `f64` accumulation on the CPU, as V1 did; (b) marker P2G
+scatter stays on the CPU (a GPU variant would need fixed-point `u32` atomics and still loses determinism of the sum order);
+(c) viscosity stored as `log10(eta)`.
+
+**Fusing the coarse tail.** Levels N<=16 (6 x 16^2 = 1,536 cells at most) fit in 6 workgroups' shared memory, and level 8
+fits one workgroup per face; fuse the whole sub-V-cycle for N<=16 (smoothing, restriction, coarse Chebyshev, prolongation) into one
+dispatch with `workgroupBarrier()` per face plus a cross-face halo step: removes about half the dispatches (about 25 of about 50 per V-cycle).
+
+### 5.4 Readback minimisation
+
+V1's own conclusion [V1-measured, `gpu-compute.md` sections 9, 12, 15]: resident stencils ran 3 to 9x faster than 8 CPU
+threads; kernels whose fields cross the bus every call gained 1.2x; the diffusion V-cycle (CG on CPU, residual up and correction
+down each iteration) **broke even over 1000 Myr** because "the per-iteration transfers eat the cycle's gain on this APU".
+Design consequences:
+
+- Keep the **whole step resident**: PCG vectors, dot products (two-stage device reduction), Picard viscosity update, flexure and
+  diffusion all on device; the CPU orchestrates only dispatch order.
+- Convergence checks: run `K = 4` PCG iterations back-to-back (no readback), then one 8-byte scalar through a mapped staging
+  buffer; asynchronous `map_async` overlapped with the next batch. About 2 readbacks per Picard iteration instead of per CG iteration.
+- Bulk readback only at keyframes: N=128 keyframe 7.6 MB (about 0.7 ms at 12 GB/s PCIe 3; shared-memory APUs map in place),
+  27 per run.
+- Markers remain on the CPU in all configurations; the device sees only `H_c, phi_c, ...` uploaded once per step (about 1 to 3 MB at N=128).
+
+### 5.5 CPU vs GPU wall-clock at N=64 and N=128 [estimate]
+
+| | CPU single core | CPU Rayon 8 | GPU resident (mid-range dGPU/iGPU) |
+|---|---|---|---|
+| V-cycle N=64 | 0.96 ms | about 0.9 ms | latency-bound: about 50 dispatches x 10 to 20 us = 0.5 to 1.0 ms |
+| V-cycle N=128 | 3.8 ms | about 1.1 ms | 0.5 to 1.0 ms (fine-level bandwidth: 5 MB / 250 GB/s = 0.02 ms per sweep) |
+| 250-step run N=128 | about 160 s | about 45 s | about 25 to 35 s (markers 12 s stay on CPU) |
+
+At 24k to 98k cells the GPU's **launch latency, not bandwidth**, dominates; break-even versus Rayon is around N=256
+(393k cells: CPU V-cycle 15 ms single / about 4 ms Rayon, GPU about 1 ms). Recommendation: **CPU Rayon is the reference and
+default for N <= 128; the `wgpu` path is for N >= 256 experiments** and for bit-parity testing (tolerances, not bitwise:
+FMA and 2.5-ULP WGSL division differ from CPU, as V1 documented). A GPU-vs-CPU parity test compares fields after one full step
+within `1e-4` relative for smooth fields; chaotic nonlinear branches (Picard on a plastic yield surface) are compared
+statistically over seeds, as V1 did.
+
+### 5.6 Measurement protocol (to convert estimates to data)
+
+1. `criterion` benches: `sweep_9pt` (N=32..256), `vcycle` (scalar and 3-component), `pcg_flexure(Te)`, `markers_rebin`,
+   `chunk_fill` (ordinary / feature / ocean / alpine / empty-air, 10,000 random chunks each).
+2. `deeptime bench --preset earthlike --face-res 64|128 --compute cpu|gpu --threads 1|8` printing per-phase laps (V1's `compute[...]`
+   gauge pattern).
+3. Run on the shared worker/bench systems, **not on the laptop**, GPU runs only on a real adapter (lavapipe only for functional tests).
+4. Record: cold/warm, thread count, solver iteration histograms, and peak RSS (`/usr/bin/time -v`).
+
+---
+
+## 6. Scientific workbench and dual 3D slicer (`deeptime-studio`)
+
+### 6.1 Today [read: `server.rs`, `render.rs`]
+
+An in-process HTTP/1.1 + SSE server (`std::net`, no async runtime). `RunData` holds `frames: Vec<Arc<SimKeyframe>>`
+(`frame_stride = total/25`, so about 27 frames), `world: Option<Arc<PlanetWorld>>` and `png_cache: HashMap<(frame, layer, w, h), Vec<u8>>`,
+**all in memory and lost on restart**. 16 catalogued 2D layers plus dynamics layers; routes include `/api/runs/{id}/frames/{f}/layer/{l}.png`,
+`.../heightmap.bin`, `.../vectors`, `/terrain`, `/section`, `/inspect`, `/sites`, `/events`, dynamics `step|impulse|reset`.
+There is no run persistence, no tile pyramid (whole-globe PNGs per request), no A/B comparison and no voxel export.
+V1 had all of these (`deeptime-tiles`, `area3d.js`).
+
+### 6.2 `.dtrun` disk store
+
+```
+<name>.dtrun/
+  manifest.json        { schema:2, run_id, build:{git,features}, spec:PlanetSpec, seed, N, steps, dt_myr,
+                         status, created_pt, frames:[{idx,time_myr,file,bytes,blake3}], layers_version }
+  frames/000000.dtf    one file per keyframe, immutable once written (write temp + fsync + rename)
+  checkpoints/ckpt_0100.dtck   full resumable state (fields + markers SoA + RNG + mantle/plume state)
+  markers/000025.dtm   optional marker snapshot (SoA, LZ4) for the density/area diagnostics layers
+  events.jsonl  sites.json  features.dtf
+  dynamics/  dyn_0000.bin ...
+  tiles/<render_version>/<layer>/<frame>/<z>/<x>_<y>.png      content-addressed cache; safe to delete
+```
+
+- **`.dtf` frame:** the existing `DTLY` layer codec extended with a field directory: header (`magic "DTFR", version, N, frame_idx,
+  time_myr`), directory of `(field_id u16, dtype, offset, len)`, then per-field blocks `byte-shuffle (4 B planes) + LZ4`.
+  Smooth f32 fields compress about 3 to 4x with shuffle. N=128 frame: 7.6 MB raw to about 2.3 MB; 27 frames about 62 MB on disk.
+- **Writer:** the run thread hands `Arc<SimKeyframe>` to a bounded writer thread (Tier 2 may own threads; Tier 3 may not), so
+  I/O never blocks the step; at most 3 frames stay resident (LRU) for serving.
+- **Resumability / determinism:** the same `(spec, seed, build)` produces bit-identical frames at any thread count (section 3.6);
+  `manifest.build` records the git hash so A/B comparisons can warn on mismatched builds.
+- **Run id safety:** reject ids not matching `^[a-z0-9_-]{1,64}$`; resolve paths with `canonicalize` and require the store root prefix
+  (the current router matches path segments, so add this when routes touch the filesystem).
+
+### 6.3 Layers (55+) and on-demand rendering
+
+A **layer registry** replaces the hand-written `layer_catalog` match arms:
+
+```rust
+struct LayerSpec { id: &'static str, group: Group, unit: &'static str, deps: &'static [FieldId],
+                   kind: Scalar|Categorical|Vector, range: RangePolicy /*fixed | robust p1..p99 | symmetric*/,
+                   ramp: Ramp, kernel: fn(&FrameView) -> LayerData /*per-cell f32/u16*/ }
+```
+
+Derived layers are computed per cell from stored fields on first request (`kernel`) and memoised per `(frame, layer)`;
+stored fields are never duplicated. Proposed set (groups, 58 layers):
+
+- **Tectonics (10):** plates, plate speed, velocity vectors, divergence, strain rate (second invariant), damage, crust age, boundary type, subduction flux, volcanic flux.
+- **Crust & isostasy (10):** elevation, relief shading, crustal thickness, felsic, mafic, sediment, lithospheric thickness, Te (effective elastic thickness), Airy anomaly, flexural deflection, dynamic topography.
+- **Surface & hydrology (10):** bathymetry, water depth, slope, curvature, drainage area, discharge, river order, lake/endorheic mask, sediment flux, erosion/deposition rate, ice thickness.
+- **Climate (12):** mean/summer/winter temperature, annual range, precipitation, P-PET, runoff, Koppen class, wind (u,v), orographic precip, sea ice, snow line, albedo.
+- **Geology & deposits (8):** surface rock, rock family, bedding dip, structural domain (noddy), karst propensity, prospectivity per deposit class (porphyry Cu, MVT, sedex, placer Au, BIF Fe, petroleum, coal) as one layer each, impact structures.
+- **Dynamics (5):** live temperature, snowpack, sea ice, fallout deposition, tracer plume.
+- **Numerics diagnostics (6):** cell area ratio, marker density per area, marker count, continental fraction `phi`, solver residual map, seam error map (e.g. max |halo mismatch|).
+- **Natural Wonders (3):** feature footprints, feature kind density, river corridors.
+
+**Tile pyramid** (as V1 `deeptime-tiles`): equirectangular, 256 px tiles, `2^(z+1) x 2^z` tiles per zoom, `x` wraps. Pixel footprint at zoom `z` is
+`40,030 km / (512 * 2^z)`: z=0: 78 km/px (one N=128 cell per pixel), z=1: 39 km, z=2: 20 km (4 pixels per cell, the last
+native zoom for macro data). Pixel `(i,j)` -> direction -> `locate` -> bilinear `sample_f32`: about 60 ns, so a tile is
+about 4 ms of sampling plus 5 to 8 ms of PNG encoding (about 10 to 15 ms uncached, [estimate]); a 16x8 z=3 overview of
+128 tiles renders in about 1.5 s single-threaded, 0.3 s on 8 cores. **Zoom >= 3 uses `deeptime-synth`** (`sample_column`,
+about 2 to 3 us/px) so detail shown matches what the game generates: 65k px = about 160 ms/tile single core, about 25 ms on 8 cores,
+cached forever. Frames are immutable, so tiles are served with `ETag = hash(run, frame, layer, z, x, y, render_version)` and
+`Cache-Control: public, immutable`.
+
+Routes (additions in bold):
+
+| route | purpose |
+|---|---|
+| `GET /api/runs` | list runs (scans store root; cheap `manifest.json` reads) |
+| `GET /api/runs/{id}/layers` | **registry with deps, ranges, legends** |
+| `GET /api/runs/{id}/tiles/{layer}/{frame}/{z}/{x}/{y}.png` | **on-demand tile** |
+| `GET /api/runs/{id}/frames/{f}/layer/{l}.png` | existing whole-globe PNG (kept) |
+| `GET /api/diff?a={run}:{frame}&b={run}:{frame}&layer={l}&mode=abs\|rel\|sign` + `/tiles/...` | **A/B difference tiles + stats** |
+| `GET /api/runs/{id}/area?lat&lon&size_blocks&y0&y1&frame` | **DTVA v2 voxel stream** (6.5) |
+| `GET /api/runs/{id}/probe?lat&lon` | existing inspect, extended with feature lists |
+
+### 6.4 A/B split-screen diffing
+
+- **Pairing:** same `N` required for grid diffs (else resample B to A's mesh with `CubedSphere::resample_to`, flagged in the UI).
+- **Diff modes (per cell, on the grid, then rendered):** `A-B` (diverging ramp symmetric about 0, range = robust p99 of
+  `|A-B|` across the pair so one outlier does not wash out the map), relative `(A-B)/(|A|+|B|+eps)`, and sign/agreement for
+  categorical layers (plates, rock, Koppen: agree/disagree colouring).
+- **Statistics panel (area-weighted with `A_c`):** mean difference, RMS, pattern correlation, land-fraction difference, hypsometric
+  curve overlay and a two-sample Kolmogorov-Smirnov distance of elevation, plus a `PlanetSpec` diff table.
+- **Interpretation guard:** with the *same seed and spec* the maps differ only by the changed parameter (needs the determinism of
+  3.6); with different seeds the diff is a statistical comparison and the UI says so (hide the point-wise map by default,
+  show statistics and the hypsometric overlay).
+- **Split-screen sync:** one shared `ViewState {lat, lon, zoom, frame, layer}` for 2D (`position: absolute` divider drag), and for
+  3D a shared camera and cut-plane; each side pulls its own tiles (`run`, `frame`), so tile caches are independent and per-run.
+
+### 6.5 `DTVA` v2 voxel stream and the dual 3D slicer
+
+V1 format [read: `area3d.js`, `decode`]: magic `DTVA`, `u32` version, `u32` JSON header length, JSON header with `sections`
+(name -> offset,count into typed arrays, aligned to 4 B), `blocks` table (id, category `rock|crust|soil|plant|water|lava|ore`, ore
+material), `strata` (`k`, class names, `strata_tops: Int16Array`, `strata_classes: Uint8Array`), `bodies` (deposit bodies with
+voxel counts), optional gzip. Client greedy-meshes 32^3 sections (`S = 32`), re-meshes only sections a cut/toggle/colour change touches,
+and supports `cuty`, `sec=x|z`, `secpos`, `colour=block|strata|body`, presets `all|nostone|ores`, click-pick with the site's
+"why here" chain.
+
+V2 (`version = 2`), keeping the container so `area3d.js` needs only a decode branch:
+
+- Header JSON adds: `origin_block [x,z]`, `size_blocks [sx,sy,sz]`, `y_min`, `material_table` (engine-agnostic `Material`
+  ids -> category, color, ore material; **no Minecraft block ids**, since Tier 2 must not import them), `features` (id, kind,
+  AABB, name) and `sites`.
+- Voxel payload = list of non-empty **32^3 sections**: `(sx,sy,sz) u16 x3, encoding u8, len u32, data`, with encodings
+  `0 empty`, `1 single(u16)`, `2 palette4`, `3 palette8`, `4 raw u16` (mirrors `MNC1`'s section compaction, so the
+  producer is a straightforward re-use of the chunk pipeline's section logic).
+- **Producer = the shared `deeptime-synth` material evaluator** (4.6) called through a `VoxelSink` trait; `deeptime-mc-plugin`
+  maps `Material -> block id` for the game, the studio maps `Material -> colour/category` for the slicer. This is the only way to
+  guarantee the slicer displays what the game generates (the original handoff intent for an `area3d`-grade slicer).
+- **Size and time [estimate]:** a 256 x 256 x 384 region = 25 M voxels, 65,536 columns x 2.5 us = 0.16 s plus about 0.05 s fill (air sections
+  skipped) on one core; payload about 64 columns x 6 active sections x about 3 KB = 1.2 MB raw, about 300 KB gzipped. Stream with
+  `Transfer-Encoding: chunked`, sections ordered nearest-the-cursor-first so the client meshes while loading;
+  `Content-Encoding: gzip` lets `fetch` decompress natively (V1 used `DecompressionStream`). Client greedy meshing (Lysenko 2012,
+  `verified-web`: slice-wise quad merging, linear in volume, within a constant factor of optimal quad count) at about 1 to 3 ms/section =
+  about 1 s for 384 sections in a Web Worker.
+- **Dual slicer:** two `Area3D` instances (A: run/frame, B: run/frame), one shared camera and cut state (`cuty`, `sec`, `secpos`,
+  `colour`, `preset`). **Voxel diff overlay:** both streams use the same `(sx,sy,sz)` lattice, so the diff is a per-section
+  compare: sections identical by `single/empty` or by hash are skipped; differing voxels are drawn red (in A not B) and blue (in B not A)
+  while unchanged geometry is dimmed. Strata and ore views diff by class/body id.
+- **Cost guard:** cap `size_blocks` at 512 x 512 columns and `y` span at 1,280 per request, and make requests cancellable
+  (client abort closes the socket; server checks a `cancelled` flag per 32-column batch).
+
+---
+
+## 7. References (with verification tags)
+
+Tags: `verified-web` = metadata matched in the Crossref API or the page fetched during this session; `from-v1-bib` = in
+V1's `docs/science/bibliography.md` (verified there); `needs-doi-check` = cited from memory, metadata unconfirmed here.
+Where a DOI is given it was returned by Crossref; no DOI below was constructed.
+
+**Cubed sphere, finite volume, multigrid**
+
+1. Ronchi, C., Iacono, R., Paolucci, P. S. (1996). The "Cubed Sphere": a new method for the solution of partial differential
+   equations in spherical geometry. J. Comput. Phys. 124, 93-114. doi:10.1006/jcph.1996.0047. `verified-web`
+2. Rancic, M., Purser, R. J., Mesinger, F. (1996). A global shallow-water model using an expanded spherical cube: gnomonic versus
+   conformal coordinates. Q. J. R. Meteorol. Soc. 122, 959-982. doi:10.1002/qj.49712253209. `verified-web`
+3. Putman, W. M., Lin, S.-J. (2007). Finite-volume transport on various cubed-sphere grids. J. Comput. Phys. 227. doi:10.1016/j.jcp.2007.07.022. `verified-web` (volume/pages not read back; `fill_corners` rule cited as in V1 `cube.rs`).
+4. Nair, R. D., Thomas, S. J., Loft, R. D. (2005). A discontinuous Galerkin transport scheme on the cubed sphere. Mon. Wea. Rev. 133, 814-828. doi:10.1175/mwr2890.1. `verified-web`
+5. Ullrich, P. A., Jablonowski, C., van Leer, B. (2010). High-order finite-volume methods for the shallow-water equations on the
+   sphere. J. Comput. Phys. 229, 6104-6134. doi:10.1016/j.jcp.2010.04.044. `verified-web`
+6. Sadourny, R. (1972). Conservative finite-difference approximations of the primitive equations on quasi-uniform spherical grids.
+   Mon. Wea. Rev. 100, 136-144. doi:10.1175/1520-0493(1972)100<0136:cfaotp>2.3.co;2. `verified-web`
+7. Brandt, A. (1977). Multi-level adaptive solutions to boundary-value problems. Math. Comp. 31, 333-390.
+   doi:10.1090/s0025-5718-1977-0431719-x. `verified-web`
+8. Briggs, W. L., Henson, V. E., McCormick, S. F. (2000). A Multigrid Tutorial, 2nd ed. SIAM. doi:10.1137/1.9780898719505. `verified-web`
+9. Trottenberg, U., Oosterlee, C. W., Schueller, A. (2001). Multigrid. Academic Press. `needs-doi-check`
+10. Adams, M., Brezina, M., Hu, J., Tuminaro, R. (2003). Parallel multigrid smoothing: polynomial versus Gauss-Seidel.
+    J. Comput. Phys. 188, 593-610. doi:10.1016/s0021-9991(03)00194-3. `verified-web`
+11. Baker, A. H., Falgout, R. D., Kolev, T. V., Yang, U. M. (2011). Multigrid smoothers for ultraparallel computing.
+    SIAM J. Sci. Comput. 33, 2864-2887. doi:10.1137/100798806. `verified-web`
+12. May, D. A., Brown, J., Le Pourhiet, L. (2015). A scalable, matrix-free multigrid preconditioner for finite element
+    discretizations of heterogeneous Stokes flow. Comput. Methods Appl. Mech. Eng. 290, 496-523. doi:10.1016/j.cma.2015.03.014. `verified-web`
+13. Gmeiner, B., Ruede, U., Stengel, H., Waluga, C., Wohlmuth, B. (2015). Performance and scalability of hierarchical hybrid multigrid
+    solvers for Stokes systems. SIAM J. Sci. Comput. 37, C143-C168. doi:10.1137/130941353. `verified-web`
+14. Burstedde, C., Wilcox, L. C., Ghattas, O. (2011). p4est: scalable algorithms for parallel adaptive mesh refinement on forests of
+    octrees. SIAM J. Sci. Comput. 33, 1103-1133. doi:10.1137/100791634. `verified-web` (context for hierarchical cube-face forests; not used directly)
+
+**Lithosphere mechanics and flexure**
+
+15. England, P., McKenzie, D. (1982). A thin viscous sheet model for continental deformation. Geophys. J. R. Astron. Soc. 70, 295-321.
+    doi:10.1111/j.1365-246x.1982.tb04969.x. `verified-web`
+16. Kong, X., Bird, P. (1995). SHELLS: a thin-shell program for modeling neotectonics of regional or global lithosphere with faults.
+    J. Geophys. Res. 100, 22129-22131. doi:10.1029/95jb02435. `verified-web`
+17. Beuthe, M. (2008). Thin elastic shells with variable thickness for lithospheric flexure of one-plate planets.
+    Geophys. J. Int. 172, 817-841. doi:10.1111/j.1365-246x.2007.03671.x. `verified-web`
+18. Houseman, G., England, P. (1986). Finite strain calculations of continental deformation 1. Method and general results for convergent zones. J. Geophys. Res. 91. `needs-doi-check`
+19. Burov, E. B., Diament, M. (1995). The effective elastic thickness (Te) of continental lithosphere. J. Geophys. Res. 100. `needs-doi-check` (cited by V2 `surface.rs`)
+20. North, G. R., Cahalan, R. F., Coakley, J. A. (1981). Energy balance climate models. Rev. Geophys. Space Phys. 19, 91-121. `needs-doi-check`
+
+**Marker-in-cell, particles, interface tracking**
+
+21. Harlow, F. H., Welch, J. E. (1965). Numerical calculation of time-dependent viscous incompressible flow of fluid with free surface.
+    Phys. Fluids 8, 2182-2189. doi:10.1063/1.1761178. `verified-web`
+22. Brackbill, J. U., Ruppel, H. M. (1986). FLIP: a method for adaptively zoned, particle-in-cell calculations of fluid flows in two
+    dimensions. J. Comput. Phys. 65, 314-343. doi:10.1016/0021-9991(86)90211-1. `verified-web`
+23. Gerya, T. V., Yuen, D. A. (2003). Characteristics-based marker-in-cell method with conservative finite-differences schemes for
+    modeling geological flows with strongly variable transport properties. Phys. Earth Planet. Inter. 140, 293-318.
+    doi:10.1016/j.pepi.2003.09.006. `verified-web`
+24. Moresi, L., Dufour, F., Muehlhaus, H.-B. (2003). A Lagrangian integration point finite element method for large deformation
+    modeling of viscoelastic geomaterials. J. Comput. Phys. 184, 476-497. doi:10.1016/s0021-9991(02)00031-1. `verified-web`
+25. Duretz, T., May, D. A., Gerya, T. V., Tackley, P. J. (2011). Discretization errors and free surface stabilization in the finite
+    difference and marker-in-cell method for applied geodynamics. Geochem. Geophys. Geosyst. 12. doi:10.1029/2011gc003567. `verified-web`
+26. Thielmann, M., May, D. A., Kaus, B. J. P. (2014). Discretization errors in the hybrid finite element particle-in-cell method.
+    Pure Appl. Geophys. 171, 2165-2184. doi:10.1007/s00024-014-0808-9. `verified-web`
+27. Hu, Y., Fang, Y., Ge, Z., Qu, Z., Zhu, Y., Pradhana, A., Jiang, C. (2018). A moving least squares material point method with
+    displacement discontinuity and two-way rigid body coupling. ACM Trans. Graph. 37. doi:10.1145/3197517.3201293. `verified-web`
+28. Du, Q., Faber, V., Gunzburger, M. (1999). Centroidal Voronoi tessellations: applications and algorithms. SIAM Rev. 41, 637-676.
+    doi:10.1137/s0036144599352836. `verified-web`
+29. Osher, S., Sethian, J. A. (1988). Fronts propagating with curvature-dependent speed: algorithms based on Hamilton-Jacobi
+    formulations. J. Comput. Phys. 79, 12-49. doi:10.1016/0021-9991(88)90002-2. `verified-web`
+30. Olsson, E., Kreiss, G. (2005). A conservative level set method for two phase flow. J. Comput. Phys. 210, 225-246.
+    doi:10.1016/j.jcp.2005.04.007. `verified-web`
+31. Gerya, T. (2010). Introduction to Numerical Geodynamic Modelling. Cambridge University Press. `needs-doi-check`
+32. Jasak, H. (1996). Error analysis and estimation for the finite volume method with applications to fluid flows. PhD thesis, Imperial College London (non-orthogonal correction). `needs-doi-check`
+
+**Terrain, implicit surfaces, spatial indexing, voxels**
+
+33. Peytavie, A., Galin, E., Grosjean, J., Merillou, S. (2009). Arches: a framework for modeling complex terrains. Comput. Graph. Forum 28, 457-467.
+    doi:10.1111/j.1467-8659.2009.01385.x. `verified-web`
+34. Becher, M., Krone, M., Reina, G., Ertl, T. (2017). Feature-based volumetric terrain generation. Proc. 21st ACM SIGGRAPH Symp. on
+    Interactive 3D Graphics and Games, 1-9. doi:10.1145/3023368.3023383. `verified-web` (author list as returned by Crossref; the Crossref
+    query's first three authors were Becher, Krone, Reina)
+35. Paris, A., Galin, E., Peytavie, A., Guerin, E., Gain, J. (2019). Terrain amplification with implicit 3D features. ACM Trans. Graph. 38.
+    doi:10.1145/3342765. `verified-web`
+36. Galin, E., Guerin, E., Peytavie, A., Cordonnier, G., Cani, M.-P., Benes, B., Gain, J. (2019). A review of digital terrain modeling.
+    Comput. Graph. Forum 38, 553-577. doi:10.1111/cgf.13657. `verified-web`
+37. Cordonnier, G., Galin, E., Gain, J., Benes, B., Guerin, E., Peytavie, A., Cani, M.-P. (2017). Authoring landscapes by combining
+    ecosystem and terrain erosion simulation. ACM Trans. Graph. 36. doi:10.1145/3072959.3073667. `verified-web`
+38. Hart, J. C. (1996). Sphere tracing: a geometric method for the antialiased ray tracing of implicit surfaces. The Visual Computer 12, 527-545.
+    doi:10.1007/s003710050084. `verified-web` (Lipschitz-bounded SDF skipping, section 4.3)
+39. Quilez, I. "Smooth minimum" (polynomial smin), iquilezles.org/articles/smin/. `verified-web` (page fetched; quadratic form
+    `h = max(k-|a-b|,0)/k; min(a,b) - h*h*k/4` after scaling k by 4)
+40. Gorski, K. M., Hivon, E., Banday, A. J., et al. (2005). HEALPix: a framework for high-resolution discretization and fast analysis of data
+    distributed on the sphere. Astrophys. J. 622, 759-771. doi:10.1086/427976. `verified-web` (equal-area alternative considered, not adopted)
+41. S2 Geometry library, "S2 cell hierarchy", s2geometry.io/devguide/s2cell_hierarchy. `verified-web` (page fetched: 6 cube faces, quadtree levels
+    0 to 30, Hilbert-ordered 64-bit cell ids)
+42. Lysenko, M. (2012-06-30). Meshing in a Minecraft game, 0fps.net. `verified-web` (page fetched: greedy meshing, linear time, within a constant
+    factor of the optimal quad count)
+43. Barnes, R., Lehman, C., Mulla, D. (2014). Priority-flood: an optimal depression-filling and watershed-labeling algorithm for digital elevation
+    models. Comput. Geosci. 62, 117-127. `from-v1-bib` (Barnes2014)
+44. Braun, J., Willett, S. D. (2013). A very efficient O(n), implicit and parallel method to solve the stream power equation. Geomorphology
+    180-181, 170-179. doi:10.1016/j.geomorph.2012.10.008. `from-v1-bib` (Braun2013)
+45. Yuan, X. P., Braun, J., Guerit, L., Rouby, D., Cordonnier, G. (2019). A new efficient method to solve the stream power law model taking into
+    account sediment deposition. J. Geophys. Res. Earth Surf. 124, 1346-1365. doi:10.1029/2018JF004867. `from-v1-bib` (Yuan2019)
+
+**GPU**
+
+46. W3C. WebGPU specification, "Limits" (default `maxStorageBuffersPerShaderStage = 8`). w3.org/TR/webgpu/. `verified-web` (that value only; other default limits
+    were beyond the fetched excerpt: `needs-doi-check`).
+47. V1 `docs/design/gpu-compute.md` and `crates/deeptime-gpu/src/lib.rs` (workgroup 16x16, `BAND_CELLS`, adapter selection, memory budget; measured speed-ups). `from-v1-bib` (internal V1 measurements, section 5.4).
+
+**V1 internal sources used** (paths in `v1.0-archive`): `crates/deeptime-core/src/sphere/cube.rs` (cube topology, corner ghost rule),
+`.../surface/cube/{diffusion,multigrid}.rs` (energy operator, volume-conserving CG, V-cycle preconditioner),
+`.../surface/diffusion/multigrid/gpu.rs` (device cycle), `crates/deeptime-tiles/src/lib.rs` (tile pyramid),
+`tools/review/pages/area3d/area3d.js` (DTVA viewer), `docs/science/ledger/PLT.md` rows PLT-664, PLT-852,
+`docs/deeptime-design-decisions.md` (2026-10-26 and 2026-11-01 entries).
+
+---
+
+## 8. Decisions and open items
+
+Reversible choices made in this note (the implementer can overturn them):
+
+- Operators: least-squares gradient, face-normal divergence, V1 energy Laplacian (A) as primary with the metric 9-point as the reference
+  implementation for convergence tests.
+- Smoother: Chebyshev default; red-black GS not used.
+- Coarsest solve by Chebyshev/CG, not a direct factorisation.
+- Marker layout SoA with f64 positions; counting-sort binning; conservative marker-normalised P2G; label-preserving split/merge.
+- CPU Rayon is the reference; `wgpu` for N >= 256 and parity tests.
+
+For founders (Ben or Dan) to decide:
+
+1. **Natural Wonders authored in a game-isotropic block frame vs geodesic frame** (4.1). Outward-facing design: it changes how every
+   wonder looks in game. Recommendation: block-isotropic for wonders, sphere-space for macro-derived features.
+2. **Automatic GPU-to-CPU fallback.** V1 fell back to the CPU automatically on any device error. That is an automatic disable behaviour; under the core rules
+   it needs explicit founder approval to reintroduce. Until approved, the spec assumes a device error is reported and the step
+   fails explicitly (the user may rerun with `--compute cpu`).
+3. **Correctness fix scope.** Replacing the three `mesh.rs` operators changes all macro results (gradients, divergence, uplift,
+   diffusion) and so every golden/validation number in the Earth suite. Recommendation: land it first, behind the manufactured-solution
+   tests of 1.5, then re-baseline the Earth validation suite once.
+4. **Rigid-plate kinematics vs continuum thin-sheet** (2.3): whether the viscoplastic solve drives marker advection or only supplies
+   strain/damage diagnostics.
+
+Suggested implementation order: (1) 1.4 operators + 1.5 tests, (2) marker SoA + conservative P2G + area ledger + margin-walk harness (section 3.5),
+(3) multigrid + Chebyshev + CG for diffusion/EBM, (4) `.dtrun` store and tile endpoint, (5) feature index + SDF modifier behind an empty-view
+no-op, (6) `DTVA` v2 and the shared material evaluator, (7) flexure and thin-sheet solves, (8) optional `wgpu` path.
