@@ -7,6 +7,12 @@ See [docs/PLAN.md](PLAN.md) (normative architecture blueprint) for full context.
 
 ## Confirmed Decisions
 
+### D-01: M1 Tectonic Formulation
+- **Date:** 2026-11-30
+- **Decided by:** Ben
+- **Decision:** Approved Option A: continuum viscoplastic thin sheet with mantle-frame slab state `S(x)`, megathrust trench strength, slip-based crack-band damage, Day-1 real-Earth instantaneous velocity check (NNR-MORVEL56), and a kinematic test fixture unblocking M2 through M6 in parallel. Option B (SHELLS discrete-fault hybrid) remains a clean isolated pivot inside `tectonics` behind the same `TectonicState`/`BoundaryState` contract if needed.
+- **Quote:** "I'll approve D-01."
+
 ### D-02: Natural Wonders Guarantee Policy
 - **Date:** 2026-11-29
 - **Decided by:** Ben
@@ -77,13 +83,15 @@ See [docs/PLAN.md](PLAN.md) (normative architecture blueprint) for full context.
 - **Decided by:** Ben
 - **Decision:** Support multiplayer worlds of `512k` to `1M` blocks and well above `2M` blocks circumference without architectural ceilings, while preserving fast iteration during development:
   - Support cubed-sphere resolutions `N = 32, 48, 64` (fast dev iteration), `N = 128` (standard), and `N = 256, 512` (offline multiplayer mega-world bakes; 30 min to 8 hr unattended checkpointed bake budget acceptable, faster ideal via CPU + optional Tier 1/2 `wgpu` solver).
-  - Use `i64`/`f64` world coordinates (chunk-local shift before `f32`), `u32` cell/carrier indices, `u64` archive offsets, mmap-able `.dtplanet` artifacts, a hierarchical per-cube-face displaced-support spatial BVH/quadtree (`O(log K)` per chunk regardless of circumference), deterministic mesoscale drainage/ridge refinement, and a 14-level LOD reducer pyramid (Level 0 through Level 14) compatible with Distant Horizons and MIC's large-world/megastructure renderer.
+  - Use `i64`/`f64` world coordinates (chunk-local shift before `f32`), `u32` cell/carrier indices, `u64` archive offsets, mmap-able `.dtplanet` artifacts, a hierarchical per-cube-face displaced-support spatial BVH/quadtree (`O(log K)` per chunk regardless of circumference), deterministic mesoscale drainage/ridge refinement, and a 14-level LOD reducer pyramid (Level 0 through Level 14).
 - **Quote:** "for the goals of the pack multiplayer worlds should have sizes of ~512k-1M blocks, make sure that deeptime is built with the ability to generate worlds well above 2M blocks. (For these much large worlds longer bakes in the magnitude of 30 mins - 8 hours is acceptable, though ideally they can still be done in much faster speeds, especially given the fact that during development we will need rapid idiation &testing.)"
 
----
-
-## Pending Decision (Awaiting Founder Confirmation)
-
-### D-01: M1 Tectonic Formulation
-- **Recommended:** Continuum viscoplastic thin sheet (`S(x)` slab state + megathrust strength + slip damage + Day-1 real-Earth velocity check + kinematic fixture unblocking M2-M6, with clean Option B pivot behind `TectonicState` if needed).
-- **Alternative:** SHELLS-style discrete-fault / semi-kinematic plates.
+### D-13: Orbis World-Loading & Rendering Engine Alignment
+- **Date:** 2026-11-30
+- **Decided by:** Ben (cross-repo architectural alignment with `orbis`, MPL-2.0)
+- **Decision:** Align Deep Time V2's contracts directly with the updated **Orbis** architecture (`Head ∘ Stamps ∘ Base(epoch)` + `Dressings`, `4s x 3s` cubed-sphere cross-net + 1-strip Era 1, client-side local "Planetarium" GPU renderer, One-Canonical-Copy + Folded-Access seam engine, and parameterized radial interior height up to `-2032..+1023` / 191 sections or multi-shell `S0/S1/S2`).
+  - Deep Time owns `Base(epoch)` + `Dressings` (`deeptime-live`) + geophysical interior profiles (`moho`, `LAB`, `CMB`, `ICB`, `T(r)`, `P(r)`, `g(r)`, hardness, melt fraction) + coarse supercruise heightfield bounds.
+  - Orbis owns `Stamps` (post-gen craters/megaprojects/quarries), `Head` (Anvil touched chunks), `Snapshots` (section CAS rollback), Seam Engine, and Planetarium GPU LOD renderer (retiring DH on Orbis worlds).
+  - `deeptime-format` includes a slim content-addressed `planet-client` profile for fast client download/local Planetarium synth, and `deeptime-live` exports ~50 KB GPU-ready cubemap overlay snapshots.
+  - `WorldProjection` ships `CubeCrossNetProjection` (`4s x 3s`) + `EquatorialStripProjection` as first-class projections alongside cylindrical, plus a bake-time `SO(3)` Ocean-Aligned Cube Orientation Optimizer and isometry-equivariant seam synthesis.
+- **Note:** As of 2026-11-30, `/home/greencheetah/Projects/mic/Docs/spherical-world-engine-plan.md` still reflects the pre-review Nov 29 draft; the updated Orbis architecture is tracked in the Orbis planning thread awaiting its interior choice before rewriting that doc.
