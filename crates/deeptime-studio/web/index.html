@@ -3,164 +3,180 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="dark" />
-  <title>Deep Time · V2 Studio</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%230b1118' stroke='%23e8a25a' stroke-width='2'/%3E%3Cpath d='M5 18c5-3 9 2 13-1s6-4 9-2' stroke='%235cc8e0' stroke-width='2' fill='none'/%3E%3C/svg%3E" />
+  <title>Deep Time Studio</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%232f6fb5'/%3E%3Cpath d='M5 18l6-6 5 5 4-4 7 7v1a11 11 0 0 1-22 0z' fill='%2356a447'/%3E%3C/svg%3E" />
 </head>
 <body>
-  <div id="app" class="booting">
-    <div id="viewport" aria-label="Planet viewport"></div>
-    <div id="vignette"></div>
-    <div id="loadbar"><i></i></div>
-
-    <!-- ============================== top bar -->
-    <header id="topbar" class="glass">
-      <div class="brand">
-        <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
-          <circle cx="16" cy="16" r="12.5" fill="none" stroke="currentColor" stroke-width="1.4" opacity=".55" />
-          <path d="M4.2 18.5c4.6-2.7 8.4 1.6 12.2-.9s5.8-3.6 11.4-1.6" fill="none" stroke="var(--cyan)" stroke-width="1.6" />
-          <path d="M6.6 9.5c3.4 1.4 6.2-.9 9.4.4 3 1.3 5.2 1 9.4-.8" fill="none" stroke="var(--amber)" stroke-width="1.6" />
-          <circle cx="16" cy="16" r="2" fill="var(--amber)" />
-        </svg>
-        <div class="brand-t"><b>DEEP TIME</b><span>V2 STUDIO</span></div>
-      </div>
-      <button id="runChip" class="run-chip" title="Runs">
-        <i class="status-dot"></i><span class="rc-id">No run</span><span class="rc-meta"></span>
-        <span class="rc-prog"><i></i></span>
-      </button>
-      <div class="flex1"></div>
-      <div class="seg tools" id="tools" role="toolbar" aria-label="Tools">
-        <button data-tool="inspect" class="on" title="Inspect point (I)"><span data-icon="inspect"></span><span>Inspect</span><kbd>I</kbd></button>
-        <button data-tool="section" title="Slice cross-section (S)"><span data-icon="slice"></span><span>Slice</span><kbd>S</kbd></button>
-        <button data-tool="nuke" class="t-nuke" title="Drop nuke: fallout + soot (N)"><span data-icon="nuke"></span><span>Nuke</span><kbd>N</kbd></button>
-        <button data-tool="impact" class="t-impact" title="Asteroid impact (M)"><span data-icon="impact"></span><span>Impact</span><kbd>M</kbd></button>
-      </div>
-      <div class="flex1"></div>
-      <div class="seg view" id="viewSeg" role="tablist" aria-label="Projection">
-        <button data-mode="globe" class="on" title="3D globe (G)"><span data-icon="globe"></span><span>Globe</span></button>
-        <button data-mode="map" title="2D equirectangular map (G)"><span data-icon="map"></span><span>Map</span></button>
-      </div>
-      <button class="icon-btn" id="helpBtn" title="Keyboard shortcuts (?)"><span data-icon="keyboard"></span></button>
-      <div id="conn" class="conn" title="Server connection"><i></i><span>Connecting</span></div>
-    </header>
-
-    <div id="toolHint" class="tool-hint glass" aria-live="polite"></div>
-
-    <!-- ============================== left rail -->
-    <nav id="leftStrip" class="strip left glass" aria-label="Left panels">
-      <button data-tab="runs" title="Runs"><span data-icon="runs"></span><em>Runs</em></button>
-      <button data-tab="create" title="New planet"><span data-icon="plus"></span><em>New</em></button>
-      <button data-tab="layers" title="Layers &amp; legend"><span data-icon="layers"></span><em>Layers</em></button>
-      <button data-tab="dynamics" title="Live dynamics sandbox"><span data-icon="sun"></span><em>Live</em></button>
-    </nav>
-    <aside id="leftRail" class="rail left glass">
-      <div class="rail-head"><h2 id="leftTitle">Runs</h2><button class="icon-btn sm" data-close="left" title="Collapse ([)"><span data-icon="chevL"></span></button></div>
-      <div class="rail-body">
-        <section class="tab" id="tab-runs"></section>
-        <section class="tab" id="tab-create"></section>
-        <section class="tab" id="tab-layers"></section>
-        <section class="tab" id="tab-dynamics"></section>
-      </div>
-    </aside>
-
-    <!-- ============================== right rail -->
-    <nav id="rightStrip" class="strip right glass" aria-label="Right panels">
-      <button data-tab="inspect" title="Point inspector"><span data-icon="inspect"></span><em>Point</em></button>
-      <button data-tab="section" title="Cross-section"><span data-icon="section"></span><em>Section</em></button>
-      <button data-tab="history" title="Sites &amp; causal history"><span data-icon="history"></span><em>History</em></button>
-      <button data-tab="validation" title="Earth validation scorecard"><span data-icon="check"></span><em>Score</em></button>
-    </nav>
-    <aside id="rightRail" class="rail right glass">
-      <div class="rail-head"><h2 id="rightTitle">Point</h2><button class="icon-btn sm" data-close="right" title="Collapse (])"><span data-icon="chevR"></span></button></div>
-      <div class="rail-body">
-        <section class="tab" id="tab-inspect"></section>
-        <section class="tab" id="tab-section"></section>
-        <section class="tab" id="tab-history"></section>
-        <section class="tab" id="tab-validation"></section>
-      </div>
-    </aside>
-
-    <!-- ============================== floating HUD -->
-    <div id="legend" class="legend glass"></div>
-    <div id="hud" class="hud glass idle"><span id="hudPos">—</span><span id="hudElev"></span></div>
-    <div id="zoomCtl" class="zoom glass">
-      <button data-zoom="in" title="Zoom in">+</button>
-      <button data-zoom="out" title="Zoom out">−</button>
-      <button data-zoom="reset" title="Reset view"><span data-icon="target"></span></button>
+  <header class="topbar">
+    <div class="brand" title="Deep Time V2 Studio">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13" fill="#2f6fb5"/><path d="M5 18l6-6 5 5 4-4 7 7v1a11 11 0 0 1-22 0z" fill="#56a447"/></svg>
+      <span class="brand-text">Deep Time</span>
     </div>
+    <div class="seg" id="modeSeg" role="tablist">
+      <button data-v="game" class="on" role="tab">In-Game 3D</button>
+      <button data-v="planet" role="tab">Planet<span class="wide">&nbsp;&amp; Tectonics</span></button>
+    </div>
+    <div class="run-pick">
+      <select id="runSelect" title="Simulation run"></select>
+      <div id="runProgress" class="progress hidden" title="Simulating"><i></i></div>
+    </div>
+    <div class="spacer"></div>
+    <button id="btnDyn" class="tb-btn" title="Seasons &amp; Chaos (live dynamics)">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
+      <span class="lbl">Seasons &amp; Chaos</span>
+    </button>
+    <button id="btnInfo" class="tb-btn" title="Planet info &amp; score">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>
+      <span class="lbl">Planet Info</span><span class="score-chip" id="scoreChip"></span>
+    </button>
+    <button id="btnNew" class="tb-btn primary" title="New planet">
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      <span class="lbl">New Planet</span>
+    </button>
+  </header>
 
-    <!-- ============================== cross-section drawer -->
-    <section id="drawer" class="drawer glass" aria-label="Cross-section">
-      <div class="drawer-head">
-        <span data-icon="section" class="accent-amber"></span>
-        <h3>Geological cross-section</h3>
-        <span id="drawerMeta" class="mono muted"></span>
-        <div class="flex1"></div>
-        <div id="drawerLegend" class="chips"></div>
-        <button class="icon-btn sm" id="drawerTall" title="Taller"><span data-icon="expand"></span></button>
-        <button class="icon-btn sm" id="drawerClose" title="Close"><span data-icon="x"></span></button>
+  <main id="stage">
+    <!-- ============ In-Game 3D ============ -->
+    <section id="gameView" class="view">
+      <canvas id="terrainCanvas"></canvas>
+
+      <div class="hud glass" id="hud">
+        <div class="hud-y"><b id="hudY">Y = --</b> <span id="hudElev"></span><span class="hud-sea"> · Sea Y=128</span></div>
+        <div class="hud-sub" id="hudSub">Loading world…</div>
+        <label class="hud-ex">
+          <span>Vertical</span>
+          <input id="exagRange" type="range" min="0.5" max="3" step="0.1" value="1" />
+          <output id="exagOut">1:1</output>
+        </label>
       </div>
-      <div class="drawer-body"><canvas id="sectionCanvas"></canvas></div>
-      <div id="sectionReadout" class="readout mono"></div>
+
+      <div class="minimap glass" id="minimap">
+        <canvas id="miniCanvas" title="Click to teleport"></canvas>
+        <button class="mini-toggle" id="miniToggle" title="Toggle mini-map" aria-label="Toggle mini-map">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>
+        </button>
+      </div>
+
+      <div class="status-pill glass hidden" id="gameLoading"><span class="spin"></span><span id="gameLoadingText">Synthesizing terrain…</span></div>
+      <div class="fly-hint glass hidden" id="flyHint">
+        <b>Fly</b> WASD move · Space/Shift up/down · drag to look · wheel speed · <b>G</b> drop to eye level · <b>Esc</b> orbit
+      </div>
+
+      <div class="bottom">
+        <div class="dock glass" id="dock">
+          <div class="seg sm" id="scaleSeg" title="Patch size">
+            <button data-v="256">256 blk</button><button data-v="1024" class="on">1024 blk</button><button data-v="4096">4096 blk</button>
+          </div>
+          <div class="seg sm" id="styleSeg" title="Render style">
+            <button data-v="voxel" class="on">Voxel</button><button data-v="smooth">Smooth</button>
+          </div>
+          <div class="seg sm" id="camSeg" title="Camera">
+            <button data-v="orbit" class="on">Orbit</button><button data-v="fly">Fly</button>
+          </div>
+          <button class="icon-btn" id="btnView" title="Lighting &amp; view options" aria-label="View options">
+            <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+          </button>
+        </div>
+        <div class="landmarks" id="landmarks"></div>
+      </div>
+
+      <div class="popover glass hidden" id="viewPop">
+        <div class="pop-title">Time of day</div>
+        <div class="seg sm full" id="todSeg">
+          <button data-v="morning">Morning</button><button data-v="noon" class="on">Noon</button><button data-v="golden">Golden</button><button data-v="dusk">Dusk</button>
+        </div>
+        <div class="pop-title">Show</div>
+        <label class="check"><input type="checkbox" id="chkTrees" checked /> Trees &amp; vegetation</label>
+        <label class="check"><input type="checkbox" id="chkCut" checked /> Geological cutaway walls</label>
+        <button class="btn ghost full" id="btnResetCam">Reset camera</button>
+      </div>
     </section>
 
-    <!-- ============================== time scrubber -->
-    <footer id="dock" class="dock glass">
-      <div class="dock-row">
-        <div class="transport">
-          <button class="icon-btn" id="btnPrev" title="Previous keyframe (←)"><span data-icon="prev"></span></button>
-          <button class="play" id="btnPlay" title="Play / pause timelapse (Space)"><span data-icon="play"></span></button>
-          <button class="icon-btn" id="btnNext" title="Next keyframe (→)"><span data-icon="next"></span></button>
-        </div>
-        <div class="clock">
-          <div class="clock-t mono"><span id="clockT">—</span><small>Myr</small></div>
-          <div class="clock-f mono" id="clockF">frame — / —</div>
-        </div>
-        <div class="track" id="track">
-          <canvas id="trackCanvas"></canvas>
-          <div class="track-progress" id="trackProgress"></div>
-          <div class="thumb" id="thumb"><i></i></div>
-        </div>
-        <div class="dock-right">
-          <button class="pill" id="btnLive" title="Follow live keyframes (L)"><span data-icon="live"></span><span>Follow live</span></button>
-          <button class="pill mono" id="btnSpeed" title="Playback speed">1×</button>
-        </div>
-      </div>
-      <div class="dock-stats" id="dockStats"></div>
-    </footer>
+    <!-- ============ Planet & Tectonics ============ -->
+    <section id="planetView" class="view hidden">
+      <canvas id="globeCanvas"></canvas>
+      <canvas id="globeOverlay"></canvas>
 
-    <div id="empty" class="empty-state"></div>
-
-    <div id="help" class="modal" role="dialog" aria-label="Keyboard shortcuts">
-      <div class="modal-card glass">
-        <div class="modal-head"><h3>Keyboard</h3><button class="icon-btn sm" data-close="help"><span data-icon="x"></span></button></div>
-        <dl class="keys">
-          <dt><kbd>Space</kbd></dt><dd>Play / pause the timelapse</dd>
-          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Step keyframes</dd>
-          <dt><kbd>L</kbd></dt><dd>Follow live keyframes</dd>
-          <dt><kbd>G</kbd></dt><dd>Toggle 3D globe / 2D map</dd>
-          <dt><kbd>I</kbd> <kbd>S</kbd> <kbd>N</kbd> <kbd>M</kbd></dt><dd>Inspect · Slice · Nuke · Impact tools</dd>
-          <dt><kbd>Esc</kbd></dt><dd>Cancel tool, close dialogs</dd>
-          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Collapse left / right rail</dd>
-          <dt><kbd>R</kbd></dt><dd>Toggle auto-rotate</dd>
-          <dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Switch geological layer</dd>
-          <dt><kbd>Shift</kbd>+<kbd>Space</kbd></dt><dd>Play / pause seasons (live dynamics)</dd>
-          <dt><kbd>?</kbd></dt><dd>This sheet</dd>
-        </dl>
+      <div class="planet-top">
+        <div class="layerbar glass" id="layerBar"></div>
+        <div class="seg sm glass-seg" id="projSeg">
+          <button data-v="globe" class="on">Globe</button><button data-v="map">Map</button>
+        </div>
+        <button class="toggle glass-seg on" id="btnArrows" title="Plate velocity arrows">
+          <svg viewBox="0 0 24 24"><path d="M4 18L18 6M18 6h-6M18 6v6"/></svg><span>Motion</span>
+        </button>
       </div>
+
+      <div class="legend glass" id="legend"></div>
+      <div class="pick-card glass hidden" id="pickCard"></div>
+
+      <div class="timeline glass" id="timeline">
+        <button class="play" id="btnPlay" title="Play / pause (Space)" aria-label="Play">
+          <svg class="i-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></svg>
+          <svg class="i-pause" viewBox="0 0 24 24"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+        </button>
+        <div class="seg xs" id="speedSeg"><button data-v="1" class="on">1×</button><button data-v="2">2×</button><button data-v="4">4×</button></div>
+        <div class="tl-track">
+          <input type="range" id="frameRange" min="0" max="0" value="0" step="1" />
+          <div class="tl-ticks"><span>0 Myr</span><span id="tlEnd">500 Myr</span></div>
+        </div>
+        <div class="tl-label" id="tlLabel">--</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Seasons & Chaos popover -->
+  <div class="popover glass dyn-pop hidden" id="dynPop">
+    <div class="pop-head"><b>Seasons &amp; Chaos</b><button class="x" data-close="dynPop" aria-label="Close">×</button></div>
+    <div class="dyn-stats" id="dynStats"></div>
+    <div class="btn-row">
+      <button class="btn" data-days="30">+30 days</button>
+      <button class="btn" data-days="90">+90 days</button>
+      <button class="btn" id="btnSeasons">Play seasons</button>
     </div>
-
-    <div id="toasts" aria-live="polite"></div>
+    <label class="slider-row">
+      <span>Dyson swarm flux</span>
+      <input type="range" id="fluxRange" min="0.5" max="3" step="0.05" value="1" />
+      <output id="fluxOut">1.00×</output>
+    </label>
+    <div class="pop-title">At current location <span class="muted" id="dynWhere"></span></div>
+    <div class="btn-row">
+      <button class="btn warn" id="btnNuke">Nuclear fallout</button>
+      <button class="btn warn" id="btnImpact">Bolide impact</button>
+      <button class="btn warn" id="btnVolcano">Supervolcano</button>
+    </div>
+    <button class="btn ghost full" id="btnDynReset">Reset to baseline</button>
+    <div class="muted small" id="dynNote"></div>
   </div>
 
-  <script src="util.js"></script>
-  <script src="api.js"></script>
-  <script src="globe.js"></script>
-  <script src="map2d.js"></script>
-  <script src="viewport.js"></script>
-  <script src="section.js"></script>
-  <script src="panels.js"></script>
-  <script src="app.js"></script>
+  <!-- New Planet modal -->
+  <div class="modal hidden" id="newModal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="pop-head"><b>New Planet</b><button class="x" data-close="newModal" aria-label="Close">×</button></div>
+      <div class="presets" id="presetGrid"></div>
+      <div class="form-grid">
+        <label>Seed<div class="inline"><input type="number" id="fSeed" value="42" /><button class="btn ghost" id="btnDice" title="Random seed">⚄</button></div></label>
+        <label>Duration (Myr)<input type="number" id="fMyr" value="500" min="10" max="2000" step="10" /></label>
+        <label>Resolution<select id="fRes"><option value="16">Coarse (16)</option><option value="24">Medium (24)</option><option value="32" selected>Fine (32)</option><option value="48">Ultra (48)</option></select></label>
+        <label class="check"><input type="checkbox" id="fFantasy" /> Fantasy fields</label>
+      </div>
+      <div class="modal-foot">
+        <span class="muted small" id="newNote"></span>
+        <button class="btn primary" id="btnLaunch">Launch simulation</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Planet info drawer -->
+  <aside class="drawer hidden" id="infoDrawer">
+    <div class="pop-head"><b id="infoTitle">Planet</b><button class="x" data-close="infoDrawer" aria-label="Close">×</button></div>
+    <div class="drawer-body" id="infoBody"></div>
+  </aside>
+
+  <div class="toast hidden" id="toast"></div>
+  <div class="fatal hidden" id="fatal"></div>
+
+  <script type="module" src="app.js"></script>
 </body>
 </html>

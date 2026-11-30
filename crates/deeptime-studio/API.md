@@ -161,7 +161,8 @@ Available `layer` IDs:
 - `relief` (hypsometric bathymetry + hillshaded topography)
 - `elevation` (clean topographic elevation ramp)
 - `crust` (total crustal thickness in km)
-- `tectonics` (strain rate & active plate boundaries over dark bathymetry)
+- `plates` (colored tectonic plates shaded by topography with bright divergent red ridges, cyan oceanic trenches, gold continental collisions, and white transform faults)
+- `tectonics` (divergent/convergent/transform plate boundary kinematics & strain rate over dark relief)
 - `climate` (Koppen-Geiger biome classification)
 - `temperature` (mean annual surface temperature K)
 - `precipitation` (annual rainfall m/yr)
@@ -274,3 +275,93 @@ Returns updated `dynamics` state JSON.
 
 ### `POST /api/runs/:id/dynamics/reset`
 Resets `PlanetDynamics` back to clean baseline (`day_of_year = 0`, `solar_flux_mult = 1.0`, `aerosol_tau = 0`, clears tracers). Returns updated `dynamics` state JSON.
+
+---
+
+## 6. In-Game 3D World Synthesis, Cutaways, Landmarks & Plate Velocity Vectors
+
+### `GET /api/runs/:id/frames/:frame_idx/vectors?count=180`
+Returns uniformly distributed Fibonacci-sphere plate motion arrows (`count` clamped `32..480`):
+```json
+{
+  "frame_idx": 25,
+  "time_myr": 500.0,
+  "vectors": [
+    {
+      "lat": 24.5,
+      "lon": -42.1,
+      "ve_cm_yr": 4.2,
+      "vn_cm_yr": -1.8,
+      "speed_cm_yr": 4.57,
+      "plate_id": 3,
+      "div_per_myr": -0.045,
+      "is_land": true
+    }
+  ]
+}
+```
+
+### `GET /api/runs/:id/landmarks`
+Returns curated spectacular viewpoints auto-detected on this planet so the 3D In-Game Viewer opens directly on dramatic terrain (alpine peak, subduction coast, great river canyon, layered mesa, polar fjord, mineral deposit, fantasy spire):
+```json
+{
+  "landmarks": [
+    {
+      "id": "alpine_peak",
+      "title": "Highest Alpine Peak",
+      "category": "orogeny",
+      "subtitle": "+7602 m · Y=852 collisional massif",
+      "lat": 14.2,
+      "lon": -78.5,
+      "elev_m": 7602.0,
+      "mc_y": 852,
+      "size_blocks": 1024
+    }
+  ]
+}
+```
+
+### `GET /api/runs/:id/terrain?lat=14.2&lon=-78.5&size_blocks=1024&res=128&cutaway=1`
+Synthesizes a real local 3D in-game terrain patch using `deeptime-synth`'s `PlanetSynthesizer` (`y = -256..1023`, sea level `y = 128`), live `PlanetDynamics` snow/sea-ice/fallout overlays, and 4 vertical geological cutaway walls evaluated via `deeptime-noddy` 3D inverse kinematics (including underground 3D cave voids!):
+- Query params: `lat` (`-88..88`), `lon` (`-180..180`), `size_blocks` (`128..8192`, e.g. `256` = 16x16 MC chunks close-up, `1024` = 64x64 chunks wide vista, `4096` = Distant Horizons mega-vista), `res` (`32..192`, default `128`), `cutaway` (`1` or `0`).
+- Response JSON:
+```json
+{
+  "lat": 14.2,
+  "lon": -78.5,
+  "size_blocks": 1024.0,
+  "res": 128,
+  "sea_level_y": 128,
+  "min_y": -256,
+  "max_y": 1023,
+  "center_mc_y": 612.4,
+  "center_elev_m": 5086.2,
+  "center_rock": "gneiss",
+  "center_biome": "Tundra (ET)",
+  "min_mc_y": 84.0,
+  "max_mc_y": 852.0,
+  "land_pct": 82.4,
+  "has_rivers": true,
+  "has_snow": true,
+  "has_ice": false,
+  "has_fallout": false,
+  "has_fantasy": false,
+  "heights_y_f32_b64": "<base64 of res*res little-endian f32 MC Y coordinates>",
+  "ocean_floor_y_f32_b64": "<base64 of res*res little-endian f32 seabed Y>",
+  "rock_id_u8_b64": "<base64 of res*res u8 index into rocks[]>",
+  "koppen_u8_b64": "<base64 of res*res u8 Koppen code 0..11>",
+  "flags_u8_b64": "<base64 of res*res u8 bitmask: bit0=river, bit1=snow, bit2=sea_ice, bit3=fallout, bit4=fantasy>",
+  "cutaway": {
+    "depth_steps": 24,
+    "depth_blocks": 220,
+    "north_rock_u8_b64": "<base64 of depth_steps*res u8: 0..254 rock index, 255=3D cave>",
+    "south_rock_u8_b64": "...",
+    "east_rock_u8_b64": "...",
+    "west_rock_u8_b64": "..."
+  },
+  "rocks": [
+    { "id": 0, "key": "granite", "family": "plutonic", "hex": "#ba9288" }
+  ]
+}
+```
+Grid layout for `heights_y`, `rock_id`, `koppen`, `flags`: row-major `[iz * res + ix]`, `ix = 0..res` West-to-East, `iz = 0..res` North-to-South. Cutaway walls are `[k * res + s]` where `k = 0..depth_steps` goes top-to-bottom below the surface and `s = 0..res` runs along the edge.

@@ -3,15 +3,15 @@
 //! and all 6 frontend integration requirements of `crates/deeptime-studio/web/`.
 
 use crate::render::{
-    SimKeyframe, dir_to_lat_lon_deg, koppen_name, lat_lon_deg_to_dir, layer_catalog,
-    render_dynamics_png, render_heightmap_f32_bytes, render_keyframe_png,
+    SimKeyframe, base64_encode, dir_to_lat_lon_deg, koppen_name, lat_lon_deg_to_dir, layer_catalog,
+    render_dynamics_png, render_heightmap_f32_bytes, render_keyframe_png, rock_hex_for_display,
 };
-use deeptime_core::mesh::{CubedSphere, dot3, normalize3};
+use deeptime_core::mesh::{CubedSphere, cross3, dot3, norm3, normalize3};
 use deeptime_core::{
     EarthValidationReport, FantasyFieldSpec, Impulse, LithologyCatalog, PlanetDynamics, PlanetSpec,
     PlanetWorld, RayonExecutor, SimSession,
 };
-use deeptime_synth::HeightMapping;
+use deeptime_synth::{HeightMapping, PlanetSynthesizer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -208,6 +208,9 @@ fn capture_keyframe(session: &SimSession, frame_idx: usize) -> Arc<SimKeyframe> 
         h_sed_m: session.lithosphere.h_sed_m.clone(),
         crust_age_myr: session.lithosphere.crust_age_myr.clone(),
         strain_rate_per_myr: session.lithosphere.strain_rate_per_myr.clone(),
+        div_per_myr: session.lithosphere.div_per_myr.clone(),
+        plate_id: session.lithosphere.plate_id.clone(),
+        vel_m_yr: session.lithosphere.vel_m_yr.clone(),
         plate_speed_cm_yr,
         temp_mean_k: session.climate.temp_mean_k.clone(),
         temp_summer_k: session.climate.temp_summer_k.clone(),
@@ -492,11 +495,16 @@ impl StudioServer {
             ("GET", ["api", "runs", id, "frames", frame_str, "heightmap.bin"]) => {
                 self.api_frame_heightmap(id, frame_str, query)
             }
+            ("GET", ["api", "runs", id, "frames", frame_str, "vectors"]) => {
+                self.api_frame_vectors(id, frame_str, query)
+            }
             ("GET", ["api", "runs", id, "dynamics", "layer", layer_png]) => {
                 let layer = layer_png.strip_suffix(".png").unwrap_or(layer_png);
                 self.api_dynamics_layer_png(id, layer, query)
             }
             ("GET", ["api", "runs", id, "inspect"]) => self.api_inspect(id, query),
+            ("GET", ["api", "runs", id, "terrain"]) => self.api_terrain(id, query),
+            ("GET", ["api", "runs", id, "landmarks"]) => self.api_landmarks(id),
             ("GET", ["api", "runs", id, "section"]) => self.api_section(id, query),
             ("GET", ["api", "runs", id, "sites"]) => self.api_sites(id),
             ("GET", ["api", "runs", id, "events"]) => self.api_events(id),
@@ -872,6 +880,8 @@ impl StudioServer {
                 "h_mafic_m": hm,
                 "h_sed_m": hs,
                 "crust_age_myr": frame.crust_age_myr[cell],
+                "plate_id": frame.plate_id[cell],
+                "div_per_myr": frame.div_per_myr[cell],
                 "plate_speed_cm_yr": frame.plate_speed_cm_yr[cell],
                 "strain_rate_per_myr": frame.strain_rate_per_myr[cell],
                 "temp_mean_k": frame.temp_mean_k[cell],
@@ -889,6 +899,590 @@ impl StudioServer {
                 "sea_ice_m": sea_ice_m,
                 "fallout_dep": fallout_dep,
                 "nearest_sites": nearest_sites,
+            }),
+        )
+    }
+
+    fn api_frame_vectors(
+        &self,
+        id: &str,
+        frame_str: &str,
+        query: &HashMap<String, String>,
+    ) -> HttpResp {
+        let Some(run) = self.runs.read().unwrap().get(id).cloned() else {
+            return HttpResp::err(404, "run not found");
+        };
+        let count = query
+            .get("count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(180)
+            .clamp(32, 480);
+
+        let d = run.data.read().unwrap();
+        let Some(frame) = Self::resolve_frame(&d, frame_str) else {
+            return HttpResp::err(404, "frame not ready");
+        };
+
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        let mut vectors = Vec::with_capacity(count);
+        for k in 0..count {
+            let y = 1.0 - (2.0 * (k as f64 + 0.5) / count as f64);
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden * k as f64;
+            let dir = normalize3([r * theta.cos(), y, r * theta.sin()]);
+            let (lat, lon) = dir_to_lat_lon_deg(dir);
+            let cell = d.mesh.locate(dir);
+            let v = frame.vel_m_yr[cell];
+            let v3 = [v[0] as f64, v[1] as f64, v[2] as f64];
+            let ve_cm_yr = dot3(v3, d.mesh.east[cell]) * 100.0;
+            let vn_cm_yr = dot3(v3, d.mesh.north[cell]) * 100.0;
+            let speed_cm_yr = (ve_cm_yr * ve_cm_yr + vn_cm_yr * vn_cm_yr).sqrt();
+            vectors.push(json!({
+                "lat": lat,
+                "lon": lon,
+                "ve_cm_yr": ve_cm_yr,
+                "vn_cm_yr": vn_cm_yr,
+                "speed_cm_yr": speed_cm_yr,
+                "plate_id": frame.plate_id[cell],
+                "div_per_myr": frame.div_per_myr[cell],
+                "is_land": frame.elevation_m[cell] > 0.0,
+            }));
+        }
+
+        HttpResp::json(
+            200,
+            &json!({
+                "frame_idx": frame.frame_idx,
+                "time_myr": frame.time_myr,
+                "vectors": vectors,
+            }),
+        )
+    }
+
+    fn api_landmarks(&self, id: &str) -> HttpResp {
+        let Some(run) = self.runs.read().unwrap().get(id).cloned() else {
+            return HttpResp::err(404, "run not found");
+        };
+        let d = run.data.read().unwrap();
+        let Some(frame) = d.frames.last() else {
+            return HttpResp::err(404, "no frames");
+        };
+        let mapping = HeightMapping::minecraft_tall();
+        let n = d.mesh.cell_count;
+        let mut landmarks: Vec<Value> = Vec::new();
+        let mut push_lm = |lm_id: &str,
+                           title: &str,
+                           category: &str,
+                           subtitle: String,
+                           cell: usize,
+                           size_blocks: u32| {
+            let (lat, lon) = dir_to_lat_lon_deg(d.mesh.pos[cell]);
+            let elev = frame.elevation_m[cell];
+            landmarks.push(json!({
+                "id": lm_id,
+                "title": title,
+                "category": category,
+                "subtitle": subtitle,
+                "lat": lat,
+                "lon": lon,
+                "elev_m": elev,
+                "mc_y": mapping.elev_m_to_y(elev).round() as i32,
+                "size_blocks": size_blocks,
+            }));
+        };
+
+        // 1. Highest Alpine Massif
+        if let Some((idx, &h)) = frame
+            .elevation_m
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+        {
+            let mc_y = mapping.elev_m_to_y(h).round() as i32;
+            push_lm(
+                "alpine_peak",
+                "Highest Alpine Peak",
+                "orogeny",
+                format!("+{h:.0} m · Y={mc_y} collisional massif"),
+                idx,
+                1024,
+            );
+        }
+
+        // 2. Active Tectonic Collision / Subduction Coast (high relief near shoreline)
+        let mut best_coast = None;
+        let mut best_coast_score = -1.0f32;
+        for i in 0..n {
+            let e = frame.elevation_m[i];
+            if e > 500.0 {
+                let mut min_nb = e;
+                for k in 0..4 {
+                    min_nb = min_nb.min(frame.elevation_m[d.mesh.nbr4[i][k]]);
+                }
+                if min_nb < -200.0 {
+                    let score = (e - min_nb) + (-frame.div_per_myr[i]).max(0.0) * 15_000.0;
+                    if score > best_coast_score {
+                        best_coast_score = score;
+                        best_coast = Some(i);
+                    }
+                }
+            }
+        }
+        if let Some(idx) = best_coast {
+            push_lm(
+                "subduction_coast",
+                "Subduction Coast & Cliffs",
+                "tectonics",
+                format!(
+                    "+{:.0} m coastal range plunging to trench",
+                    frame.elevation_m[idx]
+                ),
+                idx,
+                1024,
+            );
+        }
+
+        // 3. Great River Canyon / Valley
+        if let Some((idx, &q)) = frame
+            .discharge_m3_s
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| frame.elevation_m[i] > 120.0)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            && q > 500.0
+        {
+            push_lm(
+                "river_valley",
+                "Great River Canyon",
+                "hydrology",
+                format!("{:.0} m³/s river at +{:.0} m", q, frame.elevation_m[idx]),
+                idx,
+                1024,
+            );
+        }
+
+        // 4. Sedimentary Mesas & Terraced Plateau
+        if let Some((idx, &hs)) = frame
+            .h_sed_m
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| frame.elevation_m[i] > 250.0 && frame.elevation_m[i] < 2400.0)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            && hs > 300.0
+        {
+            let rock = &d.catalog.get(frame.surface_rock_id[idx]).id;
+            push_lm(
+                "sedimentary_mesa",
+                "Layered Mesa & Terraces",
+                "strata",
+                format!("{rock} strata ({:.1} km thick)", hs * 1e-3),
+                idx,
+                512,
+            );
+        }
+
+        // 5. Polar Glacier / Fjord Coast
+        if let Some((idx, _)) = frame
+            .elevation_m
+            .iter()
+            .enumerate()
+            .filter(|&(i, &e)| e > 150.0 && frame.temp_mean_k[i] < 274.0)
+            .max_by(|&(i, &a), &(j, &b)| {
+                let sa = a + d.mesh.lat[i].abs() as f32 * 1200.0;
+                let sb = b + d.mesh.lat[j].abs() as f32 * 1200.0;
+                sa.total_cmp(&sb)
+            })
+        {
+            push_lm(
+                "polar_fjord",
+                "Glacial Peaks & Fjord",
+                "climate",
+                format!(
+                    "{:.0} °C · +{:.0} m alpine glacier",
+                    frame.temp_mean_k[idx] - 273.15,
+                    frame.elevation_m[idx]
+                ),
+                idx,
+                1024,
+            );
+        }
+
+        // 6. Top Mineral Deposit Site
+        if let Some(w) = &d.world
+            && let Some(site) = w
+                .sites
+                .sites()
+                .iter()
+                .filter(|s| s.elevation_m > 20.0)
+                .max_by(|a, b| a.tonnage_mt.total_cmp(&b.tonnage_mt))
+        {
+            let idx = d.mesh.locate(site.dir);
+            push_lm(
+                "mineral_deposit",
+                &site.name,
+                "mineral",
+                format!("{:.0} Mt in {}", site.tonnage_mt, site.host_rock),
+                idx,
+                512,
+            );
+        }
+
+        // 7. Fantasy Aether Spire (if enabled)
+        if let Some((idx, &fv)) = frame
+            .fantasy_intensity
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            && fv > 0.25
+        {
+            push_lm(
+                "fantasy_spire",
+                "Aether Crystal Spire",
+                "fantasy",
+                format!("Aether intensity {fv:.2} · buoyant peak"),
+                idx,
+                1024,
+            );
+        }
+
+        HttpResp::json(200, &json!({ "landmarks": landmarks }))
+    }
+
+    fn api_terrain(&self, id: &str, query: &HashMap<String, String>) -> HttpResp {
+        let Some(run) = self.runs.read().unwrap().get(id).cloned() else {
+            return HttpResp::err(404, "run not found");
+        };
+        let lat = query
+            .get("lat")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .clamp(-88.0, 88.0);
+        let lon = query
+            .get("lon")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .clamp(-180.0, 180.0);
+        let size_blocks = query
+            .get("size_blocks")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1024.0)
+            .clamp(128.0, 8192.0);
+        let res = query
+            .get("res")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(128)
+            .clamp(32, 192);
+        let include_cutaway = query.get("cutaway").map(|s| s != "0").unwrap_or(true);
+        // 196,608-block planetary circumference (~203 m/block) gives realistic Alpine/Distant-Horizons
+        // horizontal-to-vertical aspect ratios: 1024 blocks spans ~208 km (full mountain massif + coast),
+        // 256 blocks spans ~52 km (walkable valleys, cliffs, rivers, beaches) with ZERO spiky compression!
+        let circumference_blocks = 196_608.0_f64;
+
+        let d = run.data.read().unwrap();
+        let Some(frame) = d.frames.last() else {
+            return HttpResp::err(404, "no frames");
+        };
+
+        let center_dir = lat_lon_deg_to_dir(lat, lon);
+        // Orthonormal local tangent frame (east, north) at (lat, lon)
+        let mut east = [-center_dir[2], 0.0, center_dir[0]];
+        if norm3(east) < 1e-8 {
+            east = [1.0, 0.0, 0.0];
+        } else {
+            east = normalize3(east);
+        }
+        let mut north = normalize3(cross3(center_dir, east));
+        if north[1] < 0.0 {
+            north = [-north[0], -north[1], -north[2]];
+        }
+        east = normalize3(cross3(north, center_dir));
+
+        let mapping = HeightMapping::minecraft_tall();
+        // Exact physical sample spacing in meters so `deeptime-synth` band-limits every noise octave cleanly!
+        let span_rad = (size_blocks / circumference_blocks) * 2.0 * std::f64::consts::PI;
+        let sample_step_rad = span_rad / (res as f64 - 1.0).max(1.0);
+        let detail_m = sample_step_rad * d.spec.radius_m;
+
+        let n_cells = res * res;
+        let mut heights_y_bytes = Vec::with_capacity(n_cells * 4);
+        let mut ocean_floor_bytes = Vec::with_capacity(n_cells * 4);
+        let mut rock_u8 = vec![0u8; n_cells];
+        let mut koppen_u8 = vec![0u8; n_cells];
+        let mut flags_u8 = vec![0u8; n_cells];
+
+        let mut min_mc_y = f32::INFINITY;
+        let mut max_mc_y = f32::NEG_INFINITY;
+        let mut land_cnt = 0usize;
+        let mut has_rivers = false;
+        let mut has_snow = false;
+        let mut has_ice = false;
+        let mut has_fallout = false;
+        let mut has_fantasy = false;
+        let mut center_mc_y = mapping.sea_level_y as f32;
+        let mut center_elev_m = 0.0f32;
+        let mut center_rock = String::from("stone");
+        let mut center_biome = String::from("Ocean");
+
+        let dyn_override = d.dynamics.as_ref();
+
+        if let Some(world) = &d.world {
+            let synth = PlanetSynthesizer::new(world, mapping);
+            let half = (res as f64 - 1.0) * 0.5;
+            let step_rad = span_rad / (res as f64 - 1.0).max(1.0);
+
+            for iz in 0..res {
+                let dn = (half - iz as f64) * step_rad;
+                for ix in 0..res {
+                    let de = (ix as f64 - half) * step_rad;
+                    let dir = normalize3([
+                        center_dir[0] + east[0] * de + north[0] * dn,
+                        center_dir[1] + east[1] * de + north[1] * dn,
+                        center_dir[2] + east[2] * de + north[2] * dn,
+                    ]);
+                    let col = synth.sample_column(dir, detail_m);
+                    let raw_y = mapping.elev_m_to_y(col.elevation_m);
+                    let surf_y = if raw_y < mapping.sea_level_y as f32
+                        && world.climate.phase.has_liquid_water()
+                    {
+                        mapping.sea_level_y as f32
+                    } else {
+                        raw_y
+                    };
+
+                    // Pull latest live dynamics state (in case user stepped seasons or dropped fallout!)
+                    let (snow_m, sea_ice_m, fallout_v) = if let Some(ds) = dyn_override {
+                        let f_dep = ds
+                            .tracers
+                            .first()
+                            .map(|t| ds.mesh.sample_f32(&t.deposited, dir))
+                            .unwrap_or(0.0);
+                        (
+                            ds.mesh.sample_f32(&ds.snow_depth_m, dir),
+                            ds.mesh.sample_f32(&ds.sea_ice_m, dir),
+                            f_dep,
+                        )
+                    } else {
+                        (col.snow_depth_m, col.sea_ice_m, col.fallout_dep)
+                    };
+
+                    let idx = iz * res + ix;
+                    heights_y_bytes.extend_from_slice(&raw_y.to_le_bytes());
+                    ocean_floor_bytes
+                        .extend_from_slice(&raw_y.min(mapping.sea_level_y as f32).to_le_bytes());
+                    rock_u8[idx] = (col.surface_rock_id as usize).min(254) as u8;
+                    koppen_u8[idx] = col.koppen;
+
+                    let mut fl = 0u8;
+                    if col.river_depth_m > 3.0 {
+                        fl |= 1;
+                        has_rivers = true;
+                    }
+                    let snow_active = snow_m > 0.08
+                        || (raw_y > (mapping.sea_level_y as f32 + 340.0)
+                            && col.live_temp_k < 276.0);
+                    if snow_active && raw_y >= mapping.sea_level_y as f32 {
+                        fl |= 2;
+                        has_snow = true;
+                    }
+                    if sea_ice_m > 0.12 && raw_y < mapping.sea_level_y as f32 {
+                        fl |= 4;
+                        has_ice = true;
+                    }
+                    if fallout_v > 1e-6 {
+                        fl |= 8;
+                        has_fallout = true;
+                    }
+                    if col.fantasy_intensity > 0.25 {
+                        fl |= 16;
+                        has_fantasy = true;
+                    }
+                    flags_u8[idx] = fl;
+
+                    min_mc_y = min_mc_y.min(raw_y);
+                    max_mc_y = max_mc_y.max(surf_y);
+                    if raw_y >= mapping.sea_level_y as f32 {
+                        land_cnt += 1;
+                    }
+                    if ix == res / 2 && iz == res / 2 {
+                        center_mc_y = raw_y;
+                        center_elev_m = col.elevation_m;
+                        center_rock = d.catalog.get(col.surface_rock_id).id.clone();
+                        center_biome = koppen_name(col.koppen).to_string();
+                    }
+                }
+            }
+
+            // Synthesize 4 vertical geological cutaway walls via real `deeptime-noddy` 3D kinematics!
+            let depth_steps = 24usize;
+            let cutaway_depth_m = 360.0_f64;
+            let cutaway_json = if include_cutaway {
+                let sample_wall = |edge: usize| -> String {
+                    let mut buf = vec![0u8; res * depth_steps];
+                    for s in 0..res {
+                        let (ix, iz) = match edge {
+                            0 => (s, 0),       // north
+                            1 => (s, res - 1), // south
+                            2 => (res - 1, s), // east
+                            _ => (0, s),       // west
+                        };
+                        let de = (ix as f64 - half) * step_rad;
+                        let dn = (half - iz as f64) * step_rad;
+                        let dir = normalize3([
+                            center_dir[0] + east[0] * de + north[0] * dn,
+                            center_dir[1] + east[1] * de + north[1] * dn,
+                            center_dir[2] + east[2] * de + north[2] * dn,
+                        ]);
+                        let col = synth.sample_column(dir, detail_m);
+                        let r_surf = world.spec.radius_m + col.elevation_m as f64;
+                        for k in 0..depth_steps {
+                            let depth_m = ((k as f64 + 0.5) / depth_steps as f64) * cutaway_depth_m;
+                            let pt = synth.sample_point_3d(dir, r_surf - depth_m);
+                            buf[k * res + s] = if pt.is_cave {
+                                255u8
+                            } else {
+                                (pt.rock_id as usize).min(254) as u8
+                            };
+                        }
+                    }
+                    base64_encode(&buf)
+                };
+                Some(json!({
+                    "depth_steps": depth_steps,
+                    "depth_blocks": 220,
+                    "north_rock_u8_b64": sample_wall(0),
+                    "south_rock_u8_b64": sample_wall(1),
+                    "east_rock_u8_b64": sample_wall(2),
+                    "west_rock_u8_b64": sample_wall(3),
+                }))
+            } else {
+                None
+            };
+
+            let rocks_palette: Vec<Value> = d
+                .catalog
+                .rocks
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    json!({
+                        "id": i,
+                        "key": r.id,
+                        "family": r.family,
+                        "hex": rock_hex_for_display(&r.family, &r.id),
+                    })
+                })
+                .collect();
+
+            return HttpResp::json(
+                200,
+                &json!({
+                    "lat": lat,
+                    "lon": lon,
+                    "size_blocks": size_blocks,
+                    "res": res,
+                    "sea_level_y": mapping.sea_level_y,
+                    "min_y": mapping.min_y,
+                    "max_y": mapping.max_y,
+                    "center_mc_y": center_mc_y,
+                    "center_elev_m": center_elev_m,
+                    "center_rock": center_rock,
+                    "center_biome": center_biome,
+                    "min_mc_y": min_mc_y,
+                    "max_mc_y": max_mc_y,
+                    "land_pct": (land_cnt as f64 / n_cells as f64) * 100.0,
+                    "has_rivers": has_rivers,
+                    "has_snow": has_snow,
+                    "has_ice": has_ice,
+                    "has_fallout": has_fallout,
+                    "has_fantasy": has_fantasy,
+                    "heights_y_f32_b64": base64_encode(&heights_y_bytes),
+                    "ocean_floor_y_f32_b64": base64_encode(&ocean_floor_bytes),
+                    "rock_id_u8_b64": base64_encode(&rock_u8),
+                    "koppen_u8_b64": base64_encode(&koppen_u8),
+                    "flags_u8_b64": base64_encode(&flags_u8),
+                    "cutaway": cutaway_json,
+                    "rocks": rocks_palette,
+                }),
+            );
+        }
+
+        // Fallback while run is still actively simulating (before finalize())
+        let half = (res as f64 - 1.0) * 0.5;
+        let step_rad = span_rad / (res as f64 - 1.0).max(1.0);
+        for iz in 0..res {
+            let dn = (half - iz as f64) * step_rad;
+            for ix in 0..res {
+                let de = (ix as f64 - half) * step_rad;
+                let dir = normalize3([
+                    center_dir[0] + east[0] * de + north[0] * dn,
+                    center_dir[1] + east[1] * de + north[1] * dn,
+                    center_dir[2] + east[2] * de + north[2] * dn,
+                ]);
+                let cell = d.mesh.locate(dir);
+                let elev = d.mesh.sample_f32(&frame.elevation_m, dir);
+                let raw_y = mapping.elev_m_to_y(elev);
+                let idx = iz * res + ix;
+                heights_y_bytes.extend_from_slice(&raw_y.to_le_bytes());
+                ocean_floor_bytes
+                    .extend_from_slice(&raw_y.min(mapping.sea_level_y as f32).to_le_bytes());
+                rock_u8[idx] = (frame.surface_rock_id[cell] as usize).min(254) as u8;
+                koppen_u8[idx] = frame.koppen[cell];
+                min_mc_y = min_mc_y.min(raw_y);
+                max_mc_y = max_mc_y.max(raw_y);
+                if raw_y >= mapping.sea_level_y as f32 {
+                    land_cnt += 1;
+                }
+                if ix == res / 2 && iz == res / 2 {
+                    center_mc_y = raw_y;
+                    center_elev_m = elev;
+                    center_rock = d.catalog.get(frame.surface_rock_id[cell]).id.clone();
+                    center_biome = koppen_name(frame.koppen[cell]).to_string();
+                }
+            }
+        }
+        let rocks_palette: Vec<Value> = d
+            .catalog
+            .rocks
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                json!({
+                    "id": i,
+                    "key": r.id,
+                    "family": r.family,
+                    "hex": rock_hex_for_display(&r.family, &r.id),
+                })
+            })
+            .collect();
+        HttpResp::json(
+            200,
+            &json!({
+                "lat": lat,
+                "lon": lon,
+                "size_blocks": size_blocks,
+                "res": res,
+                "sea_level_y": mapping.sea_level_y,
+                "min_y": mapping.min_y,
+                "max_y": mapping.max_y,
+                "center_mc_y": center_mc_y,
+                "center_elev_m": center_elev_m,
+                "center_rock": center_rock,
+                "center_biome": center_biome,
+                "min_mc_y": min_mc_y,
+                "max_mc_y": max_mc_y,
+                "land_pct": (land_cnt as f64 / n_cells as f64) * 100.0,
+                "has_rivers": false,
+                "has_snow": false,
+                "has_ice": false,
+                "has_fallout": false,
+                "has_fantasy": false,
+                "heights_y_f32_b64": base64_encode(&heights_y_bytes),
+                "ocean_floor_y_f32_b64": base64_encode(&ocean_floor_bytes),
+                "rock_id_u8_b64": base64_encode(&rock_u8),
+                "koppen_u8_b64": base64_encode(&koppen_u8),
+                "flags_u8_b64": base64_encode(&flags_u8),
+                "cutaway": Value::Null,
+                "rocks": rocks_palette,
             }),
         )
     }
@@ -1539,5 +2133,54 @@ mod tests {
         );
         assert_eq!(c_dyn_png, 200);
         assert_eq!(&b_dyn_png[..4], b"\x89PNG");
+
+        // Verify new plates layer, plate velocity vectors, landmarks, and 3D in-game terrain + Noddy cutaway
+        let (c_plates, b_plates) = http_req(
+            addr,
+            &format!(
+                "GET /api/runs/{run_id}/frames/latest/layer/plates.png?w=128&h=64 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+        );
+        assert_eq!(c_plates, 200);
+        assert_eq!(&b_plates[..4], b"\x89PNG");
+
+        let (c_vec, b_vec) = http_req(
+            addr,
+            &format!(
+                "GET /api/runs/{run_id}/frames/latest/vectors?count=64 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+        );
+        assert_eq!(c_vec, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&b_vec).unwrap()["vectors"]
+                .as_array()
+                .unwrap()
+                .len(),
+            64
+        );
+
+        let (c_lm, b_lm) = http_req(
+            addr,
+            &format!("GET /api/runs/{run_id}/landmarks HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        assert_eq!(c_lm, 200);
+        assert!(
+            !serde_json::from_slice::<Value>(&b_lm).unwrap()["landmarks"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let (c_ter, b_ter) = http_req(
+            addr,
+            &format!(
+                "GET /api/runs/{run_id}/terrain?lat=20&lon=15&size_blocks=1024&res=32&cutaway=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+        );
+        assert_eq!(c_ter, 200);
+        let ter_json: Value = serde_json::from_slice(&b_ter).unwrap();
+        assert_eq!(ter_json["res"], 32);
+        assert!(ter_json["heights_y_f32_b64"].is_string());
+        assert_eq!(ter_json["cutaway"]["depth_steps"], 24);
     }
 }

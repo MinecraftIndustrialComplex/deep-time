@@ -13,10 +13,99 @@
 //!   evaluated down to the core.
 //! - Live `PlanetDynamics` overlay queries (seasonal snowpack, arctic sea ice, fallout/ash plumes).
 
-use deeptime_core::rng::{fbm3, ridged_fbm3};
+use deeptime_core::rng::fbm3;
 use deeptime_core::{KoppenClass, PlanetWorld, normalize3};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+
+#[inline]
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Band-limited spherical fBM in `[-1, 1]` at fixed planetary frequencies `base_freq * lac^k`
+/// (cycles per radian on S^2). Octaves whose wavelength is smaller than `~4 * sample_spacing_rad`
+/// smoothly roll off to zero so terrain NEVER aliases into white-noise spikes at any LOD or scale!
+fn bandlimited_fbm3(
+    dir: [f64; 3],
+    seed: u64,
+    base_freq: f64,
+    octaves: usize,
+    lacunarity: f64,
+    gain: f64,
+    sample_spacing_rad: f64,
+) -> f64 {
+    let mut sum = 0.0;
+    let mut amp = 1.0;
+    let mut norm = 0.0;
+    let mut freq = base_freq;
+    let sp = sample_spacing_rad.max(1e-7);
+    for oct in 0..octaves {
+        // Spatial wavelength on unit sphere is ~1/freq radians; require >= 4..10 samples per wave.
+        let cells_per_wave = (1.0 / freq) / sp;
+        let band_w = smoothstep(3.8, 9.5, cells_per_wave);
+        if band_w <= 1e-4 {
+            break;
+        }
+        let n = fbm3(
+            [dir[0] * freq, dir[1] * freq, dir[2] * freq],
+            seed.wrapping_add((oct as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            1,
+            2.0,
+            0.5,
+        );
+        sum += n * amp * band_w;
+        norm += amp;
+        amp *= gain;
+        freq *= lacunarity;
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// Band-limited ridged multifractal in `[0, 1]` for dramatic, smooth alpine ridges & crests.
+fn bandlimited_ridged3(
+    dir: [f64; 3],
+    seed: u64,
+    base_freq: f64,
+    octaves: usize,
+    lacunarity: f64,
+    gain: f64,
+    sample_spacing_rad: f64,
+) -> f64 {
+    let mut sum = 0.0;
+    let mut amp = 1.0;
+    let mut norm = 0.0;
+    let mut freq = base_freq;
+    let mut weight = 1.0;
+    let sp = sample_spacing_rad.max(1e-7);
+    for oct in 0..octaves {
+        let cells_per_wave = (1.0 / freq) / sp;
+        let band_w = smoothstep(4.2, 10.5, cells_per_wave);
+        if band_w <= 1e-4 {
+            break;
+        }
+        let n = fbm3(
+            [dir[0] * freq, dir[1] * freq, dir[2] * freq],
+            seed.wrapping_add((oct as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)),
+            1,
+            2.0,
+            0.5,
+        );
+        let r = 1.0 - n.abs();
+        let signal = r * r * weight;
+        weight = (signal * 1.65).clamp(0.15, 1.0);
+        sum += signal * amp * band_w;
+        norm += amp;
+        amp *= gain;
+        freq *= lacunarity;
+    }
+    if norm > 0.0 {
+        (sum / norm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct HeightMapping {
@@ -159,91 +248,151 @@ impl<'a> PlanetSynthesizer<'a> {
         let surface_rock_id = self.world.surface.surface_rock_id[cell];
         let rock_def = self.world.catalog.get(surface_rock_id);
 
-        // 3D seamless spherical coordinates scaled for local geomorphology detail
-        let s_meso = (self.world.spec.radius_m / detail_scale_m.max(200.0)).clamp(12.0, 2500.0);
-        let p_meso = [dir[0] * s_meso, dir[1] * s_meso, dir[2] * s_meso];
-        let p_fine = [p_meso[0] * 4.5, p_meso[1] * 4.5, p_meso[2] * 4.5];
+        // Band-limited spherical synthesis: `detail_scale_m` is the physical sample spacing in
+        // meters (so every noise octave with wavelength < ~4 samples rolls off smoothly -> ZERO
+        // Nyquist spike aliasing at any LOD from 1-block chunks to 4096-block Distant Horizons!).
+        let sample_spacing_rad =
+            (detail_scale_m.max(10.0) / self.world.spec.radius_m).clamp(1e-6, 0.05);
 
         let mut elev_m = macro_elev;
 
         if macro_elev > -120.0 {
-            // 1. Alpine Glacial Horns, Knife-Edge Aretes & Cirques (in high orogens & glaciated peaks)
-            let alpine_w = (((macro_elev - 1100.0) / 2800.0).clamp(0.0, 1.0)
-                + (glacial / 220.0).clamp(0.0, 0.8))
-            .clamp(0.0, 1.35);
+            // 1. Sweeping Alpine Glacial Ridges, Horns & Cirques (smoothly band-limited)
+            let alpine_w = (((macro_elev - 900.0) / 2600.0).clamp(0.0, 1.0)
+                + (glacial / 220.0).clamp(0.0, 0.7))
+            .clamp(0.0, 1.2);
             if alpine_w > 0.02 {
-                let ridge =
-                    ridged_fbm3(p_meso, self.seed.wrapping_add(0xA1F1), 4, 2.15, 0.52) as f32;
-                let spire =
-                    ridged_fbm3(p_fine, self.seed.wrapping_add(0xA1F2), 3, 2.2, 0.48) as f32;
-                // Dramatic soaring alpine relief (+800 to +2400 m local peak prominence!)
-                let alpine_relief = (ridge * 1650.0 + spire * 480.0 - 420.0) * alpine_w;
+                let ridge = bandlimited_ridged3(
+                    dir,
+                    self.seed.wrapping_add(0xA1F1),
+                    38.0,
+                    5,
+                    2.08,
+                    0.50,
+                    sample_spacing_rad,
+                ) as f32;
+                let spur = bandlimited_ridged3(
+                    dir,
+                    self.seed.wrapping_add(0xA1F2),
+                    115.0,
+                    4,
+                    2.10,
+                    0.46,
+                    sample_spacing_rad,
+                ) as f32;
+                // Dramatic alpine prominence (+350..+1,250 m on high ranges) without spiky noise!
+                let alpine_relief = ((ridge - 0.35) * 1150.0 + (spur - 0.4) * 320.0) * alpine_w;
                 elev_m += alpine_relief;
             }
 
-            // 2. Sedimentary Caprock Terraced Cliffs, Mesas & Cuestas (where thick flat/gently dipping strata sit)
-            let sed_w = ((h_sed / 1800.0).clamp(0.0, 1.0)
+            // 2. Sedimentary Caprock Terraced Cliffs, Mesas & Cuestas
+            let sed_w = ((h_sed / 1600.0).clamp(0.0, 1.0)
                 * (1.0 - (struct_cell.dip_deg / 65.0).clamp(0.0, 0.85)))
             .clamp(0.0, 1.0);
-            if sed_w > 0.1 && macro_elev > 60.0 {
-                let n_mesa = fbm3(p_meso, self.seed.wrapping_add(0xAE5A), 3, 2.0, 0.5) as f32;
-                let raw_step = (elev_m + n_mesa * 380.0) / 160.0;
-                // Quantized hard-caprock / soft-shale stair-stepping!
+            if sed_w > 0.1 && macro_elev > 50.0 {
+                let n_mesa = bandlimited_fbm3(
+                    dir,
+                    self.seed.wrapping_add(0xAE5A),
+                    42.0,
+                    4,
+                    2.0,
+                    0.48,
+                    sample_spacing_rad,
+                ) as f32;
+                let step_h = 180.0;
+                let raw_step = (elev_m + n_mesa * 220.0) / step_h;
                 let frac = raw_step.fract().abs();
-                let terrace = raw_step.floor() + frac.powf(3.0);
-                let terraced_elev = terrace * 160.0;
-                let blend = (sed_w * 0.45 * (1.5 - rock_def.erodibility * 0.3).clamp(0.2, 1.0))
+                let terrace = raw_step.floor() + frac.powf(2.6);
+                let terraced_elev = terrace * step_h;
+                let blend = (sed_w * 0.48 * (1.5 - rock_def.erodibility * 0.3).clamp(0.2, 1.0))
                     .clamp(0.0, 0.55);
                 elev_m = elev_m * (1.0 - blend) + terraced_elev * blend;
             }
 
-            // 3. Organic rolling hills & coastal bluffs on lowlands
-            let hill_n = fbm3(p_meso, self.seed.wrapping_add(0x4111), 4, 2.05, 0.5) as f32;
-            let relief_amp = (180.0 + 0.14 * macro_elev.max(0.0)).min(650.0);
-            elev_m += hill_n * relief_amp * (1.0 - 0.5 * alpine_w.min(1.0));
+            // 3. Organic rolling hills, foothills & coastal bluffs (gentle slope -> lush grass & forests!)
+            let hill_n = bandlimited_fbm3(
+                dir,
+                self.seed.wrapping_add(0x4111),
+                46.0,
+                5,
+                2.05,
+                0.48,
+                sample_spacing_rad,
+            ) as f32;
+            let coastal_taper = ((macro_elev + 80.0) / 260.0).clamp(0.15, 1.0);
+            let relief_amp = (125.0 + 0.09 * macro_elev.max(0.0)).min(420.0) * coastal_taper;
+            elev_m += hill_n * relief_amp * (1.0 - 0.4 * alpine_w.min(1.0));
 
-            // 4. Coupled Fantasy Floating/Spire Landforms (e.g. Aether Buoyancy!)
+            // 4. Coupled Fantasy Buoyant Spires (e.g. Aether Levitation Veins)
             if fant > 0.2 {
-                let f_spire =
-                    ridged_fbm3(p_meso, self.seed.wrapping_add(0xFA47), 4, 2.1, 0.5) as f32;
-                elev_m += fant * (900.0 + 1400.0 * f_spire);
+                let f_spire = bandlimited_ridged3(
+                    dir,
+                    self.seed.wrapping_add(0xFA47),
+                    44.0,
+                    4,
+                    2.05,
+                    0.48,
+                    sample_spacing_rad,
+                ) as f32;
+                elev_m += fant * (550.0 + 950.0 * f_spire);
             }
 
             // 5. Impact crater micro-rims on cratered planets
             if crater > 0.15 {
-                let c_noise =
-                    ridged_fbm3(p_fine, self.seed.wrapping_add(0xC8A7), 3, 2.1, 0.5) as f32;
-                elev_m += (c_noise - 0.45) * 420.0 * crater.min(1.5);
+                let c_noise = bandlimited_ridged3(
+                    dir,
+                    self.seed.wrapping_add(0xC8A7),
+                    75.0,
+                    3,
+                    2.05,
+                    0.48,
+                    sample_spacing_rad,
+                ) as f32;
+                elev_m += (c_noise - 0.45) * 280.0 * crater.min(1.5);
             }
         } else {
-            // Submarine abyssal hills, mid-ocean ridge rifts, and seamounts
-            let sea_n = fbm3(p_meso, self.seed.wrapping_add(0x0CEA), 3, 2.0, 0.5) as f32;
-            elev_m += sea_n * 320.0;
+            // Smooth submarine shelves, abyssal hills & mid-ocean seamounts
+            let sea_n = bandlimited_fbm3(
+                dir,
+                self.seed.wrapping_add(0x0CEA),
+                42.0,
+                4,
+                2.0,
+                0.48,
+                sample_spacing_rad,
+            ) as f32;
+            elev_m += sea_n * 220.0;
         }
 
-        // 6. Navigable River Channels, Meanders & Incised Canyons where macro discharge is high!
+        // 6. Navigable Sinuous River Channels & Incised Canyons (band-limited so channels are smooth!)
         let mut river_depth_m = 0.0f32;
-        if macro_elev > 2.0 && discharge > 600.0 && self.world.climate.phase.has_liquid_water() {
-            // Domain-warped zero-crossing sinuous channel curve!
-            let warp = fbm3(p_meso, self.seed.wrapping_add(0x81CE), 3, 2.0, 0.5) as f32;
-            let meander = (fbm3(
-                [
-                    p_meso[0] * 1.4 + warp as f64 * 0.6,
-                    p_meso[1] * 1.4,
-                    p_meso[2] * 1.4,
-                ],
+        if macro_elev > 8.0 && discharge > 500.0 && self.world.climate.phase.has_liquid_water() {
+            let warp = bandlimited_fbm3(
+                dir,
+                self.seed.wrapping_add(0x81CE),
+                32.0,
+                3,
+                2.0,
+                0.5,
+                sample_spacing_rad,
+            );
+            let warped = normalize3([dir[0] + warp * 0.012, dir[1], dir[2] - warp * 0.012]);
+            let meander = bandlimited_fbm3(
+                warped,
                 self.seed.wrapping_add(0x81CF),
+                48.0,
                 2,
                 2.0,
                 0.5,
-            ) as f32)
-                .abs();
-            let width_thresh = (0.045 + 0.025 * (discharge.ln() - 6.0).clamp(0.0, 5.0)).min(0.18);
+                sample_spacing_rad,
+            )
+            .abs() as f32;
+            let width_thresh = (0.055 + 0.025 * (discharge.ln() - 6.0).clamp(0.0, 4.5)).min(0.16);
             if meander < width_thresh {
                 let t = 1.0 - (meander / width_thresh);
-                let canyon_boost = if macro_elev > 450.0 { 2.4 } else { 1.0 };
-                river_depth_m =
-                    (t * t) * (35.0 + 25.0 * (discharge / 5000.0).min(3.0)) * canyon_boost;
+                let s = t * t * (3.0 - 2.0 * t); // smooth U/V canyon cross-section
+                let canyon_boost = if macro_elev > 450.0 { 2.0 } else { 1.0 };
+                river_depth_m = s * (32.0 + 22.0 * (discharge / 5000.0).min(2.5)) * canyon_boost;
                 elev_m -= river_depth_m;
             }
         }

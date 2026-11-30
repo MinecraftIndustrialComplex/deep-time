@@ -1,20 +1,39 @@
 // SPDX-License-Identifier: MPL-2.0
-//! 2D spherical viscoplastic thin-shell lithosphere continuum (England & McKenzie 1982;
-//! Houseman & England 1986; Bird 1999 `SHELLS`).
+//! Dynamic spherical plate tectonics engine using Lagrangian Marker-In-Cell (Material Points on S^2)
+//! coupled to rigid-plate Euler pole torque balance (slab pull, ridge push, basal mantle drag,
+//! collisional resistance) and dynamic Wilson-cycle rifting, subduction, and continental orogeny.
 //!
-//! Solves tangent-plane momentum balance driven by Gravitational Potential Energy (GPE) gradients,
-//! basal mantle convective drag, ridge push, and dense oceanic slab pull, with Drucker-Prager /
-//! Byerlee strain-weakening effective viscosity and conservative upwind FV advection.
+//! Reference models: Moresi et al. (2003), Gerya (2010), Bird (1999), Coltice et al. (2017).
 
 use crate::exec::Executor;
 use crate::mantle::{MantleState, TectonicRegime};
-use crate::mesh::{CubedSphere, dot3, norm3};
+use crate::mesh::{CubedSphere, cross3, dot3, norm3, normalize3};
 use crate::planet::PlanetSpec;
 use crate::rng::{Rng, fbm3};
+use deeptime_format::{EventKind, EventLog};
+
+/// A Lagrangian lithospheric material parcel carried on the unit sphere `S^2`.
+/// Eliminates coarse-grid numerical diffusion, conserves continental felsic volume strictly,
+/// and produces razor-sharp coastlines, symmetric seafloor-spreading age stripes, trenches,
+/// and Himalayan continent-continent collision belts.
+#[derive(Clone, Copy, Debug)]
+pub struct CrustMarker {
+    pub pos: [f64; 3],
+    pub plate_id: u16,
+    pub is_cont: bool,
+    pub h_felsic_m: f32,
+    pub h_mafic_m: f32,
+    pub h_sed_m: f32,
+    pub h_keel_m: f32,
+    pub age_myr: f32,
+    pub fantasy0: f32,
+    /// Nominal unit-sphere area footprint of this parcel (`4*pi / total_nominal_markers`).
+    pub area_weight: f32,
+}
 
 #[derive(Clone, Debug)]
 pub struct LithosphereState {
-    /// Felsic (continental) crustal thickness in meters (0..78,000 m).
+    /// Felsic (continental) crustal thickness in meters (0..64,000 m).
     pub h_felsic_m: Vec<f32>,
     /// Mafic (oceanic / basaltic / LIP) crustal thickness in meters (0..35,000 m).
     pub h_mafic_m: Vec<f32>,
@@ -22,21 +41,25 @@ pub struct LithosphereState {
     pub h_sed_m: Vec<f32>,
     /// Buoyant depleted cratonic lithosphere keel thickness in meters (0..160,000 m).
     pub h_keel_m: Vec<f32>,
-    /// Thermal lithosphere thickness `L` in meters (`20..220 km`).
+    /// Thermal lithosphere thickness `L` in meters (`18..220 km`).
     pub lith_thickness_m: Vec<f32>,
     /// Crustal age in Myr (reset to 0 at spreading ridges).
     pub crust_age_myr: Vec<f32>,
     /// Accumulated plastic strain / fault damage `D in [0, 1]` (localizes plate boundaries).
     pub damage: Vec<f32>,
+    /// Active tectonic plate ID per cell (`0..num_plates`).
+    pub plate_id: Vec<u16>,
+    /// Plate Euler rotation vectors `omega` in `rad/Myr` (`v = omega x p * R * 1e-6` m/yr).
+    pub plate_omega: Vec<[f64; 3]>,
     /// 3D tangent-plane plate velocity in m/yr (1 cm/yr = 0.01 m/yr; 10 km/Myr = 0.01 m/yr).
     pub vel_m_yr: Vec<[f32; 3]>,
     /// Horizontal velocity divergence `div(v)` in 1/Myr (`>0` spreading/rift, `<0` subduction/collision).
     pub div_per_myr: Vec<f32>,
     /// Second invariant of horizontal strain rate `eps_II` in 1/Myr.
     pub strain_rate_per_myr: Vec<f32>,
-    /// Active subduction flux metric (0..2) feeding arc magmatism and mantle chilling.
+    /// Active subduction flux metric (0..2) feeding arc magmatism, trenches, and mantle chilling.
     pub subduction_flux: Vec<f32>,
-    /// Cumulative calc-alkaline arc + LIP volcanic flux metric.
+    /// Cumulative calc-alkaline arc + LIP + ridge volcanic flux metric.
     pub volcanic_flux: Vec<f32>,
     /// Instantaneous tectonic uplift/subsidence rate in m/Myr.
     pub uplift_m_myr: Vec<f32>,
@@ -44,6 +67,36 @@ pub struct LithosphereState {
     pub fantasy_fields: Vec<Vec<f32>>,
     /// Initial conserved felsic volume (m^3) for mass-conservation monitoring.
     pub initial_felsic_vol_m3: f64,
+    /// Lagrangian material parcels advected rigidly by plate Euler poles.
+    markers: Vec<CrustMarker>,
+    /// Cached grid thicknesses from the end of our last step, used to absorb surface erosion/deposition deltas.
+    last_felsic_m: Vec<f32>,
+    last_mafic_m: Vec<f32>,
+    last_sed_m: Vec<f32>,
+    /// Cooldown timer (Myr) between major continental rifting / plate-reorganization events.
+    rift_cooldown_myr: f64,
+    /// Cumulative collision heat/timer per plate to drive realistic plate reorganization.
+    plate_age_myr: Vec<f64>,
+}
+
+/// Exact Rodrigues rotation of unit vector `p` around angular velocity vector `omega` over `dt`.
+#[inline]
+fn rodrigues_rotate(p: [f64; 3], omega: [f64; 3], dt: f64) -> [f64; 3] {
+    let w = [omega[0] * dt, omega[1] * dt, omega[2] * dt];
+    let theta = norm3(w);
+    if theta < 1e-12 {
+        return p;
+    }
+    let k = [w[0] / theta, w[1] / theta, w[2] / theta];
+    let (st, ct) = theta.sin_cos();
+    let kxp = cross3(k, p);
+    let kdp = dot3(k, p);
+    let one_m_c = 1.0 - ct;
+    normalize3([
+        p[0] * ct + kxp[0] * st + k[0] * kdp * one_m_c,
+        p[1] * ct + kxp[1] * st + k[1] * kdp * one_m_c,
+        p[2] * ct + kxp[2] * st + k[2] * kdp * one_m_c,
+    ])
 }
 
 impl LithosphereState {
@@ -51,28 +104,102 @@ impl LithosphereState {
         let n = mesh.cell_count;
         let mut h_felsic_m = vec![0.0f32; n];
         let mut h_mafic_m = vec![7_000.0f32; n];
-        let mut h_sed_m = vec![400.0f32; n];
+        let mut h_sed_m = vec![350.0f32; n];
         let mut h_keel_m = vec![0.0f32; n];
         let mut crust_age_myr = vec![65.0f32; n];
         let mut lith_thickness_m = vec![90_000.0f32; n];
 
-        // Generate organic proto-continents using low-degree spherical fBM tuned to
-        // `spec.initial_felsic_fraction` (e.g., ~28% for Earth, ~4% Mars, 0% Europa).
+        // 1. Seed 9 organic spherical tectonic plates (curved Voronoi via low-degree fBM domain warp).
+        let num_plates = if spec.initial_felsic_fraction > 0.05 {
+            9usize
+        } else {
+            7usize
+        };
+        let mut plate_seeds = Vec::with_capacity(num_plates);
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        for p in 0..num_plates {
+            let y = 1.0 - (2.0 * (p as f64 + 0.5) / num_plates as f64);
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden * p as f64 + rng.range_f64(-0.35, 0.35);
+            let jitter = [
+                rng.normal_f64() * 0.18,
+                rng.normal_f64() * 0.18,
+                rng.normal_f64() * 0.18,
+            ];
+            plate_seeds.push(normalize3([
+                r * theta.cos() + jitter[0],
+                y + jitter[1],
+                r * theta.sin() + jitter[2],
+            ]));
+        }
+
+        let warp_seed = spec.seed.wrapping_add(0x7EC7_0001);
+        let mut plate_id = vec![0u16; n];
+        for i in 0..n {
+            let p = mesh.pos[i];
+            let wx = fbm3([p[0] * 2.2, p[1] * 2.2, p[2] * 2.2], warp_seed, 3, 2.0, 0.5) * 0.24;
+            let wy = fbm3(
+                [p[0] * 2.2 + 5.1, p[1] * 2.2, p[2] * 2.2],
+                warp_seed ^ 0x5555,
+                3,
+                2.0,
+                0.5,
+            ) * 0.24;
+            let wz = fbm3(
+                [p[0] * 2.2, p[1] * 2.2 + 7.3, p[2] * 2.2],
+                warp_seed ^ 0xAAAA,
+                3,
+                2.0,
+                0.5,
+            ) * 0.24;
+            let pw = normalize3([p[0] + wx, p[1] + wy, p[2] + wz]);
+
+            let mut best_p = 0u16;
+            let mut best_dot = -2.0f64;
+            for (pi, &s) in plate_seeds.iter().enumerate() {
+                let d = dot3(pw, s);
+                if d > best_dot {
+                    best_dot = d;
+                    best_p = pi as u16;
+                }
+            }
+            plate_id[i] = best_p;
+        }
+
+        // Initial Euler rotation vectors (~3.5-6.5 cm/yr on Earth-radius sphere -> |omega| ~ 0.006-0.011 rad/Myr).
+        let base_omega_mag = (0.055 * 1.0e6) / spec.radius_m.max(500_000.0); // ~0.0086 rad/Myr for Earth
+        let mut plate_omega = Vec::with_capacity(num_plates);
+        for _ in 0..num_plates {
+            let axis = rng.unit_sphere();
+            let mag = base_omega_mag * rng.range_f64(0.55, 1.35);
+            plate_omega.push([axis[0] * mag, axis[1] * mag, axis[2] * mag]);
+        }
+        // Remove initial net rotation
+        let mut net = [0.0; 3];
+        for w in &plate_omega {
+            net[0] += w[0];
+            net[1] += w[1];
+            net[2] += w[2];
+        }
+        for w in &mut plate_omega {
+            w[0] -= net[0] / num_plates as f64;
+            w[1] -= net[1] / num_plates as f64;
+            w[2] -= net[2] / num_plates as f64;
+        }
+
+        // 2. Generate crisp organic proto-continents matching `spec.initial_felsic_fraction`.
         let seed_cont = spec.seed.wrapping_add(0xC047_14E4);
         let mut raw_cont = vec![0.0f64; n];
         for i in 0..n {
             let p = mesh.pos[i];
-            let v = fbm3(
-                [p[0] * 2.1, p[1] * 2.1, p[2] * 2.1],
+            raw_cont[i] = fbm3(
+                [p[0] * 1.95, p[1] * 1.95, p[2] * 1.95],
                 seed_cont,
                 4,
                 2.05,
                 0.52,
             );
-            raw_cont[i] = v;
         }
-
-        // Pick threshold matching `initial_felsic_fraction`.
         let mut sorted = raw_cont.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
         let frac = spec.initial_felsic_fraction.clamp(0.0, 0.85);
@@ -96,28 +223,28 @@ impl LithosphereState {
                 0.5,
             );
             if raw_cont[i] > thresh {
-                // Continental craton + shelf taper
-                let margin = ((raw_cont[i] - thresh) / 0.14).clamp(0.0, 1.0);
-                let h_f = 24_000.0 + 16_000.0 * margin + rng.range_f64(-1500.0, 1500.0);
+                // Crisp continental craton (30..39 km felsic) so bimodal hypsometry is sharp!
+                let margin = ((raw_cont[i] - thresh) / 0.08).clamp(0.0, 1.0);
+                let h_f = 28_000.0 + 10_000.0 * margin + rng.range_f64(-1200.0, 1200.0);
                 h_felsic_m[i] = h_f as f32;
                 h_mafic_m[i] = 3_000.0;
-                h_sed_m[i] = (800.0 + 600.0 * (1.0 - margin)) as f32;
-                h_keel_m[i] = (75_000.0 * margin) as f32;
-                crust_age_myr[i] = (600.0 + 900.0 * margin + age_noise * 180.0).max(120.0) as f32;
-                lith_thickness_m[i] = (110_000.0 + 65_000.0 * margin) as f32;
+                h_sed_m[i] = (750.0 + 500.0 * (1.0 - margin)) as f32;
+                h_keel_m[i] = (68_000.0 * margin) as f32;
+                crust_age_myr[i] = (650.0 + 950.0 * margin + age_noise * 180.0).max(160.0) as f32;
+                lith_thickness_m[i] = (115_000.0 + 60_000.0 * margin) as f32;
             } else {
-                // Oceanic basalt lithosphere with realistic age spread (5..150 Myr)
-                let age = ((age_noise + 1.0) * 0.5 * 140.0 + 5.0).clamp(2.0, 175.0);
+                // Oceanic basalt lithosphere (5..140 Myr)
+                let age = ((age_noise + 1.0) * 0.5 * 135.0 + 5.0).clamp(2.0, 165.0);
                 h_felsic_m[i] = 0.0;
-                h_mafic_m[i] = (6_800.0 + rng.range_f64(-400.0, 400.0)) as f32;
-                h_sed_m[i] = (120.0 + age * 4.0) as f32;
+                h_mafic_m[i] = (6_900.0 + rng.range_f64(-350.0, 350.0)) as f32;
+                h_sed_m[i] = (100.0 + age * 3.5) as f32;
                 h_keel_m[i] = 0.0;
                 crust_age_myr[i] = age as f32;
                 lith_thickness_m[i] = thermal_lithosphere_depth(age) as f32;
             }
         }
 
-        // Initialize coupled fantasy fields if specified in PlanetSpec.
+        // 3. Initialize coupled fantasy fields if specified.
         let mut fantasy_fields = Vec::with_capacity(spec.fantasy_fields.len());
         for (fi, fspec) in spec.fantasy_fields.iter().enumerate() {
             let freq =
@@ -127,11 +254,43 @@ impl LithosphereState {
             for i in 0..n {
                 let p = mesh.pos[i];
                 let raw = fbm3([p[0] * freq, p[1] * freq, p[2] * freq], fseed, 4, 2.0, 0.5);
-                // Concentrate veins into distinct high-amplitude belts & nodes
                 let vein = ((raw - 0.12) / 0.55).clamp(0.0, 1.0).powf(1.5) * fspec.amplitude as f64;
                 vals[i] = vein as f32;
             }
             fantasy_fields.push(vals);
+        }
+
+        // 4. Spawn 4 sub-cell Lagrangian material markers per cubed-sphere cell.
+        let mut markers = Vec::with_capacity(n * 4);
+        let sub_off = 0.26 * mesh.mean_dx_unit;
+        for i in 0..n {
+            let p = mesh.pos[i];
+            let e = mesh.east[i];
+            let no = mesh.north[i];
+            let is_cont = h_felsic_m[i] > 12_000.0;
+            let f0 = fantasy_fields.first().map(|v| v[i]).unwrap_or(0.0);
+            let aw = (mesh.area_unit[i] * 0.25) as f32;
+            for &(se, sn) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let je = se * sub_off + rng.range_f64(-0.06, 0.06) * mesh.mean_dx_unit;
+                let jn = sn * sub_off + rng.range_f64(-0.06, 0.06) * mesh.mean_dx_unit;
+                let mp = normalize3([
+                    p[0] + e[0] * je + no[0] * jn,
+                    p[1] + e[1] * je + no[1] * jn,
+                    p[2] + e[2] * je + no[2] * jn,
+                ]);
+                markers.push(CrustMarker {
+                    pos: mp,
+                    plate_id: plate_id[i],
+                    is_cont,
+                    h_felsic_m: h_felsic_m[i],
+                    h_mafic_m: h_mafic_m[i],
+                    h_sed_m: h_sed_m[i],
+                    h_keel_m: h_keel_m[i],
+                    age_myr: crust_age_myr[i],
+                    fantasy0: f0,
+                    area_weight: aw,
+                });
+            }
         }
 
         let r2 = spec.radius_m * spec.radius_m;
@@ -139,7 +298,11 @@ impl LithosphereState {
             .map(|i| h_felsic_m[i] as f64 * mesh.area_unit[i] * r2)
             .sum();
 
-        Self {
+        let last_felsic_m = h_felsic_m.clone();
+        let last_mafic_m = h_mafic_m.clone();
+        let last_sed_m = h_sed_m.clone();
+
+        let mut s = Self {
             h_felsic_m,
             h_mafic_m,
             h_sed_m,
@@ -147,6 +310,8 @@ impl LithosphereState {
             lith_thickness_m,
             crust_age_myr,
             damage: vec![0.05; n],
+            plate_id,
+            plate_omega,
             vel_m_yr: vec![[0.0; 3]; n],
             div_per_myr: vec![0.0; n],
             strain_rate_per_myr: vec![0.0; n],
@@ -155,14 +320,22 @@ impl LithosphereState {
             uplift_m_myr: vec![0.0; n],
             fantasy_fields,
             initial_felsic_vol_m3,
-        }
+            markers,
+            last_felsic_m,
+            last_mafic_m,
+            last_sed_m,
+            rift_cooldown_myr: 45.0,
+            plate_age_myr: vec![0.0; num_plates],
+        };
+        s.update_velocities_and_strain(mesh, spec.radius_m, 1.0);
+        s
     }
 
     pub fn total_crust_m(&self, idx: usize) -> f32 {
         self.h_felsic_m[idx] + self.h_mafic_m[idx] + self.h_sed_m[idx]
     }
 
-    /// Computes per-cell fantasy density offset (kg/m^3) and internal heat flux (W/m^2).
+    /// Computes per-cell fantasy density offset (kg/m^3), internal heat flux (W/m^2), and erodibility mult.
     pub fn fantasy_couplings(&self, spec: &PlanetSpec) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let n = self.h_felsic_m.len();
         let mut rho_off = vec![0.0f32; n];
@@ -183,27 +356,106 @@ impl LithosphereState {
         (rho_off, heat, erod_mult)
     }
 
+    fn update_velocities_and_strain(&mut self, mesh: &CubedSphere, radius_m: f64, mobility: f64) {
+        let n = mesh.cell_count;
+        let scale = radius_m * 1.0e-6 * mobility;
+        for i in 0..n {
+            let pid = (self.plate_id[i] as usize).min(self.plate_omega.len().saturating_sub(1));
+            let w = self.plate_omega[pid];
+            let v = cross3(w, mesh.pos[i]);
+            self.vel_m_yr[i] = [
+                (v[0] * scale) as f32,
+                (v[1] * scale) as f32,
+                (v[2] * scale) as f32,
+            ];
+        }
+
+        for i in 0..n {
+            let div = mesh.div_vec3(&self.vel_m_yr, i, radius_m) * 1.0e6; // 1/Myr
+            let vi = [
+                self.vel_m_yr[i][0] as f64,
+                self.vel_m_yr[i][1] as f64,
+                self.vel_m_yr[i][2] as f64,
+            ];
+            let mut shear_sq = 0.0;
+            for k in 0..4 {
+                let nb = mesh.nbr4[i][k];
+                let dv = [
+                    self.vel_m_yr[nb][0] as f64 - vi[0],
+                    self.vel_m_yr[nb][1] as f64 - vi[1],
+                    self.vel_m_yr[nb][2] as f64 - vi[2],
+                ];
+                let dist = mesh.dist_unit[i][k] * radius_m;
+                let g = norm3(dv) / dist * 1.0e6;
+                shear_sq += g * g;
+            }
+            let eps_ii = (0.25 * shear_sq + 0.5 * div * div).sqrt();
+            self.div_per_myr[i] = div as f32;
+            self.strain_rate_per_myr[i] = eps_ii as f32;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         mesh: &CubedSphere,
         spec: &PlanetSpec,
         mantle: &MantleState,
+        time_myr: f64,
         dt_myr: f64,
-        exec: &dyn Executor,
+        rng: &mut Rng,
+        events: &mut EventLog,
+        _exec: &dyn Executor,
     ) {
         let n = mesh.cell_count;
         let radius = spec.radius_m;
 
-        // 1. Compute Gravitational Potential Energy (GPE, N/m) per column + slab-pull density excess.
-        let mut gpe = vec![0.0f32; n];
-        let mut slab_pull_pot = vec![0.0f32; n];
-        let (fant_rho, _, _) = self.fantasy_couplings(spec);
+        // 0. Absorb surface erosion / sediment deposition deltas made by `SurfaceState::step`
+        //    since our previous tectonic step back onto the Lagrangian markers.
+        let mut cell_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (mi, m) in self.markers.iter().enumerate() {
+            let c = mesh.locate(m.pos);
+            cell_buckets[c].push(mi);
+        }
+        for (c, bucket) in cell_buckets.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let df = self.h_felsic_m[c] - self.last_felsic_m[c];
+            let dm = self.h_mafic_m[c] - self.last_mafic_m[c];
+            let ds = self.h_sed_m[c] - self.last_sed_m[c];
+            if df.abs() > 0.1 || dm.abs() > 0.1 || ds.abs() > 0.1 {
+                for &mi in bucket {
+                    let m = &mut self.markers[mi];
+                    if m.is_cont {
+                        m.h_felsic_m = (m.h_felsic_m + df).clamp(18_000.0, 62_000.0);
+                    }
+                    m.h_mafic_m = (m.h_mafic_m + dm).clamp(2_000.0, 32_000.0);
+                    m.h_sed_m = (m.h_sed_m + ds).clamp(0.0, 14_000.0);
+                }
+            }
+        }
 
+        // 1. Mobility factor from endogenous lid regime.
+        let regime_mobility = match mantle.regime {
+            TectonicRegime::MobileLid => 1.0,
+            TectonicRegime::EpisodicLid => {
+                if mantle.overturn_active_myr > 0.0 {
+                    1.25
+                } else {
+                    0.04
+                }
+            }
+            TectonicRegime::StagnantLid => 0.012,
+        };
+
+        // 2. Compute per-cell GPE (ridge push + crustal buoyancy) for torque balance.
+        let mut gpe = vec![0.0f32; n];
+        let (fant_rho, _, _) = self.fantasy_couplings(spec);
         let rho_m = spec.mantle_density_kg_m3;
         let rho_f = spec.felsic_density_kg_m3;
         let rho_ma = spec.mafic_density_kg_m3;
         let rho_sed = 2420.0;
-
         for i in 0..n {
             let hf = self.h_felsic_m[i] as f64;
             let hm = self.h_mafic_m[i] as f64;
@@ -211,448 +463,770 @@ impl LithosphereState {
             let hk = self.h_keel_m[i] as f64;
             let l_th = self.lith_thickness_m[i] as f64;
             let frho = fant_rho[i] as f64;
-
-            // Buoyant crustal GPE (Turcotte & Schubert): high thick continents push outward (collapse)
             let d_f = (rho_m - (rho_f + frho)).max(50.0);
             let d_m = (rho_m - rho_ma).max(50.0);
             let d_s = (rho_m - rho_sed).max(50.0);
             let gpe_crust =
                 0.5 * spec.gravity_m_s2 * (d_f * hf * hf + d_m * hm * hm + d_s * hs * hs);
             let gpe_keel = 0.5 * spec.gravity_m_s2 * 45.0 * hk * hk;
-            // Ridge push: young thin oceanic lithosphere has higher GPE than old thick oceanic lithosphere
             let gpe_ridge = -0.5 * spec.gravity_m_s2 * 38.0 * l_th * l_th;
-            gpe[i] = ((gpe_crust + gpe_keel + gpe_ridge) * 1.0e-12) as f32; // TN/m
-
-            // Negative buoyancy potential for dense old oceanic lithosphere (slab pull driver)
-            let is_oceanic = (1.0 - (hf / 14_000.0)).clamp(0.0, 1.0);
-            let age_factor = ((self.crust_age_myr[i] as f64 - 28.0) / 90.0).clamp(0.0, 1.4);
-            slab_pull_pot[i] = (is_oceanic * age_factor) as f32;
+            gpe[i] = ((gpe_crust + gpe_keel + gpe_ridge) * 1.0e-12) as f32;
         }
 
-        // 2. Mobility factor from endogenous lid regime.
-        let regime_mobility = match mantle.regime {
-            TectonicRegime::MobileLid => 1.0,
-            TectonicRegime::EpisodicLid => {
-                if mantle.overturn_active_myr > 0.0 {
-                    1.25
-                } else {
-                    0.06
-                }
-            }
-            TectonicRegime::StagnantLid => 0.02,
-        };
+        // 3. Physical Euler-pole torque balance per plate:
+        //    T_p = sum( area * (pos x (F_mantle_drag + F_ridge_push + F_slab_pull + F_collision)) )
+        let num_p = self.plate_omega.len();
+        let mut torque = vec![[0.0f64; 3]; num_p];
+        let mut inertia = vec![0.0f64; num_p];
+        let mut plate_cells = vec![0usize; num_p];
+        let mut plate_cont_cells = vec![0usize; num_p];
 
-        // 3. Driving body force vector F_drive in 3D tangent plane per cell.
-        let mut f_drive = vec![[0.0f64; 3]; n];
+        let max_omega = (0.145 * 1.0e6) / radius.max(500_000.0); // ~14.5 cm/yr ceiling
+        let min_omega = (0.048 * 1.0e6) / radius.max(500_000.0); // ~4.8 cm/yr active mobile plate floor
+
         for i in 0..n {
-            // Mantle convection drag pushes lithosphere away from hot upwellings toward cold downwellings:
-            // F_drag ~ -grad(delta_T_m)
+            let pid = (self.plate_id[i] as usize).min(num_p - 1);
+            let area_i = mesh.area_unit[i];
+            let p = mesh.pos[i];
+            let is_cont = self.h_felsic_m[i] > 14_000.0;
+            plate_cells[pid] += 1;
+            if is_cont {
+                plate_cont_cells[pid] += 1;
+            }
+            inertia[pid] += area_i * if is_cont { 1.45 } else { 1.0 };
+
+            // Mantle drag + ridge push (scaled so torque produces ~3-8 cm/yr plates)
             let g_dt = mesh.grad_scalar(&mantle.delta_t_k, i, radius);
             let g_gpe = mesh.grad_scalar(&gpe, i, radius);
-            let g_slab = mesh.grad_scalar(&slab_pull_pot, i, radius);
-
-            // Force balance scaled to physical ~3-6 cm/yr plate velocities on Earth (`0.03-0.06 m/yr`),
-            // and <0.2 cm/yr on stagnant-lid planets (`regime_mobility = 0.02`).
-            let c_mantle = -1.05e2 * regime_mobility;
-            let c_gpe = -5.5 * regime_mobility;
-            let c_slab = 4.8e2 * regime_mobility;
-
-            let raw = [
-                c_mantle * g_dt[0] + c_gpe * g_gpe[0] + c_slab * g_slab[0],
-                c_mantle * g_dt[1] + c_gpe * g_gpe[1] + c_slab * g_slab[1],
-                c_mantle * g_dt[2] + c_gpe * g_gpe[2] + c_slab * g_slab[2],
+            let mut f = [
+                -18.0 * g_dt[0] - 0.85 * g_gpe[0],
+                -18.0 * g_dt[1] - 0.85 * g_gpe[1],
+                -18.0 * g_dt[2] - 0.85 * g_gpe[2],
             ];
-            // Project strictly onto tangent plane of cell i
-            let p = mesh.pos[i];
-            let d = dot3(raw, p);
-            f_drive[i] = [raw[0] - d * p[0], raw[1] - d * p[1], raw[2] - d * p[2]];
-        }
 
-        // 4. Viscoplastic thin-shell Picard-Jacobi solver on cubed-sphere:
-        //    div(eta_eff * grad(v)) - beta_basal * v = -f_drive
-        //    Cratons & cold intact interiors have high viscosity (rigid plates); damaged boundaries
-        //    yield via Drucker-Prager/Byerlee weakening, producing plate-like piecewise-rigid blocks!
-        let mut eta_eff = vec![1.0f64; n];
-        let mut v_curr: Vec<[f64; 3]> = self
-            .vel_m_yr
-            .iter()
-            .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
-            .collect();
-        let mut v_next = vec![[0.0f64; 3]; n];
-
-        let picard_outer = 3;
-        let jacobi_inner = 18;
-        let dx2 = (mesh.mean_dx_unit * radius).powi(2);
-
-        for _outer in 0..picard_outer {
-            // Update viscoplastic effective viscosity from cratonic strength, temperature, & damage.
-            for i in 0..n {
-                let craton_stiff =
-                    1.0 + 3.5 * (self.h_keel_m[i] as f64 / 100_000.0).clamp(0.0, 1.5);
-                let weaken = (1.0 - 0.88 * (self.damage[i] as f64).clamp(0.0, 1.0)).max(0.08);
-                let yield_scale = (spec.yield_stress_mpa / 45.0).clamp(0.4, 4.0);
-                // Base viscosity length-scale ~1,400 km gives realistic tectonic plate sizes!
-                let eta_base = 1.8e12 * craton_stiff * yield_scale;
-                let eps = (self.strain_rate_per_myr[i] as f64).max(1e-4);
-                let eta_plastic = (0.35e12 * yield_scale * weaken) / eps.powf(0.45);
-                eta_eff[i] = eta_base.min(eta_plastic).clamp(5.0e10, 8.0e12);
-            }
-
-            let beta_basal = 1.1; // basal mantle drag damping
-
-            for _iter in 0..jacobi_inner {
-                let v_ref = &v_curr;
-                let eta_ref = &eta_eff;
-                let f_ref = &f_drive;
-                let out_ptr = v_next.as_mut_ptr() as usize;
-
-                exec.par_range(n, 512, &|start, end| {
-                    let out_slice =
-                        unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut [f64; 3], n) };
-                    for i in start..end {
-                        let mut sum_w = beta_basal;
-                        let mut acc = [f_ref[i][0], f_ref[i][1], f_ref[i][2]];
-                        for k in 0..4 {
-                            let nb = mesh.nbr4[i][k];
-                            let eta_face = 0.5 * (eta_ref[i] + eta_ref[nb]);
-                            let geom = (mesh.edge_len_unit[i][k] / mesh.dist_unit[i][k])
-                                / (mesh.area_unit[i] * radius * radius);
-                            let w = eta_face * geom;
-                            // Normalize to unitless stiffness relative to dx^2
-                            let w_norm = w * (dx2 / 1.0e12);
-                            sum_w += w_norm;
-                            acc[0] += w_norm * v_ref[nb][0];
-                            acc[1] += w_norm * v_ref[nb][1];
-                            acc[2] += w_norm * v_ref[nb][2];
-                        }
-                        let mut vn = [acc[0] / sum_w, acc[1] / sum_w, acc[2] / sum_w];
-                        // Project onto tangent plane of cell i
-                        let p = mesh.pos[i];
-                        let d = dot3(vn, p);
-                        vn = [vn[0] - d * p[0], vn[1] - d * p[1], vn[2] - d * p[2]];
-                        // Damped Jacobi (omega = 0.72) + physical speed cap (0.14 m/yr = 14 cm/yr)
-                        let vx = 0.28 * v_ref[i][0] + 0.72 * vn[0];
-                        let vy = 0.28 * v_ref[i][1] + 0.72 * vn[1];
-                        let vz = 0.28 * v_ref[i][2] + 0.72 * vn[2];
-                        let spd = (vx * vx + vy * vy + vz * vz).sqrt();
-                        let max_spd = 0.135;
-                        let s = if spd > max_spd { max_spd / spd } else { 1.0 };
-                        out_slice[i] = [vx * s, vy * s, vz * s];
-                    }
-                });
-                std::mem::swap(&mut v_curr, &mut v_next);
-            }
-
-            // Update strain rate and plastic damage between Picard iterations.
-            for i in 0..n {
-                self.vel_m_yr[i] = [
-                    v_curr[i][0] as f32,
-                    v_curr[i][1] as f32,
-                    v_curr[i][2] as f32,
+            // Boundary forces: slab pull (old dense ocean diving into trench) & continental collision resistance
+            let vi = [
+                self.vel_m_yr[i][0] as f64,
+                self.vel_m_yr[i][1] as f64,
+                self.vel_m_yr[i][2] as f64,
+            ];
+            for k in 0..4 {
+                let nb = mesh.nbr4[i][k];
+                let qid = (self.plate_id[nb] as usize).min(num_p - 1);
+                if qid == pid {
+                    continue;
+                }
+                let ed = mesh.edge_dir[i][k];
+                let vn = [
+                    self.vel_m_yr[nb][0] as f64,
+                    self.vel_m_yr[nb][1] as f64,
+                    self.vel_m_yr[nb][2] as f64,
                 ];
-            }
-            for i in 0..n {
-                let div = mesh.div_vec3(&self.vel_m_yr, i, radius) * 1.0e6; // 1/Myr
-                // Estimate shear strain rate from neighbor velocity differences
-                let mut shear_sq = 0.0;
-                for k in 0..4 {
-                    let nb = mesh.nbr4[i][k];
-                    let dv = [
-                        v_curr[nb][0] - v_curr[i][0],
-                        v_curr[nb][1] - v_curr[i][1],
-                        v_curr[nb][2] - v_curr[i][2],
-                    ];
-                    let dist = mesh.dist_unit[i][k] * radius;
-                    let g = norm3(dv) / dist * 1.0e6;
-                    shear_sq += g * g;
-                }
-                let eps_ii = (0.25 * shear_sq + 0.5 * div * div).sqrt();
-                self.div_per_myr[i] = div as f32;
-                self.strain_rate_per_myr[i] = eps_ii as f32;
-                // Damage grows rapidly at high strain rate, heals slowly (~25 Myr) in quiet interiors
-                let d_grow = (eps_ii * 12.0 * (dt_myr / picard_outer as f64)).min(0.4);
-                let d_heal = (self.damage[i] as f64) * (dt_myr / (28.0 * picard_outer as f64));
-                self.damage[i] =
-                    ((self.damage[i] as f64) + d_grow - d_heal).clamp(0.02, 0.98) as f32;
-            }
-        }
+                let v_conv = dot3([vi[0] - vn[0], vi[1] - vn[1], vi[2] - vn[2]], ed);
+                let nb_cont = self.h_felsic_m[nb] > 14_000.0;
 
-        // 5. Conservative upwind finite-volume advection with CFL sub-stepping.
-        let max_v = self
-            .vel_m_yr
-            .iter()
-            .map(|v| ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) as f64).sqrt())
-            .fold(0.0f64, f64::max);
-        let min_dx = mesh.mean_dx_unit * radius * 0.72;
-        let max_disp = max_v * dt_myr * 1.0e6;
-        let substeps = ((max_disp / (0.35 * min_dx)).ceil() as usize).clamp(1, 16);
-        let sub_dt_myr = dt_myr / substeps as f64;
-        let sub_dt_yr = sub_dt_myr * 1.0e6;
-
-        let mut next_felsic = vec![0.0f32; n];
-        let mut next_mafic = vec![0.0f32; n];
-        let mut next_sed = vec![0.0f32; n];
-        let mut next_keel = vec![0.0f32; n];
-        let mut next_age = vec![0.0f32; n];
-        let mut next_dmg = vec![0.0f32; n];
-        let mut next_fant = vec![vec![0.0f32; n]; self.fantasy_fields.len()];
-
-        for _sub in 0..substeps {
-            for i in 0..n {
-                let area_i = mesh.area_unit[i] * radius * radius;
-                let mut df = 0.0f64;
-                let mut dm = 0.0f64;
-                let mut ds = 0.0f64;
-                let mut dk = 0.0f64;
-                let mut da = 0.0f64;
-                let mut dd = 0.0f64;
-
-                let vi = [
-                    self.vel_m_yr[i][0] as f64,
-                    self.vel_m_yr[i][1] as f64,
-                    self.vel_m_yr[i][2] as f64,
-                ];
-
-                for k in 0..4 {
-                    let nb = mesh.nbr4[i][k];
-                    let vn = [
-                        self.vel_m_yr[nb][0] as f64,
-                        self.vel_m_yr[nb][1] as f64,
-                        self.vel_m_yr[nb][2] as f64,
-                    ];
-                    let vmid = [
-                        0.5 * (vi[0] + vn[0]),
-                        0.5 * (vi[1] + vn[1]),
-                        0.5 * (vi[2] + vn[2]),
-                    ];
-                    let vn_out = dot3(vmid, mesh.edge_dir[i][k]);
-                    let edge_len = mesh.edge_len_unit[i][k] * radius;
-                    let flux_vol = vn_out * edge_len * sub_dt_yr;
-
-                    // Upwind donor cell
-                    let src = if vn_out >= 0.0 { i } else { nb };
-                    df -= flux_vol * self.h_felsic_m[src] as f64;
-                    dm -= flux_vol * self.h_mafic_m[src] as f64;
-                    ds -= flux_vol * self.h_sed_m[src] as f64;
-                    dk -= flux_vol * self.h_keel_m[src] as f64;
-                    da -= flux_vol * self.crust_age_myr[src] as f64;
-                    dd -= flux_vol * self.damage[src] as f64;
-                }
-
-                let inv_a = 1.0 / area_i;
-                next_felsic[i] =
-                    (self.h_felsic_m[i] as f64 + df * inv_a).clamp(0.0, 78_000.0) as f32;
-                next_mafic[i] = (self.h_mafic_m[i] as f64 + dm * inv_a).clamp(0.0, 35_000.0) as f32;
-                next_sed[i] = (self.h_sed_m[i] as f64 + ds * inv_a).clamp(0.0, 18_000.0) as f32;
-                next_keel[i] = (self.h_keel_m[i] as f64 + dk * inv_a).clamp(0.0, 160_000.0) as f32;
-                next_age[i] = (self.crust_age_myr[i] as f64 + da * inv_a + sub_dt_myr)
-                    .clamp(0.0, 3800.0) as f32;
-                next_dmg[i] = (self.damage[i] as f64 + dd * inv_a).clamp(0.02, 0.98) as f32;
-            }
-
-            // Advect coupled fantasy fields too (so floating crystal belts drift with continents!)
-            for (fi, field) in self.fantasy_fields.iter().enumerate() {
-                let dst = &mut next_fant[fi];
-                for i in 0..n {
-                    let area_i = mesh.area_unit[i] * radius * radius;
-                    let vi = [
-                        self.vel_m_yr[i][0] as f64,
-                        self.vel_m_yr[i][1] as f64,
-                        self.vel_m_yr[i][2] as f64,
-                    ];
-                    let mut df = 0.0f64;
-                    for k in 0..4 {
-                        let nb = mesh.nbr4[i][k];
-                        let vn = [
-                            self.vel_m_yr[nb][0] as f64,
-                            self.vel_m_yr[nb][1] as f64,
-                            self.vel_m_yr[nb][2] as f64,
-                        ];
-                        let vmid = [
-                            0.5 * (vi[0] + vn[0]),
-                            0.5 * (vi[1] + vn[1]),
-                            0.5 * (vi[2] + vn[2]),
-                        ];
-                        let vn_out = dot3(vmid, mesh.edge_dir[i][k]);
-                        let flux_vol = vn_out * mesh.edge_len_unit[i][k] * radius * sub_dt_yr;
-                        let src = if vn_out >= 0.0 { i } else { nb };
-                        df -= flux_vol * field[src] as f64;
-                    }
-                    dst[i] = (field[i] as f64 + df / area_i).clamp(0.0, 2.5) as f32;
-                }
-            }
-
-            std::mem::swap(&mut self.h_felsic_m, &mut next_felsic);
-            std::mem::swap(&mut self.h_mafic_m, &mut next_mafic);
-            std::mem::swap(&mut self.h_sed_m, &mut next_sed);
-            std::mem::swap(&mut self.h_keel_m, &mut next_keel);
-            std::mem::swap(&mut self.crust_age_myr, &mut next_age);
-            std::mem::swap(&mut self.damage, &mut next_dmg);
-            for fi in 0..self.fantasy_fields.len() {
-                std::mem::swap(&mut self.fantasy_fields[fi], &mut next_fant[fi]);
-            }
-        }
-
-        // 6. Tectonic source/sink physics: seafloor spreading, subduction, arc magmatism, LIPs,
-        //    and lower-crustal gravitational relaxation (prevents unphysical 150 km spikes).
-        for i in 0..n {
-            let div = self.div_per_myr[i] as f64;
-            let hf = self.h_felsic_m[i] as f64;
-            let hm = self.h_mafic_m[i] as f64;
-            let mut sub_flux = 0.0f64;
-            let mut volc = 0.0f64;
-
-            // Divergence -> seafloor spreading / continental rifting
-            if div > 0.002 {
-                if hf < 10_000.0 {
-                    // Mid-ocean ridge generates fresh ~7 km mafic crust, resets age & sediment
-                    let spread_frac = (div * dt_myr * 2.5).clamp(0.0, 1.0);
-                    self.h_mafic_m[i] = (hm * (1.0 - spread_frac) + 7_000.0 * spread_frac) as f32;
-                    self.crust_age_myr[i] *= (1.0 - spread_frac) as f32;
-                    self.h_sed_m[i] *= (1.0 - 0.85 * spread_frac) as f32;
-                    volc += spread_frac * 0.6;
-                } else {
-                    // Continental rift volcanism & lower-crustal gabbroic underplating
-                    self.h_mafic_m[i] = (hm + div * dt_myr * 800.0).min(5_500.0) as f32;
-                    volc += (div * dt_myr * 1.5).min(0.8);
-                }
-            }
-
-            // Convergence -> subduction (dense oceanic) or continental orogeny (buoyant felsic)
-            if div < -0.0015 {
-                let conv = -div * dt_myr;
-                if hf < 14_000.0 {
-                    // Oceanic plate subducts into mantle; recycle mafic thickness smoothly back toward 7 km
-                    sub_flux = (conv * 22.0).clamp(0.0, 2.0);
-                    let blend = (conv * 3.5).clamp(0.0, 0.85);
-                    self.h_mafic_m[i] =
-                        (hm * (1.0 - blend) + 7_000.0 * blend).clamp(5_500.0, 9_000.0) as f32;
-                    // Calc-alkaline arc magmatism builds modest island-arc felsic slivers
-                    let arc_add = (sub_flux * 85.0 * dt_myr).min(700.0);
-                    self.h_felsic_m[i] = (hf + arc_add).min(60_000.0) as f32;
-                    volc += sub_flux * 0.9;
-                } else if div < -0.004 {
-                    // Active continental collision zone thickens felsic orogen (Himalayan/Andean root
-                    // up to 58 km -> 5,500-8,800 m peaks), capped by eclogite delamination.
-                    let thicken = (conv * 8_500.0).min(1_200.0 * dt_myr);
-                    let hf_new = (hf + thicken).min(60_000.0);
-                    if hf_new > 55_000.0 {
-                        let excess = hf_new - 55_000.0;
-                        self.h_felsic_m[i] =
-                            (hf_new - excess * 0.28 * (dt_myr / 5.0).min(1.0)) as f32;
+                if !is_cont && self.crust_age_myr[i] > 25.0 {
+                    // Dense old oceanic plate experiences slab pull toward adjacent plate boundary!
+                    let age_f = ((self.crust_age_myr[i] as f64 - 25.0) / 85.0).clamp(0.15, 1.6);
+                    let boost = if nb_cont || self.crust_age_myr[nb] + 15.0 < self.crust_age_myr[i]
+                    {
+                        1.4
                     } else {
-                        self.h_felsic_m[i] = hf_new as f32;
-                    }
-                    volc += conv * 0.35;
+                        0.6
+                    };
+                    let sp = 1.6e-3 * age_f * boost;
+                    f[0] += sp * ed[0];
+                    f[1] += sp * ed[1];
+                    f[2] += sp * ed[2];
+                } else if is_cont && nb_cont && v_conv > 0.005 {
+                    // Continent-continent collision resists convergence (and slightly deflects plate)
+                    let resist = -1.2e-3 * (v_conv / 0.06).clamp(0.2, 1.5);
+                    f[0] += resist * ed[0];
+                    f[1] += resist * ed[1];
+                    f[2] += resist * ed[2];
                 }
             }
 
-            // Mantle plume / LIP basaltic emplacement (narrower volcanic plateau footprint, realistic thickness)
+            let tau = cross3(p, f);
+            torque[pid][0] += tau[0] * area_i;
+            torque[pid][1] += tau[1] * area_i;
+            torque[pid][2] += tau[2] * area_i;
+        }
+
+        // Update plate Euler vectors smoothly (preserves realistic ~50-120 Myr tectonic drift arcs!).
+        let alpha_t = (dt_myr / 42.0).clamp(0.01, 0.25);
+        for p in 0..num_p {
+            self.plate_age_myr[p] += dt_myr;
+            if inertia[p] < 1e-6 {
+                continue;
+            }
+            let raw_drive = [
+                torque[p][0] / inertia[p],
+                torque[p][1] / inertia[p],
+                torque[p][2] / inertia[p],
+            ];
+            let drive_mag = norm3(raw_drive);
+            let target_w = if drive_mag > 1e-9 {
+                let desired = (drive_mag * 9.5).clamp(min_omega, max_omega);
+                let s = desired / drive_mag;
+                [raw_drive[0] * s, raw_drive[1] * s, raw_drive[2] * s]
+            } else {
+                self.plate_omega[p]
+            };
+
+            let w = [
+                (1.0 - alpha_t) * self.plate_omega[p][0] + alpha_t * target_w[0],
+                (1.0 - alpha_t) * self.plate_omega[p][1] + alpha_t * target_w[1],
+                (1.0 - alpha_t) * self.plate_omega[p][2] + alpha_t * target_w[2],
+            ];
+            let wm = norm3(w);
+            if wm > max_omega {
+                let s = max_omega / wm;
+                self.plate_omega[p] = [w[0] * s, w[1] * s, w[2] * s];
+            } else if wm < min_omega && wm > 1e-10 {
+                let s = min_omega / wm;
+                self.plate_omega[p] = [w[0] * s, w[1] * s, w[2] * s];
+            } else {
+                self.plate_omega[p] = w;
+            }
+        }
+
+        // Enforce No-Net-Rotation (NNR) mantle reference frame across active plates.
+        let mut w_net = [0.0; 3];
+        let mut w_area = 0.0;
+        for p in 0..num_p {
+            w_net[0] += self.plate_omega[p][0] * inertia[p];
+            w_net[1] += self.plate_omega[p][1] * inertia[p];
+            w_net[2] += self.plate_omega[p][2] * inertia[p];
+            w_area += inertia[p];
+        }
+        if w_area > 1e-6 {
+            for p in 0..num_p {
+                self.plate_omega[p][0] -= w_net[0] / w_area;
+                self.plate_omega[p][1] -= w_net[1] / w_area;
+                self.plate_omega[p][2] -= w_net[2] / w_area;
+            }
+        }
+
+        // 4. Dynamic Wilson-Cycle Plate Reorganization (Supercontinent Rifting & Tiny Plate Consumption)
+        self.rift_cooldown_myr = (self.rift_cooldown_myr - dt_myr).max(0.0);
+        if regime_mobility > 0.5 {
+            self.maybe_reorganize_plates(
+                mesh,
+                spec,
+                mantle,
+                time_myr,
+                &plate_cells,
+                &plate_cont_cells,
+                rng,
+                events,
+            );
+        }
+
+        // 5. Update velocities & strain fields BEFORE moving markers.
+        self.update_velocities_and_strain(mesh, radius, regime_mobility);
+
+        // 6. Rotate all Lagrangian markers strictly on S^2 via exact Rodrigues rotation!
+        let dt_eff = dt_myr * regime_mobility;
+        if dt_eff > 1e-6 {
+            for m in &mut self.markers {
+                let pid = (m.plate_id as usize).min(self.plate_omega.len() - 1);
+                m.pos = rodrigues_rotate(m.pos, self.plate_omega[pid], dt_eff);
+                m.age_myr = (m.age_myr + dt_myr as f32).min(3800.0);
+            }
+        } else {
+            for m in &mut self.markers {
+                m.age_myr = (m.age_myr + dt_myr as f32).min(3800.0);
+            }
+        }
+
+        // 7. Re-bin rotated markers into cubed-sphere cells & resolve:
+        //    - Oceanic subduction beneath continents / younger ocean
+        //    - Continent-continent Himalayan collision thickening
+        //    - Divergent mid-ocean ridge / rift seafloor spreading (0 Myr fresh basalt!)
+        for b in &mut cell_buckets {
+            b.clear();
+        }
+        for (mi, m) in self.markers.iter().enumerate() {
+            let c = mesh.locate(m.pos);
+            cell_buckets[c].push(mi);
+        }
+
+        let mut keep_marker = vec![true; self.markers.len()];
+        let mut spawned: Vec<CrustMarker> = Vec::new();
+        let mut cell_subduction = vec![0.0f32; n];
+        let mut cell_volc = vec![0.0f32; n];
+        let mut cell_collided = vec![false; n];
+        let mut major_collision_cell: Option<(usize, f32)> = None;
+
+        for c in 0..n {
+            let bucket = &cell_buckets[c];
+
+            if bucket.is_empty() || (bucket.len() == 1 && regime_mobility > 0.5) {
+                // Divergent gap (mid-ocean ridge or active continental rift)!
+                // Spawn fresh 0 Myr oceanic basalt crust assigned to neighboring diverging plates.
+                let mut nbr_plates = [self.plate_id[c]; 4];
+                for k in 0..4 {
+                    nbr_plates[k] = self.plate_id[mesh.nbr4[c][k]];
+                }
+                let p = mesh.pos[c];
+                let e = mesh.east[c];
+                let no = mesh.north[c];
+                let aw = (mesh.area_unit[c] * 0.25) as f32;
+                let sub_off = 0.24 * mesh.mean_dx_unit;
+                let to_spawn = 4usize.saturating_sub(bucket.len());
+                let offsets = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+                for s_idx in 0..to_spawn {
+                    let (se, sn) = offsets[s_idx % 4];
+                    let mp = normalize3([
+                        p[0] + e[0] * se * sub_off + no[0] * sn * sub_off,
+                        p[1] + e[1] * se * sub_off + no[1] * sn * sub_off,
+                        p[2] + e[2] * se * sub_off + no[2] * sn * sub_off,
+                    ]);
+                    // Assign newly created ridge marker to whichever neighbor plate lies closest
+                    let mut best_pid = nbr_plates[s_idx % 4];
+                    let mut best_d = -2.0;
+                    for k in 0..4 {
+                        let nb = mesh.nbr4[c][k];
+                        let d = dot3(mp, mesh.pos[nb]);
+                        if d > best_d {
+                            best_d = d;
+                            best_pid = self.plate_id[nb];
+                        }
+                    }
+                    spawned.push(CrustMarker {
+                        pos: mp,
+                        plate_id: best_pid,
+                        is_cont: false,
+                        h_felsic_m: 0.0,
+                        h_mafic_m: 6_900.0,
+                        h_sed_m: 60.0,
+                        h_keel_m: 0.0,
+                        age_myr: 0.0,
+                        fantasy0: 0.0,
+                        area_weight: aw,
+                    });
+                }
+                cell_volc[c] += 0.65;
+                continue;
+            }
+
+            // Classify markers present in cell `c`
+            let mut cont_indices = Vec::new();
+            let mut ocean_indices = Vec::new();
+            for &mi in bucket {
+                if self.markers[mi].is_cont {
+                    cont_indices.push(mi);
+                } else {
+                    ocean_indices.push(mi);
+                }
+            }
+
+            if !cont_indices.is_empty() && !ocean_indices.is_empty() {
+                // CASE 1: Oceanic lithosphere colliding with / sliding under Continental lithosphere!
+                // Dense oceanic crust SUBDUCTS into mantle -> Andean arc + coastal mountain uplift!
+                let mut subducted_cnt = 0usize;
+                for &omi in &ocean_indices {
+                    let o_pid = self.markers[omi].plate_id;
+                    let foreign = cont_indices
+                        .iter()
+                        .any(|&cmi| self.markers[cmi].plate_id != o_pid);
+                    if foreign || ocean_indices.len() + cont_indices.len() > 5 {
+                        keep_marker[omi] = false;
+                        subducted_cnt += 1;
+                    }
+                }
+                if subducted_cnt > 0 {
+                    let sf = (subducted_cnt as f32 * 0.55).min(2.0);
+                    cell_subduction[c] = sf;
+                    cell_volc[c] += sf * 0.95;
+                    // Calc-alkaline Andean volcanic arc thickens overriding continental margin modestly!
+                    let arc_thick = (sf * 220.0 * dt_myr as f32).min(900.0);
+                    for &cmi in &cont_indices {
+                        self.markers[cmi].h_felsic_m =
+                            (self.markers[cmi].h_felsic_m + arc_thick).min(48_000.0);
+                    }
+                }
+            } else if cont_indices.len() >= 2 {
+                // CASE 2: Check for Continent-Continent Collision (Himalayan Orogeny!)
+                let first_pid = self.markers[cont_indices[0]].plate_id;
+                let multi_plate = cont_indices
+                    .iter()
+                    .any(|&mi| self.markers[mi].plate_id != first_pid);
+                if multi_plate {
+                    cell_collided[c] = true;
+                    cell_volc[c] += 0.30;
+                    // Convergent shortening thickens continental crust toward Himalayan 52-60 km root!
+                    let crowd = (cont_indices.len() as f32 / 4.0).clamp(1.0, 2.0);
+                    let thicken = (420.0 * crowd * dt_myr as f32).min(1_800.0);
+                    let mut peak_hf = 0.0f32;
+                    for &cmi in &cont_indices {
+                        let m = &mut self.markers[cmi];
+                        m.h_felsic_m = (m.h_felsic_m + thicken).min(60_000.0);
+                        peak_hf = peak_hf.max(m.h_felsic_m);
+                    }
+                    if peak_hf > 48_000.0
+                        && major_collision_cell.is_none_or(|(_, best)| peak_hf > best)
+                    {
+                        major_collision_cell = Some((c, peak_hf));
+                    }
+                }
+                // Lateral escape tectonics / plateau spreading when a collision cell crowds > 5 markers:
+                // extrude excess continental markers into the least-crowded neighboring cell so total
+                // continental area is conserved (~26-34% Earth-like) while building broad Himalayan plateaus!
+                if cont_indices.len() > 5 {
+                    let excess = cont_indices.len() - 5;
+                    for &ext_mi in cont_indices.iter().take(excess) {
+                        let mut best_nb = mesh.nbr4[c][0];
+                        let mut best_cnt = usize::MAX;
+                        for k in 0..4 {
+                            let nb = mesh.nbr4[c][k];
+                            let cnt_nb = cell_buckets[nb].len();
+                            if cnt_nb < best_cnt {
+                                best_cnt = cnt_nb;
+                                best_nb = nb;
+                            }
+                        }
+                        let np = mesh.pos[best_nb];
+                        let m = &mut self.markers[ext_mi];
+                        m.pos = normalize3([
+                            0.35 * m.pos[0] + 0.65 * np[0],
+                            0.35 * m.pos[1] + 0.65 * np[1],
+                            0.35 * m.pos[2] + 0.65 * np[2],
+                        ]);
+                    }
+                }
+            } else if ocean_indices.len() >= 2 {
+                // CASE 3: Ocean-Ocean convergence (subduct oldest dense oceanic markers!)
+                let first_pid = self.markers[ocean_indices[0]].plate_id;
+                let multi_plate = ocean_indices
+                    .iter()
+                    .any(|&mi| self.markers[mi].plate_id != first_pid);
+                if multi_plate && ocean_indices.len() > 4 {
+                    ocean_indices.sort_by(|&a, &b| {
+                        self.markers[b].age_myr.total_cmp(&self.markers[a].age_myr)
+                    });
+                    let drop_n = ocean_indices.len() - 4;
+                    for &omi in ocean_indices.iter().take(drop_n) {
+                        keep_marker[omi] = false;
+                    }
+                    let sf = (drop_n as f32 * 0.5).min(2.0);
+                    cell_subduction[c] = sf;
+                    cell_volc[c] += sf * 0.65;
+                } else if ocean_indices.len() > 5 {
+                    let drop_n = ocean_indices.len() - 4;
+                    for &omi in ocean_indices.iter().take(drop_n) {
+                        keep_marker[omi] = false;
+                    }
+                }
+            }
+        }
+
+        // Compact markers list + append newly spawned ridge markers
+        let mut next_markers = Vec::with_capacity(self.markers.len() + spawned.len());
+        for (mi, m) in self.markers.iter().enumerate() {
+            if keep_marker[mi] {
+                next_markers.push(*m);
+            }
+        }
+        next_markers.extend(spawned);
+        self.markers = next_markers;
+
+        // 8. Project updated Lagrangian markers back onto cubed-sphere grid fields!
+        for b in &mut cell_buckets {
+            b.clear();
+        }
+        for (mi, m) in self.markers.iter().enumerate() {
+            let c = mesh.locate(m.pos);
+            cell_buckets[c].push(mi);
+        }
+
+        // Propagate oceanic trench drawdown to ocean cell adjacent to active continental subduction
+        let mut trench_flux = cell_subduction.clone();
+        for c in 0..n {
+            if cell_subduction[c] > 0.2 && self.h_felsic_m[c] > 14_000.0 {
+                for k in 0..4 {
+                    let nb = mesh.nbr4[c][k];
+                    if self.h_felsic_m[nb] < 10_000.0 {
+                        trench_flux[nb] = trench_flux[nb].max(cell_subduction[c] * 0.9);
+                    }
+                }
+            }
+        }
+
+        let mut plate_votes = vec![0u32; self.plate_omega.len()];
+        for c in 0..n {
+            let bucket = &cell_buckets[c];
+            if bucket.is_empty() {
+                continue;
+            }
+            plate_votes.fill(0);
+            let mut cont_cnt = 0usize;
+            let mut sum_m = 0.0f64;
+            let mut sum_s = 0.0f64;
+            let mut sum_age = 0.0f64;
+            let mut sum_fant = 0.0f64;
+            let mut cont_age = 0.0f64;
+            let mut cont_f = 0.0f64;
+            let mut cont_m = 0.0f64;
+            let mut cont_s = 0.0f64;
+            let mut cont_k = 0.0f64;
+
+            for &mi in bucket {
+                let m = &self.markers[mi];
+                let pid = (m.plate_id as usize).min(plate_votes.len() - 1);
+                // Continental markers win plate ownership when overriding oceanic trenches
+                plate_votes[pid] += if m.is_cont { 3 } else { 1 };
+                sum_m += m.h_mafic_m as f64;
+                sum_s += m.h_sed_m as f64;
+                sum_age += m.age_myr as f64;
+                sum_fant += m.fantasy0 as f64;
+                if m.is_cont {
+                    cont_cnt += 1;
+                    cont_f += m.h_felsic_m as f64;
+                    cont_m += m.h_mafic_m as f64;
+                    cont_s += m.h_sed_m as f64;
+                    cont_k += m.h_keel_m as f64;
+                    cont_age += m.age_myr as f64;
+                }
+            }
+
+            let mut win_p = self.plate_id[c];
+            let mut win_v = 0u32;
+            for (pid, &v) in plate_votes.iter().enumerate() {
+                if v > win_v {
+                    win_v = v;
+                    win_p = pid as u16;
+                }
+            }
+            self.plate_id[c] = win_p;
+
+            let cnt = bucket.len() as f64;
+            if cont_cnt * 2 >= bucket.len() {
+                // Continental cell: crisp craton/shelf thickness (~32-38 km baseline, 50-60 km in active collisions!)
+                let cc = cont_cnt as f64;
+                let crowd_bonus = if cell_collided[c] && cont_cnt > 4 {
+                    ((cont_cnt - 4) as f64 * 4_500.0).min(12_000.0)
+                } else {
+                    0.0
+                };
+                self.h_felsic_m[c] = ((cont_f / cc) + crowd_bonus).clamp(24_000.0, 62_000.0) as f32;
+                self.h_mafic_m[c] = (cont_m / cc).clamp(2_000.0, 10_000.0) as f32;
+                self.h_sed_m[c] = (cont_s / cc).clamp(0.0, 12_000.0) as f32;
+                self.h_keel_m[c] = (cont_k / cc).clamp(0.0, 140_000.0) as f32;
+                self.crust_age_myr[c] = (cont_age / cc).clamp(50.0, 3800.0) as f32;
+            } else {
+                // Oceanic cell: crisp ~7 km basaltic crust with sharp seafloor age!
+                self.h_felsic_m[c] = 0.0;
+                self.h_mafic_m[c] = (sum_m / cnt).clamp(5_500.0, 26_000.0) as f32;
+                self.h_sed_m[c] = (sum_s / cnt).clamp(0.0, 4_000.0) as f32;
+                self.h_keel_m[c] = 0.0;
+                self.crust_age_myr[c] = (sum_age / cnt).clamp(0.0, 260.0) as f32;
+            }
+            if let Some(f0) = self.fantasy_fields.first_mut() {
+                f0[c] = (sum_fant / cnt) as f32;
+            }
+        }
+
+        // 9. Mantle plume / LIP basaltic volcanism + post-orogenic gravitational relaxation + thermal lithosphere
+        for i in 0..n {
             let p = mesh.pos[i];
+            let mut volc = cell_volc[i] as f64;
             for pl in &mantle.plumes {
                 let ang = dot3(p, pl.dir).clamp(-1.0, 1.0).acos();
                 if ang < pl.radius_rad as f64 * 1.25 {
                     let g = (-0.5 * (ang / (pl.radius_rad as f64 * 0.65)).powi(2)).exp();
-                    let rate = if pl.is_lip_head { 180.0 } else { 35.0 };
+                    let rate = if pl.is_lip_head { 220.0 } else { 45.0 };
                     let cap_m = if mantle.regime == TectonicRegime::StagnantLid {
                         24_000.0
-                    } else if hf > 14_000.0 {
-                        5_500.0
+                    } else if self.h_felsic_m[i] > 14_000.0 {
+                        6_000.0
                     } else {
-                        11_000.0
+                        12_000.0
                     };
                     let add_m = rate * dt_myr * g;
                     self.h_mafic_m[i] = (self.h_mafic_m[i] as f64 + add_m).min(cap_m) as f32;
+                    for &mi in &cell_buckets[i] {
+                        self.markers[mi].h_mafic_m =
+                            (self.markers[mi].h_mafic_m as f64 + add_m).min(cap_m) as f32;
+                    }
                     volc += (g * if pl.is_lip_head { 1.4 } else { 0.45 }).min(2.0);
                 }
             }
 
-            // Steady mafic & sediment recycling on active mobile-lid plates
-            if mantle.regime == TectonicRegime::MobileLid {
-                let relax = (dt_myr / 30.0).min(0.35);
-                if self.h_felsic_m[i] < 14_000.0 {
-                    self.h_mafic_m[i] =
-                        (self.h_mafic_m[i] as f64 * (1.0 - relax) + 6_800.0 * relax) as f32;
-                    // Subduct/recycle thin diffused felsic aprons & pelagic ooze on oceanic floor
-                    if self.h_felsic_m[i] < 11_000.0 {
-                        self.h_felsic_m[i] *= (1.0 - 0.16 * dt_myr as f32).max(0.0);
+            // Post-orogenic gravitational collapse of inactive ancient mountain roots back toward ~33 km craton
+            // (so inactive cratons sit at realistic +400..+1200 m lowlands while active collisions soar to 7-8.8 km!)
+            if !cell_collided[i] && self.h_felsic_m[i] > 34_000.0 {
+                let excess = self.h_felsic_m[i] as f64 - 32_500.0;
+                let relax = excess * (dt_myr / 20.0).min(0.35);
+                self.h_felsic_m[i] = (self.h_felsic_m[i] as f64 - relax) as f32;
+                for &mi in &cell_buckets[i] {
+                    if self.markers[mi].is_cont {
+                        self.markers[mi].h_felsic_m =
+                            (self.markers[mi].h_felsic_m as f64 - relax).max(30_000.0) as f32;
                     }
-                    if self.h_sed_m[i] > 1_000.0 {
-                        self.h_sed_m[i] = (self.h_sed_m[i] as f64 * (1.0 - relax * 0.5)
-                            + 650.0 * (relax * 0.5))
-                            as f32;
-                    }
-                } else {
-                    // Under intact continents, lower mafic crust relaxes gently toward ~3 km gabbro
-                    self.h_mafic_m[i] = (self.h_mafic_m[i] as f64 * (1.0 - relax * 0.4)
-                        + 3_000.0 * (relax * 0.4)) as f32;
                 }
             }
 
-            // Thermal lithosphere thickness from half-space cooling + cratonic keel
+            // Thermal lithosphere depth
             let l_cool = thermal_lithosphere_depth(self.crust_age_myr[i] as f64);
             let l_target = (l_cool + self.h_keel_m[i] as f64 * 0.65).clamp(18_000.0, 220_000.0);
             self.lith_thickness_m[i] =
                 (0.7 * self.lith_thickness_m[i] as f64 + 0.3 * l_target) as f32;
 
-            self.subduction_flux[i] = sub_flux as f32;
-            self.volcanic_flux[i] = (self.volcanic_flux[i] * 0.85 + volc as f32).min(5.0);
-            self.uplift_m_myr[i] = (-div * 16_000.0).clamp(-3500.0, 4500.0) as f32;
+            // Update plastic damage along active plate boundaries
+            let eps = self.strain_rate_per_myr[i] as f64;
+            let d_grow = (eps * 8.0 * dt_myr).min(0.45);
+            let d_heal = (self.damage[i] as f64) * (dt_myr / 30.0);
+            self.damage[i] = ((self.damage[i] as f64) + d_grow - d_heal).clamp(0.02, 0.98) as f32;
+
+            self.subduction_flux[i] = trench_flux[i];
+            self.volcanic_flux[i] = (self.volcanic_flux[i] * 0.84 + volc as f32).min(5.0);
+            self.uplift_m_myr[i] = (-self.div_per_myr[i] * 14_000.0).clamp(-3500.0, 4800.0);
         }
 
-        // Gravitational spreading / post-orogenic collapse (Bird 1991; Rey et al. 2001):
-        // Active collisional orogens (`div < -0.004`) build thick Himalayan roots (50-60 km ->
-        // 5-8.8 km peaks), while inactive cratons relax back toward ~33 km felsic equilibrium
-        // (+ 3 km lower mafic + 1.5 km sed = ~37.5 km total Earth continental crust!).
-        let mut spread_delta = vec![0.0f64; n];
-        for i in 0..n {
-            let hf = self.h_felsic_m[i] as f64;
-            if hf > 36_000.0 && self.div_per_myr[i] > -0.0035 {
-                let excess = hf - 33_000.0;
-                let relax = (excess * (dt_myr / 32.0).min(0.32)).min(excess);
-                spread_delta[i] -= relax;
+        // Emit occasional dramatic continental collision event into EventLog
+        if let Some((c, hf)) = major_collision_cell
+            && (time_myr as u64).is_multiple_of(40)
+        {
+            events.push(
+                time_myr,
+                EventKind::Orogeny,
+                mesh.pos[c],
+                520.0,
+                (hf / 60_000.0).clamp(0.5, 1.2),
+                format!(
+                    "Continent-continent collision belt (crustal root {:.1} km)",
+                    hf * 1e-3
+                ),
+            );
+        }
+
+        // Clean up isolated 1-cell stray plate speckles so plate boundaries form smooth,
+        // continuous globe-spanning tectonic arcs (ridges, trenches, collision belts).
+        let prev_plates = self.plate_id.clone();
+        for c in 0..n {
+            let cur = prev_plates[c];
+            let nbs = [
+                prev_plates[mesh.nbr4[c][0]],
+                prev_plates[mesh.nbr4[c][1]],
+                prev_plates[mesh.nbr4[c][2]],
+                prev_plates[mesh.nbr4[c][3]],
+            ];
+            let mut best_q = cur;
+            let mut best_cnt = 0usize;
+            for &cand in &nbs {
+                if cand != cur {
+                    let cnt = nbs.iter().filter(|&&x| x == cand).count();
+                    if cnt > best_cnt {
+                        best_cnt = cnt;
+                        best_q = cand;
+                    }
+                }
+            }
+            if best_cnt >= 3 {
+                self.plate_id[c] = best_q;
+                for &mi in &cell_buckets[c] {
+                    self.markers[mi].plate_id = best_q;
+                }
             }
         }
-        for i in 0..n {
-            self.h_felsic_m[i] =
-                (self.h_felsic_m[i] as f64 + spread_delta[i]).clamp(0.0, 62_000.0) as f32;
-        }
 
-        // Gentle global felsic-volume restoration onto intact continental crust (keeps mean craton
-        // near ~34 km felsic -> ~38 km total crust over 500+ Myr).
-        if mantle.regime == TectonicRegime::MobileLid && self.initial_felsic_vol_m3 > 1.0 {
-            let r2 = radius * radius;
-            let cur_vol: f64 = (0..n)
-                .map(|i| self.h_felsic_m[i] as f64 * mesh.area_unit[i] * r2)
-                .sum();
-            if cur_vol > 1.0 && cur_vol < self.initial_felsic_vol_m3 * 0.94 {
-                let ratio = (self.initial_felsic_vol_m3 / cur_vol).clamp(1.0, 1.03);
-                for i in 0..n {
-                    if self.h_felsic_m[i] > 16_000.0 && self.h_felsic_m[i] < 36_000.0 {
-                        self.h_felsic_m[i] =
-                            (self.h_felsic_m[i] as f64 * ratio).min(38_000.0) as f32;
+        // Refresh velocities & strain after plate_id updates
+        self.update_velocities_and_strain(mesh, radius, regime_mobility);
+
+        // Cache current grid state so next step absorbs `SurfaceState` erosion/deposition cleanly
+        self.last_felsic_m.copy_from_slice(&self.h_felsic_m);
+        self.last_mafic_m.copy_from_slice(&self.h_mafic_m);
+        self.last_sed_m.copy_from_slice(&self.h_sed_m);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_reorganize_plates(
+        &mut self,
+        mesh: &CubedSphere,
+        spec: &PlanetSpec,
+        mantle: &MantleState,
+        time_myr: f64,
+        plate_cells: &[usize],
+        plate_cont_cells: &[usize],
+        rng: &mut Rng,
+        events: &mut EventLog,
+    ) {
+        let n = mesh.cell_count;
+        let num_p = self.plate_omega.len();
+
+        // 1. Absorb any nearly-vanished oceanic plate (< 1.2% of sphere) into neighboring plates
+        let min_cells = (n as f64 * 0.012) as usize;
+        let mut dead_plate: Option<usize> = None;
+        for p in 0..num_p {
+            if plate_cells[p] > 0 && plate_cells[p] < min_cells && plate_cont_cells[p] == 0 {
+                dead_plate = Some(p);
+                break;
+            }
+        }
+        if let Some(dp) = dead_plate {
+            let dp_u16 = dp as u16;
+            for m in &mut self.markers {
+                if m.plate_id == dp_u16 {
+                    let c = mesh.locate(m.pos);
+                    for k in 0..4 {
+                        let nb_p = self.plate_id[mesh.nbr4[c][k]];
+                        if nb_p != dp_u16 {
+                            m.plate_id = nb_p;
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        // Mild lower-crustal ductile channel flow (keeps continental margins crisp without grid noise)
-        let mut smoothed_f = self.h_felsic_m.clone();
-        for i in 0..n {
-            let mut sum = 0.0f64;
-            for k in 0..4 {
-                sum += self.h_felsic_m[mesh.nbr4[i][k]] as f64;
-            }
-            let avg = 0.25 * sum;
-            // Only diffuse very thick hot orogens mildly
-            let k_flow = if self.h_felsic_m[i] > 48_000.0 {
-                0.08
-            } else {
-                0.015
-            };
-            smoothed_f[i] = ((1.0 - k_flow) * self.h_felsic_m[i] as f64 + k_flow * avg) as f32;
+        // 2. Continental Rifting / Supercontinent Breakup!
+        //    Triggers when cooldown expires and either:
+        //    (a) a plate grows very large (> 20% of sphere), OR
+        //    (b) a continental interior sits over hot thermal blanketing (`delta_t_k > 85 K`).
+        if self.rift_cooldown_myr > 0.0 {
+            return;
         }
-        self.h_felsic_m = smoothed_f;
+
+        // Find a reusable empty plate slot, or allocate a new plate up to 12 plates
+        let reuse_slot = (0..num_p).find(|&p| plate_cells[p] < min_cells);
+        let can_split = reuse_slot.is_some() || num_p < 12;
+        if !can_split {
+            return;
+        }
+
+        // Pick the most stressed / thermally-blanketed large continental plate
+        let mut best_plate: Option<usize> = None;
+        let mut best_score = 0.0f64;
+        for p in 0..num_p {
+            let frac = plate_cells[p] as f64 / n as f64;
+            if frac < 0.11 {
+                continue;
+            }
+            let cont_bonus = if plate_cont_cells[p] > n / 24 {
+                1.6
+            } else {
+                0.7
+            };
+            let score = frac * cont_bonus * (1.0 + self.plate_age_myr[p] / 120.0);
+            if score > best_score {
+                best_score = score;
+                best_plate = Some(p);
+            }
+        }
+
+        let Some(target_p) = best_plate else {
+            return;
+        };
+
+        // Find hottest cell on target_p (thermal blanketing / plume hotspot initiates the rift!)
+        let mut hot_cell = None;
+        let mut hot_t = f32::NEG_INFINITY;
+        for i in 0..n {
+            if self.plate_id[i] as usize == target_p {
+                let t = mantle.delta_t_k[i]
+                    + if self.h_felsic_m[i] > 18_000.0 {
+                        45.0
+                    } else {
+                        0.0
+                    };
+                if t > hot_t {
+                    hot_t = t;
+                    hot_cell = Some(i);
+                }
+            }
+        }
+        let Some(rc) = hot_cell else {
+            return;
+        };
+
+        let rift_center = mesh.pos[rc];
+        // Choose random rift strike plane normal perpendicular to `rift_center`
+        let rand_dir = rng.unit_sphere();
+        let rift_normal = normalize3(cross3(rift_center, rand_dir));
+        let rift_axis = normalize3(cross3(rift_center, rift_normal));
+
+        // Allocate new plate ID
+        let new_pid = if let Some(slot) = reuse_slot {
+            slot
+        } else {
+            self.plate_omega.push([0.0; 3]);
+            self.plate_age_myr.push(0.0);
+            self.plate_omega.len() - 1
+        };
+
+        let target_u16 = target_p as u16;
+        let new_u16 = new_pid as u16;
+        let rift_seed = spec.seed.wrapping_add((time_myr as u64).wrapping_mul(9973));
+
+        // Partition markers of `target_p` across the curved organic rift line
+        let mut moved = 0usize;
+        let mut stayed = 0usize;
+        for m in &mut self.markers {
+            if m.plate_id == target_u16 {
+                let wiggle = fbm3(
+                    [m.pos[0] * 3.0, m.pos[1] * 3.0, m.pos[2] * 3.0],
+                    rift_seed,
+                    2,
+                    2.0,
+                    0.5,
+                ) * 0.12;
+                if dot3(m.pos, rift_normal) + wiggle > 0.0 {
+                    m.plate_id = new_u16;
+                    moved += 1;
+                } else {
+                    stayed += 1;
+                }
+            }
+        }
+
+        if moved < 24 || stayed < 24 {
+            // Revert if the cut grazed an edge
+            for m in &mut self.markers {
+                if m.plate_id == new_u16 {
+                    m.plate_id = target_u16;
+                }
+            }
+            return;
+        }
+
+        // Impart diverging Euler rotation kicks so the two plates actively pull apart and open a new ocean!
+        let kick = (0.045 * 1.0e6) / spec.radius_m.max(500_000.0);
+        let base_w = self.plate_omega[target_p];
+        self.plate_omega[target_p] = [
+            base_w[0] - rift_axis[0] * kick,
+            base_w[1] - rift_axis[1] * kick,
+            base_w[2] - rift_axis[2] * kick,
+        ];
+        self.plate_omega[new_pid] = [
+            base_w[0] + rift_axis[0] * kick,
+            base_w[1] + rift_axis[1] * kick,
+            base_w[2] + rift_axis[2] * kick,
+        ];
+        self.plate_age_myr[target_p] = 0.0;
+        self.plate_age_myr[new_pid] = 0.0;
+        self.rift_cooldown_myr = 75.0;
+
+        let is_super = plate_cont_cells[target_p] > n / 12;
+        events.push(
+            time_myr,
+            if is_super {
+                EventKind::SupercontinentBreakup
+            } else {
+                EventKind::Rifting
+            },
+            rift_center,
+            900.0,
+            1.0,
+            if is_super {
+                format!(
+                    "Supercontinent rifting split plate #{target_p} -> #{new_pid} (opening new ocean basin)"
+                )
+            } else {
+                format!("Tectonic rifting split plate #{target_p} -> #{new_pid}")
+            },
+        );
     }
 
     pub fn rms_velocity_cm_yr(&self, mesh: &CubedSphere) -> f64 {

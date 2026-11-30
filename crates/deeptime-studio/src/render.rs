@@ -27,6 +27,9 @@ pub struct SimKeyframe {
     pub h_sed_m: Vec<f32>,
     pub crust_age_myr: Vec<f32>,
     pub strain_rate_per_myr: Vec<f32>,
+    pub div_per_myr: Vec<f32>,
+    pub plate_id: Vec<u16>,
+    pub vel_m_yr: Vec<[f32; 3]>,
     pub plate_speed_cm_yr: Vec<f32>,
     pub temp_mean_k: Vec<f32>,
     pub temp_summer_k: Vec<f32>,
@@ -318,6 +321,20 @@ pub fn layer_catalog() -> Vec<LayerMeta> {
             stops: stops_to_legend(CRUST_STOPS),
         },
         LayerMeta {
+            id: "plates",
+            name: "Tectonic Plates & Boundaries",
+            group: "tectonics",
+            unit: "plate",
+            min: 0.0,
+            max: 11.0,
+            stops: vec![
+                cat_stop(0.0, "#ff5c2a", "Divergent Rift / Ridge"),
+                cat_stop(1.0, "#40e0ff", "Oceanic Subduction Trench"),
+                cat_stop(2.0, "#ffd648", "Continental Collision"),
+                cat_stop(3.0, "#e4ecf6", "Transform Fault"),
+            ],
+        },
+        LayerMeta {
             id: "tectonics",
             name: "Plate Strain & Boundaries",
             group: "tectonics",
@@ -514,22 +531,78 @@ pub fn koppen_rgb(code: u8) -> [u8; 3] {
     }
 }
 
+pub fn plate_rgb(plate_id: u16) -> [u8; 3] {
+    const PALETTE: [[u8; 3]; 12] = [
+        [72, 114, 152],  // steel blue
+        [148, 102, 82],  // terracotta
+        [84, 134, 104],  // sage green
+        [134, 100, 146], // muted plum
+        [156, 132, 76],  // ochre
+        [68, 128, 134],  // deep teal
+        [146, 86, 104],  // dusty rose
+        [102, 124, 74],  // olive
+        [92, 104, 156],  // slate indigo
+        [158, 114, 72],  // amber brown
+        [76, 138, 122],  // seafoam slate
+        [124, 114, 102], // warm basalt
+    ];
+    PALETTE[(plate_id as usize) % PALETTE.len()]
+}
+
+pub fn rock_rgb_for_display(family: &str, rock_id: &str) -> [u8; 3] {
+    rock_family_rgb(family, rock_id)
+}
+
+pub fn rock_hex_for_display(family: &str, rock_id: &str) -> String {
+    let [r, g, b] = rock_family_rgb(family, rock_id);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
 fn rock_family_rgb(family: &str, rock_id: &str) -> [u8; 3] {
-    if rock_id == "coal" {
-        return [38, 38, 44];
-    }
-    if rock_id == "limestone" || rock_id == "dolostone" || rock_id == "chalk" {
-        return [148, 196, 210];
+    match rock_id {
+        "coal" => return [34, 34, 40],
+        "limestone" | "dolostone" | "chalk" => return [196, 198, 184],
+        "sandstone" => return [214, 186, 132],
+        "shale" | "mudstone" | "slate" => return [108, 114, 120],
+        "granite" | "granodiorite" => return [186, 146, 136],
+        "basalt" | "gabbro" => return [68, 72, 82],
+        "andesite" | "rhyolite" => return [126, 118, 122],
+        "gneiss" | "schist" => return [142, 126, 148],
+        _ => {}
     }
     match family {
-        "plutonic" => [206, 126, 112],
+        "plutonic" => [186, 142, 130],
         "volcanic" => [72, 78, 92],
-        "metamorphic" => [146, 108, 164],
+        "metamorphic" => [146, 120, 156],
         "clastic_sedimentary" => [212, 188, 132],
-        "chemical_sedimentary" => [158, 196, 206],
-        "organic_sedimentary" => [64, 68, 60],
+        "chemical_sedimentary" => [188, 196, 190],
+        "organic_sedimentary" => [48, 52, 48],
         _ => [138, 142, 148],
     }
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[inline]
@@ -622,16 +695,81 @@ pub fn render_keyframe_png(
                     let shade = hillshade_mult(mesh, &frame.elevation_m, dir, e);
                     apply_shade(sample_color_ramp(c, CRUST_STOPS), 0.85 + 0.15 * shade)
                 }
-                "tectonics" => {
-                    let st = mesh.sample_f32(&frame.strain_rate_per_myr, dir);
+                "plates" => {
+                    let cell = mesh.locate(dir);
+                    let pid = frame.plate_id[cell];
                     let e = mesh.sample_f32(&frame.elevation_m, dir);
-                    let mut rgb = sample_color_ramp(st, STRAIN_STOPS);
+                    let shade = hillshade_mult(mesh, &frame.elevation_m, dir, e);
+                    let mut rgb = plate_rgb(pid);
+                    // Brighten continents vs oceans on each plate so drifting continents stand out clearly!
                     if e > 0.0 {
-                        rgb[0] = rgb[0].saturating_add(16);
-                        rgb[1] = rgb[1].saturating_add(18);
-                        rgb[2] = rgb[2].saturating_add(22);
+                        rgb = apply_shade(rgb, 1.24 * (0.82 + 0.18 * shade));
+                    } else {
+                        rgb = apply_shade(rgb, 0.56 * (0.85 + 0.15 * shade));
+                    }
+                    // Highlight razor-sharp tectonic plate boundaries by kinematics (divergent/convergent/transform)
+                    let eps = 0.009;
+                    let c_dx = mesh.locate([dir[0] + eps, dir[1], dir[2]]);
+                    let c_dy = mesh.locate([dir[0], dir[1] + eps, dir[2]]);
+                    let c_dz = mesh.locate([dir[0], dir[1], dir[2] + eps]);
+                    let on_boundary = frame.plate_id[c_dx] != pid
+                        || frame.plate_id[c_dy] != pid
+                        || frame.plate_id[c_dz] != pid;
+                    if on_boundary {
+                        let div = mesh.sample_f32(&frame.div_per_myr, dir);
+                        if div > 0.012 {
+                            rgb = [255, 92, 42]; // Divergent mid-ocean ridge / rift
+                        } else if div < -0.012 {
+                            if e > 100.0 {
+                                rgb = [255, 214, 72]; // Continental collision belt
+                            } else {
+                                rgb = [64, 224, 255]; // Oceanic subduction trench
+                            }
+                        } else {
+                            rgb = [228, 236, 246]; // Transform boundary
+                        }
                     }
                     rgb
+                }
+                "tectonics" => {
+                    let st = mesh.sample_f32(&frame.strain_rate_per_myr, dir);
+                    let div = mesh.sample_f32(&frame.div_per_myr, dir);
+                    let e = mesh.sample_f32(&frame.elevation_m, dir);
+                    let shade = hillshade_mult(mesh, &frame.elevation_m, dir, e);
+                    let bg = if e > 0.0 {
+                        apply_shade([46, 52, 60], shade)
+                    } else {
+                        apply_shade([14, 20, 32], shade)
+                    };
+                    if div > 0.012 {
+                        let t = ((div - 0.012) / 0.16).clamp(0.25, 1.0);
+                        [
+                            (bg[0] as f32 * (1.0 - t) + 255.0 * t) as u8,
+                            (bg[1] as f32 * (1.0 - t) + 92.0 * t) as u8,
+                            (bg[2] as f32 * (1.0 - t) + 42.0 * t) as u8,
+                        ]
+                    } else if div < -0.012 {
+                        let t = ((-div - 0.012) / 0.16).clamp(0.25, 1.0);
+                        let target = if e > 100.0 {
+                            [255.0, 208.0, 64.0]
+                        } else {
+                            [56.0, 218.0, 255.0]
+                        };
+                        [
+                            (bg[0] as f32 * (1.0 - t) + target[0] * t) as u8,
+                            (bg[1] as f32 * (1.0 - t) + target[1] * t) as u8,
+                            (bg[2] as f32 * (1.0 - t) + target[2] * t) as u8,
+                        ]
+                    } else if st > 0.012 {
+                        let t = ((st - 0.012) / 0.14).clamp(0.2, 0.9);
+                        [
+                            (bg[0] as f32 * (1.0 - t) + 216.0 * t) as u8,
+                            (bg[1] as f32 * (1.0 - t) + 186.0 * t) as u8,
+                            (bg[2] as f32 * (1.0 - t) + 255.0 * t) as u8,
+                        ]
+                    } else {
+                        bg
+                    }
                 }
                 "age" => {
                     let a = mesh.sample_f32(&frame.crust_age_myr, dir);

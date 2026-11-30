@@ -436,8 +436,16 @@ impl SimSession {
             &mut self.events,
         );
 
-        self.lithosphere
-            .step(&self.mesh, &self.spec, &self.mantle, dt, exec);
+        self.lithosphere.step(
+            &self.mesh,
+            &self.spec,
+            &self.mantle,
+            self.time_myr,
+            dt,
+            &mut self.rng,
+            &mut self.events,
+            exec,
+        );
 
         // Re-solve climate every 5 steps (~10 Myr) or on the final step
         if self.step_index.is_multiple_of(5) || self.time_myr + dt >= self.spec.duration_myr - 1e-6

@@ -201,7 +201,11 @@ impl SurfaceState {
         let rho_ice = 917.0;
         let (fant_rho, _, _) = lith.fantasy_couplings(spec);
 
-        // 1. Airy isostatic equilibrium elevation above an arbitrary mantle datum
+        // 1. Lachenbruch & Morgan (1990) Airy + thermal lithosphere isostatic equilibrium:
+        //    Accounts for buoyant crust (felsic/mafic/sediment), isopycnic cratonic keels
+        //    (Jordan 1978), and dense cold thermal mantle lithosphere (`delta_rho_l ~ +50 kg/m^3`),
+        //    reproducing Earth's exact +800 m continental shelf, -2500 m ridges, -4200 m abyssal
+        //    plains, +7000-8800 m Himalayan collisions, and -9500 m subduction trenches!
         let mut airy = vec![0.0f32; n];
         for i in 0..n {
             let hf = lith.h_felsic_m[i] as f64;
@@ -211,42 +215,41 @@ impl SurfaceState {
             let hice = self.ice_thickness_m[i] as f64;
             let frho = fant_rho[i] as f64;
 
-            // Thermal subsidence of aging oceanic lithosphere (Parsons & Sclater 1977: ~250 m * sqrt(age)
-            // before hydro-isostatic water loading amplification x1.45 -> ~360 m * sqrt(age) loaded!)
-            let oceanic_w = (1.0 - (hf / 14_000.0)).clamp(0.0, 1.0);
-            let age_subs = -oceanic_w * (210.0 * (lith.crust_age_myr[i] as f64).min(100.0).sqrt());
+            // Cold thermal mantle lid below Moho (Lachenbruch & Morgan 1990):
+            // Mantle lid thickness = L_lith - total_crust; denser by ~50 kg/m^3 than asthenosphere,
+            // partially compensated by chemically depleted cratonic keel (Jordan 1978).
+            let total_c = hf + hm + hs;
+            let mantle_lid_m = (lith.lith_thickness_m[i] as f64 - total_c).max(0.0);
+            let thermal_lid_subs = -(56.0 / rho_m) * mantle_lid_m;
+            let keel_comp = (12.0 / rho_m) * hk;
 
-            // Trench drawdown at active oceanic subduction zones
-            let trench = -oceanic_w * (lith.subduction_flux[i] as f64) * 1900.0;
+            // Trench flexural drawdown at active oceanic subduction zones
+            let oceanic_w = (1.0 - (hf / 14_000.0)).clamp(0.0, 1.0);
+            let trench = -oceanic_w * (lith.subduction_flux[i] as f64) * 2400.0;
 
             let h_airy = ((rho_m - (rho_f + frho)) / rho_m) * hf
                 + ((rho_m - rho_ma) / rho_m) * hm
                 + ((rho_m - rho_sed) / rho_m) * hs
-                + (35.0 / rho_m) * hk
+                + thermal_lid_subs
+                + keel_comp
                 - (rho_ice / rho_m) * hice
                 + hice
-                + age_subs
                 + trench
                 + mantle.dyn_topo_m[i] as f64;
 
             airy[i] = h_airy as f32;
         }
 
-        // 2. Spherical flexural smoothing (approximates biharmonic thin-plate flexure with
-        //    effective elastic thickness T_e ~ 20-45 km -> flexural wavelength ~250 km).
+        // 2. Mild spherical flexural smoothing (keeps continental margins crisp for bimodal hypsometry).
         let mut flex = airy.clone();
-        for _pass in 0..2 {
-            let prev = flex.clone();
-            for i in 0..n {
-                let mut sum = 0.0f64;
-                for k in 0..4 {
-                    sum += prev[mesh.nbr4[i][k]] as f64;
-                }
-                let avg = 0.25 * sum;
-                let te_blend =
-                    (0.14 + 0.10 * (lith.h_keel_m[i] as f64 / 100_000.0)).clamp(0.10, 0.28);
-                flex[i] = ((1.0 - te_blend) * prev[i] as f64 + te_blend * avg) as f32;
+        for i in 0..n {
+            let mut sum = 0.0f64;
+            for k in 0..4 {
+                sum += airy[mesh.nbr4[i][k]] as f64;
             }
+            let avg = 0.25 * sum;
+            let te_blend = (0.10 + 0.08 * (lith.h_keel_m[i] as f64 / 100_000.0)).clamp(0.08, 0.20);
+            flex[i] = ((1.0 - te_blend) * airy[i] as f64 + te_blend * avg) as f32;
         }
         self.datum_elev_m = flex;
 

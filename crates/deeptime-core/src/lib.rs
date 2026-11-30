@@ -149,4 +149,55 @@ mod tests {
         }
         assert!(world.dynamics.global_mean_temp_k() > t_before + 20.0);
     }
+
+    #[test]
+    fn plates_actively_drift_rift_and_collide_over_time() {
+        let mut spec = PlanetSpec::earthlike(42);
+        spec.face_res = 20;
+        spec.duration_myr = 240.0;
+        spec.dt_myr = 2.0;
+        let mut sess = SimSession::new(spec);
+        let land0: Vec<bool> = sess.surface.elevation_m.iter().map(|&e| e > 0.0).collect();
+        let mut land_mid = Vec::new();
+        while sess.step_once(&SerialExecutor) {
+            if (sess.time_myr - 120.0).abs() < 1.1 && land_mid.is_empty() {
+                land_mid = sess.surface.elevation_m.iter().map(|&e| e > 0.0).collect();
+            }
+        }
+        let land_end: Vec<bool> = sess.surface.elevation_m.iter().map(|&e| e > 0.0).collect();
+        let flips_0_mid = land0.iter().zip(&land_mid).filter(|(a, b)| a != b).count();
+        let flips_mid_end = land_mid
+            .iter()
+            .zip(&land_end)
+            .filter(|(a, b)| a != b)
+            .count();
+        let n = land0.len();
+        assert!(
+            flips_0_mid as f64 / n as f64 > 0.06,
+            "plates froze in first 120 Myr: {flips_0_mid}/{n}"
+        );
+        assert!(
+            flips_mid_end as f64 / n as f64 > 0.06,
+            "plates froze in second 120 Myr: {flips_mid_end}/{n}"
+        );
+        // Verify young spreading ridges (<15 Myr) and old oceanic basins (>80 Myr) coexist
+        let young_ocean = sess
+            .lithosphere
+            .crust_age_myr
+            .iter()
+            .enumerate()
+            .filter(|&(i, &a)| sess.lithosphere.h_felsic_m[i] < 10_000.0 && a < 15.0)
+            .count();
+        let old_ocean = sess
+            .lithosphere
+            .crust_age_myr
+            .iter()
+            .enumerate()
+            .filter(|&(i, &a)| sess.lithosphere.h_felsic_m[i] < 10_000.0 && a > 80.0)
+            .count();
+        assert!(
+            young_ocean > 20 && old_ocean > 40,
+            "missing seafloor spreading age bands: young={young_ocean}, old={old_ocean}"
+        );
+    }
 }
