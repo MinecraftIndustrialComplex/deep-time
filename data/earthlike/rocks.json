@@ -1,0 +1,1687 @@
+{
+  "schema_version": 2,
+  "preset": "earthlike",
+  "rocks": [
+    {
+      "class": "amphibolite",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic",
+        "deeptime:rock/mafic"
+      ],
+      "density_kg_m3": 3000,
+      "erodibility": 0.6,
+      "diffusivity": 0.7,
+      "metamorphic_path": [],
+      "weathers_to": "saprolite",
+      "facies_rule": "regional_metamorphism",
+      "tags": [
+        "foliated"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: tough hornblende-plagioclase rock; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: dense crystalline rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Amphibolite: amphibolite-facies metabasalt.",
+      "id": "amphibolite"
+    },
+    {
+      "class": "andesite",
+      "family": "volcanic",
+      "groups": [
+        "deeptime:rock/volcanic",
+        "deeptime:rock/igneous",
+        "deeptime:rock/intermediate"
+      ],
+      "density_kg_m3": 2600,
+      "erodibility": 0.8,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "greenstone",
+        "amphibolite"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "arc_volcanism",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: fine-grained lava, stronger than granite but jointed; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: fine-grained lava; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Andesite and other arc lavas.",
+      "id": "andesite"
+    },
+    {
+      "class": "anhydrite",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/evaporite"
+      ],
+      "density_kg_m3": 2950,
+      "erodibility": 1.8,
+      "diffusivity": 1.2,
+      "metamorphic_path": [],
+      "weathers_to": "gypsum",
+      "facies_rule": "evaporite_basin",
+      "tags": [
+        "soluble",
+        "seal"
+      ],
+      "sources": {
+        "density_kg_m3": "close to the mineral density of anhydrite; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: mechanically stronger than gypsum, but soluble and hydrates to gypsum at the surface; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: harder than gypsum but still soluble; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Anhydrite. Hydrates back to gypsum near the surface.",
+      "id": "anhydrite"
+    },
+    {
+      "class": "anorthosite",
+      "family": "intrusive_igneous",
+      "groups": [
+        "deeptime:rock/intrusive",
+        "deeptime:rock/igneous",
+        "deeptime:rock/mafic"
+      ],
+      "density_kg_m3": 2730,
+      "erodibility": 0.9,
+      "diffusivity": 0.9,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "layered_intrusion",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment from mineralogy: almost all plagioclase (about 2620\u20132760 kg/m\u00b3); rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: coarse plagioclase rock, close to granite; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: coarse crystalline rock, close to granite; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Anorthosite, host of Fe-Ti-V oxide ores in layered intrusions and massif anorthosites. Metamorphosed anorthosite is taken as anorthositic gneiss.",
+      "id": "anorthosite"
+    },
+    {
+      "class": "banded_iron_formation",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/iron_formation"
+      ],
+      "density_kg_m3": 3400,
+      "erodibility": 0.4,
+      "diffusivity": 0.5,
+      "metamorphic_path": [],
+      "weathers_to": "gravel",
+      "facies_rule": "ferruginous_ocean",
+      "tags": [
+        "fe_rich",
+        "ore_host",
+        "create_metal_host:iron"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: chert bands (about 2650 kg/m\u00b3) alternating with hematite/magnetite (about 5200 kg/m\u00b3), roughly a third iron oxide by volume; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: hard chert and iron-oxide laminae that hold up ridges; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: very resistant, makes little soil; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Banded iron formation, jaspilite and granular iron formation, the world's main iron ore. Create's crimsite (iron) is its member; metamorphosed BIF stays in the class.",
+      "id": "banded_iron_formation"
+    },
+    {
+      "class": "basalt",
+      "family": "volcanic",
+      "groups": [
+        "deeptime:rock/volcanic",
+        "deeptime:rock/igneous",
+        "deeptime:rock/mafic"
+      ],
+      "density_kg_m3": 2900,
+      "erodibility": 0.7,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "greenstone",
+        "amphibolite"
+      ],
+      "weathers_to": "saprolite",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: dense, strong lava; columnar joints let rivers pluck it; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: fine-grained lava; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Basalt, MORB, flood basalt, pillow lava and komatiite flows. Erupts at ridges, plumes and arcs, so no single facies rule.",
+      "id": "basalt"
+    },
+    {
+      "class": "bauxite",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1900,
+      "erodibility": 4.5,
+      "diffusivity": 2.5,
+      "metamorphic_path": [],
+      "facies_rule": "tropical_weathering",
+      "tags": [
+        "oxidised",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: porous gibbsite-rich regolith; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: earthy to pisolitic, partly indurated; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: earthy regolith; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Bauxite: aluminium-rich tropical regolith, the aluminium ore.",
+      "id": "bauxite"
+    },
+    {
+      "class": "black_shale",
+      "family": "clastic_sedimentary",
+      "groups": [
+        "deeptime:rock/clastic",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2400,
+      "erodibility": 1.6,
+      "diffusivity": 1.2,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "loose_equivalent": "mud",
+      "facies_rule": "euxinic_basin",
+      "tags": [
+        "source_rock",
+        "reduced"
+      ],
+      "sources": {
+        "density_kg_m3": "plan \u00a75.4.1 example value; organic matter puts it below grey shale; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: plan \u00a75.4.1 example value; below grey shale because many organic-rich shales are quartz-rich and brittle; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: plan \u00a75.4.1 example value; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Organic-rich (euxinic) black shale, the classic petroleum source rock. Matches the plan's \u00a75.4.1 example row.",
+      "id": "black_shale"
+    },
+    {
+      "class": "blueschist",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 3100,
+      "erodibility": 0.7,
+      "diffusivity": 0.7,
+      "metamorphic_path": [
+        "eclogite"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "subduction_high_p",
+      "tags": [
+        "foliated"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment from mineralogy: glaucophane, lawsonite and epidote are denser than their greenschist equivalents; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: dense, tough high-pressure rock; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: dense crystalline rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Blueschist: high-pressure, low-temperature subduction facies; becomes eclogite with depth.",
+      "id": "blueschist"
+    },
+    {
+      "class": "carbonatite",
+      "family": "special_host",
+      "groups": [
+        "deeptime:rock/special",
+        "deeptime:rock/igneous"
+      ],
+      "density_kg_m3": 2900,
+      "erodibility": 1.3,
+      "diffusivity": 1.0,
+      "metamorphic_path": [],
+      "weathers_to": "saprolite",
+      "facies_rule": "alkaline_complex",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment from mineralogy: calcite and dolomite with apatite and magnetite; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: carbonate rock, weathers like marble; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: carbonate rock under deep residual regolith; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Carbonatite, ijolite and fenite of alkaline complexes; host of rare-earth and niobium ores.",
+      "id": "carbonatite"
+    },
+    {
+      "class": "chalk",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/carbonate"
+      ],
+      "density_kg_m3": 1900,
+      "erodibility": 3.0,
+      "diffusivity": 1.8,
+      "metamorphic_path": [
+        "marble"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "pelagic_carbonate",
+      "tags": [
+        "reservoir",
+        "porous",
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: porous chalk sits far below calcite's 2710 kg/m\u00b3; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: soft, porous, weakly cemented carbonate; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft, frost-shattered rock under soil-mantled slopes; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Chalk: pelagic coccolith ooze. Weathers to clay-with-flints.",
+      "id": "chalk"
+    },
+    {
+      "class": "chert",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2600,
+      "erodibility": 0.3,
+      "diffusivity": 0.5,
+      "metamorphic_path": [
+        "quartzite"
+      ],
+      "weathers_to": "gravel",
+      "facies_rule": "siliceous_ooze",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: microcrystalline quartz with a little porosity, just under quartz's 2650 kg/m\u00b3; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: microcrystalline quartz, among the most resistant rocks; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: breaks into hard fragments, makes little soil; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Chert, flint, jasper and exhalite (the siliceous horizon over volcanogenic massive-sulphide ores). Metachert is taken as quartzite.",
+      "id": "chert"
+    },
+    {
+      "class": "clay",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1600,
+      "erodibility": 5.0,
+      "diffusivity": 3.0,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "lithifies_to": "mudstone",
+      "tags": [
+        "seal"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: dry bulk density of compacted clay; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: cohesive: needs stronger flows than silt or fine sand; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: creeps readily when wet; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Clay and kaolin, from weathering or quiet water, so no single facies rule. Lithifies to mudstone on burial; its metamorphic path is mudstone's.",
+      "id": "clay"
+    },
+    {
+      "class": "coal",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 1300,
+      "erodibility": 3.0,
+      "diffusivity": 2.0,
+      "metamorphic_path": [],
+      "facies_rule": "peat_swamp",
+      "tags": [
+        "source_rock",
+        "reduced",
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weak, cleated, brittle; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: friable, breaks into small fragments; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "P1-28 (Ben, decisions log 2026-10-01): stone stands in for the class: no natural block looks like a coal seam without being a resource (Ben's pick 2026-09-27). The MIC rock-tag README's stand-in was minecraft:stone; a pack's fallback tags are read first and override this"
+      },
+      "notes": "Coal from lignite to anthracite; rank rises within the class, so no metamorphic path. Its vanilla fallback is stone (Ben's pick, 2026-09-27).",
+      "id": "coal"
+    },
+    {
+      "class": "conglomerate",
+      "family": "clastic_sedimentary",
+      "groups": [
+        "deeptime:rock/clastic",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2550,
+      "erodibility": 1.3,
+      "diffusivity": 1.2,
+      "metamorphic_path": [
+        "quartzite"
+      ],
+      "weathers_to": "gravel",
+      "loose_equivalent": "gravel",
+      "facies_rule": "alluvial_fan",
+      "tags": [
+        "reservoir",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: between sandstone and its pebbles; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: strength set by matrix and cement; the clasts resist; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: cemented sediment that sheds gravel; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Conglomerate, breccia and quartz-pebble conglomerate (host of Witwatersrand-type gold-uranium palaeoplacers). Metaconglomerate is taken as quartzite.",
+      "id": "conglomerate"
+    },
+    {
+      "class": "diamictite",
+      "family": "clastic_sedimentary",
+      "groups": [
+        "deeptime:rock/clastic",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2600,
+      "erodibility": 1.2,
+      "diffusivity": 1.1,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "soil",
+      "loose_equivalent": "till",
+      "facies_rule": "glacial",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "judgment: a compact, poorly sorted mud-matrix rock with dense clasts; slightly above conglomerate; rounded to 10 kg/m\u00b3; set with the glacial landforms (2026-09-30), between conglomerate and mudstone",
+        "erodibility": "judgment, relative to granite: strength set by the indurated mud matrix; the clasts of every size resist; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set with the glacial landforms (2026-09-30), between conglomerate and mudstone",
+        "diffusivity": "judgment, relative to granite: massive, unbedded rock that sheds a bouldery, clayey regolith; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set with the glacial landforms (2026-09-30), between conglomerate and mudstone",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Diamictite and tillite: lithified till and glaciomarine diamict, clasts of every size floating in a mud matrix (the Neoproterozoic snowball diamictites, the Dwyka Group). Its muddy matrix takes the pelitic metamorphic path. Stand-in: cobbled deepslate, a dark matrix with lighter fragments of mixed size and shape, unlike conglomerate's clast-supported cobblestone.",
+      "id": "diamictite"
+    },
+    {
+      "class": "diorite",
+      "family": "intrusive_igneous",
+      "groups": [
+        "deeptime:rock/intrusive",
+        "deeptime:rock/igneous",
+        "deeptime:rock/intermediate"
+      ],
+      "density_kg_m3": 2850,
+      "erodibility": 0.8,
+      "diffusivity": 0.9,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "arc_plutonism",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: finer, less quartz-rich and tougher than granite; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: makes less grus than granite; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Diorite and monzodiorite.",
+      "id": "diorite"
+    },
+    {
+      "class": "dolostone",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/carbonate"
+      ],
+      "density_kg_m3": 2750,
+      "erodibility": 1.1,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "marble"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "dolomitisation",
+      "tags": [
+        "reservoir",
+        "karst",
+        "ore_host",
+        "create_metal_host:zinc"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: slightly stronger and less soluble than limestone; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: dissolves rather than creeping, like limestone; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Dolostone, host of Mississippi Valley-type and SEDEX zinc-lead deposits. Create's asurine (zinc) is its member.",
+      "id": "dolostone"
+    },
+    {
+      "class": "eclogite",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 3400,
+      "erodibility": 0.35,
+      "diffusivity": 0.5,
+      "metamorphic_path": [],
+      "weathers_to": "saprolite",
+      "facies_rule": "subduction_high_p",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: very dense, strong garnet-omphacite rock; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: very strong, makes little soil; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Eclogite: the highest-pressure metabasalt, from subducted oceanic crust.",
+      "id": "eclogite"
+    },
+    {
+      "class": "gabbro",
+      "family": "intrusive_igneous",
+      "groups": [
+        "deeptime:rock/intrusive",
+        "deeptime:rock/igneous",
+        "deeptime:rock/mafic"
+      ],
+      "density_kg_m3": 3000,
+      "erodibility": 0.6,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "greenstone",
+        "amphibolite"
+      ],
+      "weathers_to": "saprolite",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: tough interlocking pyroxene and plagioclase; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: massive crystalline rock with thin soils; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Gabbro, norite and dolerite/diabase: coarse intrusive basalt. Forms in ocean crust, layered intrusions and sills, so no single facies rule.",
+      "id": "gabbro"
+    },
+    {
+      "class": "gneiss",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 2700,
+      "erodibility": 1.0,
+      "diffusivity": 1.0,
+      "metamorphic_path": [],
+      "weathers_to": "saprolite",
+      "facies_rule": "regional_metamorphism",
+      "tags": [
+        "foliated"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "reference: generic crystalline basement (granite, gneiss) is 1.0; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "reference: generic crystalline basement (granite, gneiss) is 1.0; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "P1-28 (Ben, decisions log 2026-10-01): deepslate stands in for the class: the commonest deep crystalline rock: banded grey, foliated; the shield and the root of every range. The MIC rock-tag README's stand-in was minecraft:granite; a pack's fallback tags are read first and override this"
+      },
+      "notes": "Gneiss, orthogneiss, migmatite and granulite: the top of the regional sequence. With granite, the reference class (erodibility and diffusivity 1.0).",
+      "id": "gneiss"
+    },
+    {
+      "class": "granite",
+      "family": "intrusive_igneous",
+      "groups": [
+        "deeptime:rock/intrusive",
+        "deeptime:rock/igneous",
+        "deeptime:rock/felsic"
+      ],
+      "density_kg_m3": 2650,
+      "erodibility": 1.0,
+      "diffusivity": 1.0,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "batholith",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "reference: generic crystalline basement (granite, gneiss) is 1.0; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "reference: generic crystalline basement (granite, gneiss) is 1.0; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Granite, monzogranite, leucogranite and syenite. With gneiss, the reference class (erodibility and diffusivity 1.0) for generic crystalline crust.",
+      "id": "granite"
+    },
+    {
+      "class": "granodiorite",
+      "family": "intrusive_igneous",
+      "groups": [
+        "deeptime:rock/intrusive",
+        "deeptime:rock/igneous",
+        "deeptime:rock/felsic"
+      ],
+      "density_kg_m3": 2720,
+      "erodibility": 1.0,
+      "diffusivity": 1.0,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "arc_plutonism",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: mechanically like granite; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: weathers to grus like granite; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Granodiorite and tonalite, including the stocks that host porphyry copper deposits.",
+      "id": "granodiorite"
+    },
+    {
+      "class": "gravel",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1800,
+      "erodibility": 5.0,
+      "diffusivity": 3.0,
+      "metamorphic_path": [
+        "quartzite"
+      ],
+      "lithifies_to": "conglomerate",
+      "facies_rule": "fluvial_channel",
+      "tags": [
+        "porous",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: typical dry bulk density of loose gravel; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: coarse clasts need strong flows to move; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: loose, coarse sediment; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Gravel, alluvium and placer gravel. Lithifies to conglomerate on burial; its metamorphic path is conglomerate's.",
+      "id": "gravel"
+    },
+    {
+      "class": "greenstone",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic",
+        "deeptime:rock/mafic"
+      ],
+      "density_kg_m3": 2900,
+      "erodibility": 0.8,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "amphibolite"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "regional_metamorphism",
+      "tags": [
+        "foliated",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: metabasalt, close to basalt; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: tough metabasalt; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: massive crystalline rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Greenstone, greenschist and metabasalt; host of greenstone-belt (orogenic) gold.",
+      "id": "greenstone"
+    },
+    {
+      "class": "greisen",
+      "family": "special_host",
+      "groups": [
+        "deeptime:rock/special",
+        "deeptime:rock/metamorphic",
+        "deeptime:rock/felsic"
+      ],
+      "density_kg_m3": 2750,
+      "erodibility": 1.0,
+      "diffusivity": 0.9,
+      "metamorphic_path": [],
+      "weathers_to": "saprolite",
+      "facies_rule": "granite_cupola",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment from mineralogy: quartz and muscovite with topaz; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: quartz-mica rock, close to granite; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: quartz-rich altered granite; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Greisen: quartz-mica altered granite cupola hosting tin and tungsten. Also in the metamorphic group (metasomatised granite).",
+      "id": "greisen"
+    },
+    {
+      "class": "gypsum",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/evaporite"
+      ],
+      "density_kg_m3": 2310,
+      "erodibility": 3.5,
+      "diffusivity": 1.6,
+      "metamorphic_path": [
+        "anhydrite"
+      ],
+      "facies_rule": "evaporite_basin",
+      "tags": [
+        "soluble",
+        "seal"
+      ],
+      "sources": {
+        "density_kg_m3": "mineral density of gypsum; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: soft (Mohs 1.5-2, Handbook of Mineralogy) and soluble; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft and soluble; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Gypsum and alabaster. Dehydrates to anhydrite on burial and dissolves at the surface.",
+      "id": "gypsum"
+    },
+    {
+      "class": "halite",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/evaporite"
+      ],
+      "density_kg_m3": 2160,
+      "erodibility": 4.0,
+      "diffusivity": 1.5,
+      "metamorphic_path": [],
+      "facies_rule": "evaporite_basin",
+      "tags": [
+        "soluble",
+        "seal"
+      ],
+      "sources": {
+        "density_kg_m3": "mineral density of halite; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weak and highly soluble; top of the bedrock range; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: flows and dissolves; rarely soil-mantled; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Rock salt and potash (sylvite) beds. Dissolves at the surface, leaving nothing to weather to; flows and rises in diapirs at depth.",
+      "id": "halite"
+    },
+    {
+      "class": "hornfels",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 2800,
+      "erodibility": 0.35,
+      "diffusivity": 0.5,
+      "metamorphic_path": [],
+      "weathers_to": "gravel",
+      "facies_rule": "contact_aureole",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "judgment: dense, fine-grained baked mudrock, above its shale protolith; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: fine, massive, very hard contact rock; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: very hard; breaks into angular scree; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Hornfels: fine, hard rock baked in a contact aureole.",
+      "id": "hornfels"
+    },
+    {
+      "class": "impact_breccia",
+      "family": "special_host",
+      "groups": [
+        "deeptime:rock/special"
+      ],
+      "density_kg_m3": 2300,
+      "erodibility": 1.6,
+      "diffusivity": 1.4,
+      "metamorphic_path": [
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "impact",
+      "tags": [
+        "reservoir",
+        "porous",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: suevite and polymict lithic breccia are porous, about 2000-2500 kg/m3 (Ries suevite, Popigai); rounded to 10 kg/m\u00b3; set with the impact craters (P2-08, 2026-10-01)",
+        "erodibility": "judgment, relative to granite: a clast-rich, weakly welded breccia with altered glass: weaker than sandstone's well-cemented beds but with strong clasts; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set with the impact craters (P2-08, 2026-10-01)",
+        "diffusivity": "judgment, relative to granite: friable matrix that breaks down to a stony, clayey regolith; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set with the impact craters (P2-08, 2026-10-01)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Impact breccia: suevite (melt-bearing polymict breccia) and lithic breccia filling and surrounding impact craters, and their proximal ejecta (the Ries suevite, long mapped as a volcanic tuff; the Onaping Formation at Sudbury). Porous and fractured, so a petroleum reservoir where sealed (Ames, Red Wing Creek). Stand-in: cobblestone, angular fragments in a matrix.",
+      "id": "impact_breccia"
+    },
+    {
+      "class": "impact_melt",
+      "family": "special_host",
+      "groups": [
+        "deeptime:rock/special",
+        "deeptime:rock/igneous"
+      ],
+      "density_kg_m3": 2600,
+      "erodibility": 0.7,
+      "diffusivity": 0.7,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "impact",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: clast-poor impact melt rock, from glassy and vesicular (about 2400) to crystalline melt sheets (Sudbury norite about 2800); rounded to 10 kg/m\u00b3; set with the impact craters (P2-08, 2026-10-01)",
+        "erodibility": "judgment, relative to granite: a fine crystalline to glassy sheet, as strong as a lava; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set with the impact craters (P2-08, 2026-10-01)",
+        "diffusivity": "judgment, relative to granite: massive fine-grained rock that makes thin soils; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set with the impact craters (P2-08, 2026-10-01)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Impact melt rock: the coherent sheet of shock-melted target rock on the floor of a complex crater (Manicouagan, Morokweng, the Sudbury Igneous Complex, which differentiated into norite and granophyre and hosts Ni-Cu-PGE sulphides at its base). Stand-in: smooth basalt, a dark fine-grained crystalline rock.",
+      "id": "impact_melt"
+    },
+    {
+      "class": "ironstone",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/iron_formation"
+      ],
+      "density_kg_m3": 3000,
+      "erodibility": 1.3,
+      "diffusivity": 1.0,
+      "metamorphic_path": [],
+      "weathers_to": "clay",
+      "facies_rule": "ironstone_shelf",
+      "tags": [
+        "fe_rich",
+        "oxidised",
+        "ore_host",
+        "create_metal_host:gold"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: iron-oxide-rich oolitic sedimentary rock; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: moderately strong ferruginous rock; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: moderately strong ferruginous rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Phanerozoic oolitic ironstone and gossan. Create's ochrum (gold) is its member.",
+      "id": "ironstone"
+    },
+    {
+      "class": "kimberlite",
+      "family": "special_host",
+      "groups": [
+        "deeptime:rock/special",
+        "deeptime:rock/igneous",
+        "deeptime:rock/ultramafic"
+      ],
+      "density_kg_m3": 2800,
+      "erodibility": 2.0,
+      "diffusivity": 1.5,
+      "metamorphic_path": [],
+      "weathers_to": "clay",
+      "facies_rule": "kimberlite_pipe",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: fresh hypabyssal kimberlite; weathered and volcaniclastic kimberlite is lighter; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weathers fast; pipes erode into depressions; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: weathers quickly to clay-rich 'yellow ground'; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Kimberlite and lamproite pipes, the primary source of diamonds.",
+      "id": "kimberlite"
+    },
+    {
+      "class": "laterite",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 2000,
+      "erodibility": 4.0,
+      "diffusivity": 2.0,
+      "metamorphic_path": [],
+      "lithifies_to": "ironstone",
+      "facies_rule": "tropical_weathering",
+      "tags": [
+        "fe_rich",
+        "oxidised",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: iron-oxide-rich regolith; indurated ferricrete is denser; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: ferricrete crusts cap mesas; the least erodible regolith; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: partly indurated regolith; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Laterite, ferricrete and Ni-Co laterite: iron-rich tropical regolith.",
+      "id": "laterite"
+    },
+    {
+      "class": "limestone",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/carbonate"
+      ],
+      "density_kg_m3": 2600,
+      "erodibility": 1.2,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "marble"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "carbonate_platform",
+      "tags": [
+        "reservoir",
+        "karst"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: mechanically close to granite; solution adds to it in humid climates; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: dissolves rather than creeping; thin residual soils; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Limestone and reef carbonate. Weathers by solution, leaving residual clay.",
+      "id": "limestone"
+    },
+    {
+      "class": "loess",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1400,
+      "erodibility": 10.0,
+      "diffusivity": 4.0,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "soil",
+      "lithifies_to": "mudstone",
+      "facies_rule": "aeolian",
+      "tags": [
+        "porous",
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: loess is characteristically light and open-structured; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: cohesionless silt that gullies readily; top of the range; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: cohesionless silt; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Loess: wind-blown silt, parent of fertile steppe soils. Lithifies to siltstone (mudstone), whose metamorphic path it takes.",
+      "id": "loess"
+    },
+    {
+      "class": "marble",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic",
+        "deeptime:rock/carbonate"
+      ],
+      "density_kg_m3": 2700,
+      "erodibility": 1.2,
+      "diffusivity": 0.8,
+      "metamorphic_path": [],
+      "weathers_to": "clay",
+      "facies_rule": "regional_metamorphism",
+      "tags": [
+        "karst"
+      ],
+      "sources": {
+        "density_kg_m3": "close to the mineral density of calcite; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: mechanically close to limestone; soluble; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: dissolves rather than creeping, like limestone; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Marble: metamorphosed limestone or dolostone.",
+      "id": "marble"
+    },
+    {
+      "class": "mud",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1500,
+      "erodibility": 7.0,
+      "diffusivity": 4.0,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "lithifies_to": "shale",
+      "tags": [
+        "reduced"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: bulk density of fresh, water-saturated mud; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: soft, water-rich, weakly cohesive; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft, water-rich, flows easily; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Mud of tidal flats, lakes and the sea floor, so no single facies rule. Lithifies to shale on burial; its metamorphic path is the pelites'.",
+      "id": "mud"
+    },
+    {
+      "class": "mudstone",
+      "family": "clastic_sedimentary",
+      "groups": [
+        "deeptime:rock/clastic",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2350,
+      "erodibility": 3.0,
+      "diffusivity": 1.8,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "loose_equivalent": "clay",
+      "tags": [
+        "seal"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weak mudrock that slakes on wetting and drying; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft mudrock that makes thick clay-rich soil; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "P1-28 (Ben, decisions log 2026-10-01): stone stands in for the class: shale's unlaminated twin (siltstone, claystone): fine-grained and grey-brown. The MIC rock-tag README's stand-in was minecraft:packed_mud; a pack's fallback tags are read first and override this"
+      },
+      "notes": "Mudstone, siltstone and claystone. Laid down in lakes, floodplains and offshore, so no single facies rule.",
+      "id": "mudstone"
+    },
+    {
+      "class": "obsidian",
+      "family": "volcanic",
+      "groups": [
+        "deeptime:rock/volcanic",
+        "deeptime:rock/igneous"
+      ],
+      "density_kg_m3": 2400,
+      "erodibility": 0.5,
+      "diffusivity": 0.5,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "silicic_lava_flow",
+      "tags": [
+        "glassy"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: density of rhyolitic glass; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: massive, strong glass that weathers slowly; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: weathers very slowly and makes little mobile soil; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Obsidian and other volcanic glass. Glass devitrifies over geological time, so old obsidian is rare.",
+      "id": "obsidian"
+    },
+    {
+      "class": "pegmatite",
+      "family": "special_host",
+      "groups": [
+        "deeptime:rock/special",
+        "deeptime:rock/igneous",
+        "deeptime:rock/felsic"
+      ],
+      "density_kg_m3": 2620,
+      "erodibility": 1.1,
+      "diffusivity": 1.0,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "pegmatite_field",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: quartz and feldspar, like granite without its mafic minerals; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: very coarse; cleavage and grain boundaries weaken it; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: coarse granitic rock, like granite; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Granitic pegmatite (LCT and NYF), host of lithium, tantalum, tin and rare-element ores.",
+      "id": "pegmatite"
+    },
+    {
+      "class": "peridotite",
+      "family": "intrusive_igneous",
+      "groups": [
+        "deeptime:rock/intrusive",
+        "deeptime:rock/igneous",
+        "deeptime:rock/ultramafic"
+      ],
+      "density_kg_m3": 3300,
+      "erodibility": 0.8,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "serpentinite"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "mantle_exhumation",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: strong when fresh, but serpentinises and weathers quickly; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: massive crystalline rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Peridotite, dunite, harzburgite, pyroxenite and komatiite cumulates: upper mantle and ultramafic cumulates (Cr, Ni, PGE hosts). Hydrates to serpentinite.",
+      "id": "peridotite"
+    },
+    {
+      "class": "phosphorite",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2700,
+      "erodibility": 1.8,
+      "diffusivity": 1.5,
+      "metamorphic_path": [],
+      "weathers_to": "clay",
+      "facies_rule": "upwelling_shelf",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: carbonate-fluorapatite pellets (about 3100 kg/m\u00b3) in a porous sandy or muddy matrix; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: soft pelletal sediment; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft sedimentary rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Phosphorite, U-bearing marine phosphate formed where upwelling feeds the shelf.",
+      "id": "phosphorite"
+    },
+    {
+      "class": "phyllite",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 2740,
+      "erodibility": 1.4,
+      "diffusivity": 1.0,
+      "metamorphic_path": [
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "regional_metamorphism",
+      "tags": [
+        "foliated"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: between slate and schist; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: micaceous, parts easily on its foliation; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: micaceous, weathers faster than slate; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "P1-28 (Ben, decisions log 2026-10-01): deepslate stands in for the class: slate's next grade: dark grey with a faint sheen. The MIC rock-tag README's stand-in was minecraft:polished_tuff; a pack's fallback tags are read first and override this"
+      },
+      "notes": "Phyllite: one grade above slate.",
+      "id": "phyllite"
+    },
+    {
+      "class": "pumice",
+      "family": "volcanic",
+      "groups": [
+        "deeptime:rock/volcanic",
+        "deeptime:rock/igneous"
+      ],
+      "density_kg_m3": 700,
+      "erodibility": 3.5,
+      "diffusivity": 2.2,
+      "metamorphic_path": [
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "plinian_eruption",
+      "tags": [
+        "glassy",
+        "porous",
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: pumice is often lighter than water; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: frothy glass, very weak; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: very weak, breaks down readily; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Pumice: frothy silicic glass from explosive eruptions.",
+      "id": "pumice"
+    },
+    {
+      "class": "quartzite",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 2640,
+      "erodibility": 0.3,
+      "diffusivity": 0.5,
+      "metamorphic_path": [],
+      "weathers_to": "sand",
+      "facies_rule": "regional_metamorphism",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "close to the mineral density of quartz; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: recrystallised quartz, among the most resistant rocks; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: barely weathers chemically; thin, sandy soils; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Quartzite: metamorphosed quartz sandstone, among the hardest rocks at the surface.",
+      "id": "quartzite"
+    },
+    {
+      "class": "red_bed",
+      "family": "clastic_sedimentary",
+      "groups": [
+        "deeptime:rock/clastic",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2400,
+      "erodibility": 1.8,
+      "diffusivity": 1.5,
+      "metamorphic_path": [
+        "quartzite"
+      ],
+      "weathers_to": "sand",
+      "loose_equivalent": "sand",
+      "facies_rule": "floodplain",
+      "tags": [
+        "reservoir",
+        "oxidised",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: a mix of sandstone and mudstone; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weakly cemented continental sandstone and mudstone; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft sedimentary rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Continental red beds: hematite-stained sandstone and mudstone of oxidising floodplains and dunes; host of sediment-hosted copper.",
+      "id": "red_bed"
+    },
+    {
+      "class": "rhyolite",
+      "family": "volcanic",
+      "groups": [
+        "deeptime:rock/volcanic",
+        "deeptime:rock/igneous",
+        "deeptime:rock/felsic"
+      ],
+      "density_kg_m3": 2500,
+      "erodibility": 0.7,
+      "diffusivity": 0.7,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "silicic_volcanism",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: fine-grained siliceous lava, stronger than granite; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: fine siliceous rock that makes thin soils; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Rhyolite, dacite, felsic porphyry and ignimbrite matrix: the volcanic equivalent of granite.",
+      "id": "rhyolite"
+    },
+    {
+      "class": "sand",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1600,
+      "erodibility": 9.0,
+      "diffusivity": 4.5,
+      "metamorphic_path": [
+        "quartzite"
+      ],
+      "lithifies_to": "sandstone",
+      "tags": [
+        "porous",
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: loose quartz sand, about 40% porosity; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: cohesionless; moves at the lowest flow speeds; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: cohesionless, highly mobile; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Sand, dune sand and heavy-mineral beach sand; laid down by rivers, wind and waves, so no single facies rule. Lithifies to sandstone on burial; its metamorphic path is sandstone's.",
+      "id": "sand"
+    },
+    {
+      "class": "sandstone",
+      "family": "clastic_sedimentary",
+      "groups": [
+        "deeptime:rock/clastic",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2350,
+      "erodibility": 1.5,
+      "diffusivity": 1.3,
+      "metamorphic_path": [
+        "quartzite"
+      ],
+      "weathers_to": "sand",
+      "loose_equivalent": "sand",
+      "tags": [
+        "reservoir"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weaker than granite; strongly dependent on its cement; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft sedimentary rock that sheds sand; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Sandstone, quartz arenite, arkose and greywacke/turbidite sand. Laid down by rivers, wind, waves and turbidity currents, so no single facies rule.",
+      "id": "sandstone"
+    },
+    {
+      "class": "saprolite",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1600,
+      "erodibility": 4.5,
+      "diffusivity": 3.0,
+      "metamorphic_path": [],
+      "weathers_to": "soil",
+      "lithifies_to": "mudstone",
+      "facies_rule": "deep_weathering",
+      "tags": [
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: between soil and fresh rock; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: rotted in place but keeps some rock fabric; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: friable weathered rock that feeds the soil; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Saprolite: rock weathered in place that keeps its fabric; the weathering product of most crystalline classes.",
+      "id": "saprolite"
+    },
+    {
+      "class": "schist",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 2750,
+      "erodibility": 1.3,
+      "diffusivity": 1.1,
+      "metamorphic_path": [
+        "gneiss"
+      ],
+      "weathers_to": "saprolite",
+      "facies_rule": "regional_metamorphism",
+      "tags": [
+        "foliated"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: mica-rich foliation lowers its strength; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: micaceous, weathers faster than gneiss; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "P1-28 (Ben, decisions log 2026-10-01): deepslate stands in for the class: the next grade up the pelite path: dark grey, coarsely foliated. The MIC rock-tag README's stand-in was minecraft:tuff; a pack's fallback tags are read first and override this"
+      },
+      "notes": "Mica schist and pelitic schist.",
+      "id": "schist"
+    },
+    {
+      "class": "scoria",
+      "family": "volcanic",
+      "groups": [
+        "deeptime:rock/volcanic",
+        "deeptime:rock/igneous",
+        "deeptime:rock/mafic"
+      ],
+      "density_kg_m3": 1500,
+      "erodibility": 3.0,
+      "diffusivity": 2.0,
+      "metamorphic_path": [
+        "greenstone",
+        "amphibolite"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "cinder_cone",
+      "tags": [
+        "porous",
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: highly vesicular basaltic rock, far below solid basalt; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: vesicular, weakly welded cinder; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: loose, cindery surface; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Red and black scoria and cinder.",
+      "id": "scoria"
+    },
+    {
+      "class": "serpentinite",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic",
+        "deeptime:rock/ultramafic"
+      ],
+      "density_kg_m3": 2600,
+      "erodibility": 1.8,
+      "diffusivity": 1.5,
+      "metamorphic_path": [],
+      "weathers_to": "clay",
+      "facies_rule": "ophiolite",
+      "tags": [
+        "ore_host",
+        "create_metal_host:copper"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weak, sheared and slippery; landslide-prone; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: weak, sheared rock prone to slow earthflows; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Serpentinite and the ophiolite mantle section. Create's veridium (copper) is its member.",
+      "id": "serpentinite"
+    },
+    {
+      "class": "shale",
+      "family": "clastic_sedimentary",
+      "groups": [
+        "deeptime:rock/clastic",
+        "deeptime:rock/sedimentary"
+      ],
+      "density_kg_m3": 2450,
+      "erodibility": 2.5,
+      "diffusivity": 1.6,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "loose_equivalent": "mud",
+      "facies_rule": "marine_shelf_mud",
+      "tags": [
+        "seal"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weak, fissile mudrock; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft mudrock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "P1-28 (Ben, decisions log 2026-10-01): stone stands in for the class: the commonest sedimentary rock: fine-grained, grey, fissile; vanilla has no block that looks like it. The MIC rock-tag README's stand-in was minecraft:polished_tuff; a pack's fallback tags are read first and override this"
+      },
+      "notes": "Grey shale and argillite: fissile offshore mudrock.",
+      "id": "shale"
+    },
+    {
+      "class": "skarn",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 3200,
+      "erodibility": 0.6,
+      "diffusivity": 0.6,
+      "metamorphic_path": [],
+      "weathers_to": "saprolite",
+      "facies_rule": "contact_metasomatism",
+      "tags": [
+        "ore_host"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment from mineralogy: garnet and pyroxene with some calcite; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: tough garnet-pyroxene rock; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: tough crystalline rock; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Skarn and tactite: calc-silicate rock where magma meets carbonate; hosts tungsten, copper, iron, zinc and gold skarn ores.",
+      "id": "skarn"
+    },
+    {
+      "class": "slate",
+      "family": "metamorphic",
+      "groups": [
+        "deeptime:rock/metamorphic"
+      ],
+      "density_kg_m3": 2780,
+      "erodibility": 0.9,
+      "diffusivity": 0.8,
+      "metamorphic_path": [
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "regional_metamorphism",
+      "tags": [
+        "foliated"
+      ],
+      "sources": {
+        "density_kg_m3": "typical value (ledger RCK-001, RCK-086): where the primary tables list the rock, Daly, Manger & Clark 1966 (GSA Memoir 97, Density of rocks) and Manger 1963 (USGS Bulletin 1144-E), the value lies in their measured range; the Telford, Geldart & Sheriff 1990 and Sch\u00f6n 2015 tables cited at stage 1 were not read; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: strong and fine, though it parts on cleavage; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: makes thin, platy rubble; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "P1-28 (Ben, decisions log 2026-10-01): deepslate stands in for the class: metamorphosed shale: dark grey, finely foliated. The MIC rock-tag README's stand-in was minecraft:smooth_basalt; a pack's fallback tags are read first and override this"
+      },
+      "notes": "Slate: the lowest grade of the pelite sequence (slate, phyllite, schist, gneiss).",
+      "id": "slate"
+    },
+    {
+      "class": "soil",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1300,
+      "erodibility": 6.0,
+      "diffusivity": 4.0,
+      "metamorphic_path": [],
+      "lithifies_to": "mudstone",
+      "facies_rule": "pedogenesis",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "judgment: typical dry bulk density of mineral topsoil; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: loose, though roots and clay give it some cohesion; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: the mobile layer itself; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Soil and subsoil.",
+      "id": "soil"
+    },
+    {
+      "class": "till",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 2000,
+      "erodibility": 4.5,
+      "diffusivity": 2.5,
+      "metamorphic_path": [
+        "slate",
+        "phyllite",
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "soil",
+      "lithifies_to": "diamictite",
+      "facies_rule": "glacial",
+      "tags": [],
+      "sources": {
+        "density_kg_m3": "judgment: dense, overconsolidated lodgement till; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: dense, bouldery, overconsolidated diamict; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: dense but loose-textured sediment; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Glacial till and diamict. Lithifies to diamictite on burial (2026-09-30; it was conglomerate before), and heated it follows diamictite's pelitic path.",
+      "id": "till"
+    },
+    {
+      "class": "travertine",
+      "family": "chemical_sedimentary",
+      "groups": [
+        "deeptime:rock/chemical",
+        "deeptime:rock/sedimentary",
+        "deeptime:rock/carbonate"
+      ],
+      "density_kg_m3": 2400,
+      "erodibility": 1.6,
+      "diffusivity": 1.2,
+      "metamorphic_path": [
+        "marble"
+      ],
+      "weathers_to": "clay",
+      "facies_rule": "spring_carbonate",
+      "tags": [
+        "porous"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: porous calcite rock; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: porous carbonate, weaker than limestone; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft, porous carbonate; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Travertine, tufa and speleothem flowstone: carbonate precipitated from springs and cave water.",
+      "id": "travertine"
+    },
+    {
+      "class": "tuff",
+      "family": "volcanic",
+      "groups": [
+        "deeptime:rock/volcanic",
+        "deeptime:rock/igneous"
+      ],
+      "density_kg_m3": 1900,
+      "erodibility": 2.5,
+      "diffusivity": 1.8,
+      "metamorphic_path": [
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "loose_equivalent": "volcanic_ash",
+      "facies_rule": "explosive_volcanism",
+      "tags": [
+        "porous",
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: a mid value for dry tuff, whose density varies widely with porosity and welding; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: weak, porous consolidated ash; bedrock ranked by rock strength: river incision scales roughly with tensile strength^-2 (Sklar & Dietrich 2001, Geology 29(12):1087\u20131090) and lithologic K contrasts span orders of magnitude (Stock & Montgomery 1999, JGR 104(B3):4983\u20134993); the strength-based contrast is compressed to its square root, so bedrock spans about 0.3\u20134; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: soft rock that breaks down into thick mobile regolith; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "vanilla member (MIC rock-tag README, Classes table)"
+      },
+      "notes": "Tuff, welded ignimbrite and volcaniclastic rock: consolidated ash (loose ash is volcanic_ash). Glassy ash alters readily to clay.",
+      "id": "tuff"
+    },
+    {
+      "class": "volcanic_ash",
+      "family": "unconsolidated",
+      "groups": [
+        "deeptime:rock/unconsolidated"
+      ],
+      "density_kg_m3": 1000,
+      "erodibility": 10.0,
+      "diffusivity": 5.0,
+      "metamorphic_path": [
+        "schist",
+        "gneiss"
+      ],
+      "weathers_to": "clay",
+      "lithifies_to": "tuff",
+      "facies_rule": "tephra_fall",
+      "tags": [
+        "glassy",
+        "porous",
+        "friable"
+      ],
+      "sources": {
+        "density_kg_m3": "judgment: loose tephra; rounded to 10 kg/m\u00b3; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "erodibility": "judgment, relative to granite: loose, fine, light tephra; top of the range; loose sediment, ranked above all bedrock (about 4\u201310) by ease of entrainment: silt and fine sand move at the lowest flow speeds, cohesive clay and coarse gravel need more (Hjulstr\u00f6m 1935, Bull. Geol. Inst. Univ. Uppsala 25); set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "diffusivity": "judgment, relative to granite: loose, fine, light tephra; hillslope transport coefficient D of Roering, Kirchner & Dietrich 1999 (WRR 35(3):853\u2013870), used as a linear creep multiplier and scaled by how readily the rock makes mobile soil (soil production function, Heimsath et al. 1997, Nature 388:358\u2013361): loose and friable classes 2\u20135, soft sedimentary 1.2\u20132, crystalline 0.5\u20131; set in P1-12; reviewed in P1-07 against the rock map and meridian cross-sections of pipeline_quick_16k and kept (STATUS.md, P1-07)",
+        "vanilla_fallback": "last fallback entry (MIC rock-tag README, Fallbacks table)"
+      },
+      "notes": "Unconsolidated volcanic ash and tephra; lithifies to tuff, whose metamorphic path it takes.",
+      "id": "volcanic_ash"
+    }
+  ]
+}

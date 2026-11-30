@@ -1,5 +1,4 @@
-# cargo-deny policy (plan §4.5). Deep Time is LGPL-3.0-or-later: nothing GPL or unlicensed may
-# be linked in. A crate outside this list needs a decision recorded in the decisions file's log.
+# cargo-deny policy for Deep Time V2 (MPL-2.0).
 
 [graph]
 all-features = true
@@ -16,11 +15,8 @@ allow = [
     "Unicode-3.0",
     "CC0-1.0",
     "MPL-2.0",
-    # Deep Time's own crates (cargo-deny checks workspace members too; GNU ids match exactly).
-    "LGPL-3.0-or-later",
 ]
 confidence-threshold = 0.9
-# The allow-list is policy, not an inventory: licences no current crate uses stay allowed.
 unused-allowed-license = "allow"
 
 [bans]
@@ -28,8 +24,6 @@ multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    # One JNI binding and one Rayon: two majors in the graph would mean two thread pools or two
-    # incompatible JNIEnv wrappers.
     { name = "jni", deny-multiple-versions = true },
     { name = "rayon", deny-multiple-versions = true },
 ]
@@ -40,6 +34,4 @@ ignore = []
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# The shared viewer core, the author's own MPL-2.0 repository, at a pinned commit (Cargo.toml;
-# decisions log 2026-10-21).
-allow-git = ["https://github.com/MinecraftIndustrialComplex/mic-viewer.git"]
+allow-git = []

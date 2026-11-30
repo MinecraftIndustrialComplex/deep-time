@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 //! Events of finite extent: Deep Time's addition to the port, not part of Noddy.
 //!
 //! Noddy models a cube a few kilometres across, so its folds are endless trains and its planar

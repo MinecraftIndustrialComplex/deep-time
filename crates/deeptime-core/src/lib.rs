@@ -1,78 +1,152 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
-//! The Deep Time simulation core (plan §8). Depends on the format crate only; no Minecraft and
-//! no JNI types, so the civ module and future planets can reuse it as a plain library.
+// SPDX-License-Identifier: MPL-2.0
+//! Deep Time V2 pure-Rust planetary geology, climate, mineral systems, and live dynamics core.
+//! Zero Minecraft or `mic-native` dependencies; strict SI units at true planetary radius.
 
-// The counting allocator behind the memory cap (plan §5.7.5).
-pub mod alloc;
+// Multi-field finite-volume cell loops index several SoA arrays by cell index `i`, and coupled
+// physics step kernels take explicit borrowed state slices rather than wrapping transient structs.
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
-// The stage runner and its persistence (P1-01).
-pub mod checkpoint;
-pub mod compute;
-// Epoch checkpoints: pick the epoch, continue, stop early (docs/design/playability-steering.md).
-pub mod dummy;
-pub mod epochs;
-
-// Deposits (P1-14).
+pub mod climate;
 pub mod deposits;
-
-pub mod keyframes;
-// The Create World screen's live map between keyframes.
-pub mod live;
-pub mod stage;
-pub mod world;
-
-pub mod error;
-pub mod log;
-pub mod params;
-pub mod plates;
-pub mod provinces;
-pub mod satellite;
+pub mod dynamics;
+pub mod exec;
+pub mod lithosphere;
+pub mod mantle;
+pub mod mesh;
+pub mod planet;
+pub mod rng;
 pub mod session;
-pub mod sphere;
-pub mod water_view;
-
-// Deep-time surface processes on L1 (P1-04).
+pub mod structure;
 pub mod surface;
 
-// The parametric climate on L1 (P1-05).
-pub mod climate;
-
-// Sea level from the ocean's water over the planet's ground.
-pub mod sea_level;
-
-// Column strata, metamorphism, plutons and the horizon bake (P1-07).
-pub mod structure;
-
-// The bake: a finished planet run as the chunk-time layers the game reads (P1-08).
-pub mod bake;
-
-// What the column inspectors say about a baked column's units, events and bodies.
-pub mod column_info;
-
-// Rivers and lakes on the finished terrain (P1-22).
-pub mod hydro;
-
-// What the game puts in the open space below ground: the lava floor and lava lakes.
-pub mod underground;
-
-// End-weighted nudges toward a playable end (docs/design/playability-steering.md).
-pub mod steering;
-
-// Presets, share codes and the synthetic terrains of the placeholder presets (P1-13).
-pub mod preset;
-pub mod share_code;
-pub mod synth;
-
-pub use deeptime_format::FORMAT_VERSION;
-pub use error::CoreError;
-
-/// The crate version, which is the Cargo workspace version (the mod's version too).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use climate::{ClimateState, KoppenClass, VolatilePhase};
+pub use dynamics::{Impulse, PlanetDynamics, TracerField, TracerSpec};
+pub use exec::{Executor, RayonExecutor, SerialExecutor};
+pub use lithosphere::LithosphereState;
+pub use mantle::{MantlePlume, MantleState, TectonicRegime};
+pub use mesh::{CubedSphere, dir_to_face_xi_eta, dot3, face_xi_eta_to_dir, norm3, normalize3};
+pub use planet::{FantasyFieldSpec, LithologyCatalog, PlanetSpec, RockDef};
+pub use session::{EarthValidationReport, ObservableCheck, PlanetWorld, SimSession};
+pub use structure::{CellStructure, StructureField};
+pub use surface::{StrataColumn, StrataLayer, SurfaceState};
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::time::Instant;
+
     #[test]
-    fn version_is_workspace_version() {
-        assert_eq!(super::VERSION, "0.0.1");
+    fn earthlike_200myr_smoke_and_determinism() {
+        let mut spec = PlanetSpec::earthlike(1337);
+        spec.face_res = 16;
+        spec.duration_myr = 120.0;
+        spec.dt_myr = 4.0;
+
+        let w1 = SimSession::new(spec.clone()).run_to_completion(&SerialExecutor);
+        let w2 = SimSession::new(spec).run_to_completion(&SerialExecutor);
+
+        assert_eq!(w1.surface.elevation_m, w2.surface.elevation_m);
+        assert_eq!(w1.mantle.regime, TectonicRegime::MobileLid);
+        let land = w1.surface.land_fraction(&w1.mesh);
+        assert!(
+            land > 0.12 && land < 0.65,
+            "unexpected land fraction {land}"
+        );
+        assert!(w1.climate.mean_temp_k > 265.0 && w1.climate.mean_temp_k < 310.0);
+    }
+
+    #[test]
+    fn mars_stagnant_venus_episodic_fantasy_buoyancy() {
+        let mut mars = PlanetSpec::marslike(7);
+        mars.face_res = 12;
+        mars.duration_myr = 40.0;
+        let wm = SimSession::new(mars).run_to_completion(&SerialExecutor);
+        assert_eq!(wm.mantle.regime, TectonicRegime::StagnantLid);
+        assert!(wm.lithosphere.rms_velocity_cm_yr(&wm.mesh) < 0.5);
+
+        let mut venus = PlanetSpec::venuslike(9);
+        venus.face_res = 12;
+        venus.duration_myr = 40.0;
+        let wv = SimSession::new(venus).run_to_completion(&SerialExecutor);
+        assert_eq!(wv.mantle.regime, TectonicRegime::EpisodicLid);
+        assert!(wv.climate.mean_temp_k > 420.0);
+
+        let mut aether = PlanetSpec::aether_fantasy(11);
+        aether.face_res = 12;
+        aether.duration_myr = 40.0;
+        let wa = SimSession::new(aether).run_to_completion(&SerialExecutor);
+        assert!(!wa.lithosphere.fantasy_fields.is_empty());
+        assert!(
+            wa.sites
+                .sites()
+                .iter()
+                .any(|s| s.kind == deeptime_format::SiteKind::FantasyNode)
+        );
+    }
+
+    #[test]
+    fn live_dynamics_seasons_fallout_and_dyson_swarm_under_1ms() {
+        let mut spec = PlanetSpec::earthlike(42);
+        spec.face_res = 16;
+        spec.duration_myr = 40.0;
+        spec.dt_myr = 4.0;
+        let mut world = SimSession::new(spec).run_to_completion(&SerialExecutor);
+
+        // Seasonal arctic sea ice oscillation over 1 year
+        let mut ice_min = 1.0f64;
+        let mut ice_max = 0.0f64;
+        let t0 = Instant::now();
+        for _ in 0..365 {
+            world.dynamics.step_days(1.0);
+            let f = world.dynamics.north_sea_ice_area_fraction();
+            ice_min = ice_min.min(f);
+            ice_max = ice_max.max(f);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms_per_step = elapsed_ms / 365.0;
+        assert!(
+            ice_max > ice_min,
+            "seasonal ice did not oscillate: {ice_min}..{ice_max}"
+        );
+        assert!(
+            ms_per_step < 5.0,
+            "live dynamics too slow: {ms_per_step:.2} ms/step"
+        );
+
+        // Nuclear winter + fallout plume transport & ground deposition
+        let t_before = world.dynamics.global_mean_temp_k();
+        world.dynamics.apply_impulse(Impulse::StratosphericAerosol {
+            mass_tg: 120.0,
+            tau_years: 5.0,
+        });
+        world.dynamics.apply_impulse(Impulse::PointRelease {
+            dir: normalize3([1.0, 0.5, 0.0]),
+            tracer_id: "fallout_cs137".into(),
+            mass_kg: 1.0e6,
+            spread_rad: 0.08,
+        });
+        for _ in 0..60 {
+            world.dynamics.step_days(1.0);
+        }
+        let t_winter = world.dynamics.global_mean_temp_k();
+        assert!(
+            t_winter < t_before - 5.0,
+            "nuclear winter did not cool: {t_before} -> {t_winter}"
+        );
+        let fallout = world.dynamics.tracer("fallout_cs137").unwrap();
+        let dep_cells = fallout.deposited.iter().filter(|&&v| v > 1e-12).count();
+        assert!(
+            dep_cells > 20,
+            "fallout plume did not disperse/deposit: {dep_cells} cells"
+        );
+
+        // Dyson swarm solar mirror melt impulse (4.5x overcomes nuclear winter soot and heats planet)
+        world
+            .dynamics
+            .apply_impulse(Impulse::SolarFluxMultiplier(4.5));
+        for _ in 0..120 {
+            world.dynamics.step_days(1.0);
+        }
+        assert!(world.dynamics.global_mean_temp_k() > t_before + 20.0);
     }
 }

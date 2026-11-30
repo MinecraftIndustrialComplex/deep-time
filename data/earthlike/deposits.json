@@ -1,0 +1,2557 @@
+{
+  "schema_version": 2,
+  "preset": "earthlike",
+  "deposits": [
+    {
+      "id": "deeptime:bif_fe",
+      "family": "sedimentary_chemical",
+      "site_kind": "deposit",
+      "description": "Banded iron formation (Superior and Algoma types): chert\u2013iron-oxide sheets of the 2.6\u20131.85 Ga acme, inherited in cratonic basement when the timeline starts after it.",
+      "products": [
+        {
+          "material": "c:iron",
+          "grade_key": "fe_pct",
+          "role": "primary"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "any_of": [
+              {
+                "field": "deeptime:inherited_bif",
+                "curve": [
+                  [
+                    0.1,
+                    0
+                  ],
+                  [
+                    0.5,
+                    1
+                  ]
+                ],
+                "note": "inherited Paleoproterozoic BIF in the basement (plan \u00a78.6)"
+              },
+              {
+                "field": "deeptime:clock/bif_acme",
+                "curve": [
+                  [
+                    0,
+                    0
+                  ],
+                  [
+                    1,
+                    1
+                  ]
+                ],
+                "note": "the 2.6\u20131.85 Ga acme (Bekker et al. 2010)"
+              }
+            ]
+          }
+        ],
+        "trap": [
+          {
+            "any_of": [
+              {
+                "field": "deeptime:inherited_bif",
+                "curve": [
+                  [
+                    0.1,
+                    0
+                  ],
+                  [
+                    0.5,
+                    1
+                  ]
+                ]
+              },
+              {
+                "field": "deeptime:shelf",
+                "curve": [
+                  [
+                    0.1,
+                    0
+                  ],
+                  [
+                    0.5,
+                    1
+                  ]
+                ],
+                "note": "Superior-type BIF on passive-margin shelves (Bekker et al. 2010)"
+              }
+            ]
+          }
+        ]
+      },
+      "clock_gates": [],
+      "integration_myr": 10,
+      "formation_time": "cause",
+      "hosts": {
+        "any_of": [
+          "banded_iron_formation",
+          "ironstone"
+        ],
+        "host_bias": {
+          "banded_iron_formation": 2.0
+        }
+      },
+      "causes": {
+        "source": [
+          "deeptime:marine_transgression"
+        ],
+        "trap": [
+          "deeptime:marine_transgression"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "bif_fe",
+        "tonnage_mt": {
+          "p90": 11,
+          "p50": 170,
+          "p10": 2400
+        },
+        "grades": {
+          "fe_pct": {
+            "p90": 30,
+            "p50": 53,
+            "p10": 66,
+            "presence": 1.0
+          }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 3.6,
+        "density_per_1e5km2": {
+          "p90": 1,
+          "p50": 4,
+          "p10": 12
+        },
+        "min_separation_m": 5000,
+        "tract_threshold": 0.25,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 60,
+          "cluster_radius_km": 20
+        }
+      },
+      "geometry": {
+        "shape": "sheet",
+        "aspect": [
+          1.0,
+          0.05,
+          2.5
+        ],
+        "dip_deg": [
+          5,
+          40
+        ],
+        "rock_class": "banded_iron_formation",
+        "zoning": [
+          {
+            "zone": "ore",
+            "d": [
+              0.0,
+              0.8
+            ],
+            "material": "c:iron",
+            "grade_mult": 1.0,
+            "density": 0.6,
+            "raw_share": 0.04
+          },
+          {
+            "zone": "margin",
+            "d": [
+              0.8,
+              1.0
+            ],
+            "material": "c:iron",
+            "grade_mult": 0.8,
+            "density": 0.25
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 1200,
+        "vertical_extent_m": 50,
+        "erosion_behavior": "truncate",
+        "resistates": []
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 6.0,
+        "size_mult_v": 7.0,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "RICHNESS (owner, decisions log 2026-10-02, \"Rich Deposits, Thinner Scatter, Also make deposits use some of the vanilla ore vein features\"): the zone densities were raised and the richest zone carries raw-ore blocks (raw_share: that share of its ore blocks is the raw-ore block, as vanilla's ore veins carry 2 %); game-choice, ledger ORE-266; the richness settings scale both in the world (ORE-262). Measured in docs/science/deposits.md. Inherited BIF lies only in iron-formation basins dealt over a share of the stable interiors (deposits.inherited_bif_share 0.014, basins of about 100,000 km2: ORE-261, ORE-263, ORE-264).",
+        "Sizing: USGS Bulletin 1693 (Cox & Singer eds. 1986) model 34a, Superior Fe, n = 66: tonnage 11 / 170 / 2400 Mt (Fig. 172, p. 229) and Fe 30 / 53 / 66 % (Fig. 173, p. 230), figure intercepts. The model covers Algoma-type too (model 28b, p. 198: its grade\u2013tonnage model 'is included under Superior Fe'). The 53 % Fe median is well above primary iron formation (typically 30\u201335 % Fe, OFR 95-831), so the model probably includes enriched ores. See crates/deeptime-core/data/usgs/bif_fe.json.",
+        "PLACEHOLDERS (not found in any USGS source): ore_density_t_m3 3.6 (hematite\u2013magnetite\u2013quartz rock), density_per_1e5km2 1 / 4 / 12, min_separation_m 5000, formation_depth_m 1200 (for an inherited sheet: its depth at the timeline's start, which slow cratonic erosion then brings towards the surface).",
+        "formation_time cause: an inherited deposit takes the time of its causing event (the BIF shelf sea), not a frame of the timeline.",
+        "Design values: the curves, clustering, zoning, aspect and dip (folded iron formation), size multipliers.",
+        "Create stones (decisions file): banded_iron_formation (crimsite \u2192 iron) is the preferred host at 2.0 and the sheet's own rock class.",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 4.0 -> 7.0), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger ORE-055."
+      ]
+    },
+    {
+      "id": "deeptime:coal_seam",
+      "family": "fuel",
+      "site_kind": "deposit",
+      "description": "Coal seam fields: one deposit is one minable seam field, tens of km across (300-6,000 km2: a Jharia, Gillette or Witbank-sized field; not a mine block, not a whole basin) holding a stack of seams; fields adjoin in a basin. Peat mires preserved where accommodation kept pace with peat production, after land plants; rank from burial heating.",
+      "products": [
+        {
+          "material": "c:coal",
+          "grade_key": null,
+          "role": "primary"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:coal_facies",
+            "curve": [
+              [
+                0.05,
+                0
+              ],
+              [
+                0.4,
+                1
+              ]
+            ],
+            "note": "peat-mire facies from the strata log (Bohacs & Suter 1997)"
+          }
+        ],
+        "driver": [
+          {
+            "field": "deeptime:deposition_rate_m_myr",
+            "curve": [
+              [
+                5,
+                0
+              ],
+              [
+                40,
+                1
+              ],
+              [
+                300,
+                0.4
+              ]
+            ],
+            "note": "accommodation roughly matching peat production; excess drowns mires (Bohacs & Suter 1997); numbers are design"
+          }
+        ]
+      },
+      "clock_gates": [
+        "deeptime:clock/land_plants"
+      ],
+      "integration_myr": 10,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "coal",
+          "sandstone",
+          "mudstone",
+          "shale"
+        ],
+        "host_bias": {}
+      },
+      "causes": {
+        "source": [
+          "deeptime:basin_subsidence"
+        ],
+        "driver": [
+          "deeptime:basin_subsidence",
+          "deeptime:orogeny_phase"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "coal",
+        "tonnage_mt": {
+          "p90": 3870,
+          "p50": 23000,
+          "p10": 193000
+        },
+        "grades": {},
+        "correlations": [],
+        "ore_density_t_m3": 1.32,
+        "density_per_1e5km2": {
+          "p90": 4,
+          "p50": 14,
+          "p10": 40
+        },
+        "density_basis": "estimate",
+        "min_separation_m": 0,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "adjoining"
+        }
+      },
+      "geometry": {
+        "shape": "seam",
+        "aspect": [
+          1.0,
+          0.000515,
+          1.5
+        ],
+        "dip_deg": [
+          0,
+          8
+        ],
+        "rock_class": "coal",
+        "zoning": [
+          {
+            "zone": "seam",
+            "d": [
+              0.0,
+              1.0
+            ],
+            "material": "c:coal",
+            "grade_mult": 1.0,
+            "density": 0.6
+          }
+        ],
+        "extra_bodies": [],
+        "children": [],
+        "stack": {
+          "seam_spacing_m": 25,
+          "min_seams": 1,
+          "max_seams": 40,
+          "min_seam_m": 0.7,
+          "share_sigma": 0.7,
+          "gap_sigma": 0.6,
+          "spacing_mult_v": 10.5
+        }
+      },
+      "preservation": {
+        "formation_depth_m": 800,
+        "vertical_extent_m": 2,
+        "erosion_behavior": "truncate",
+        "assessment_depth_m": 1800,
+        "resistates": []
+      },
+      "coal": {
+        "temperature_field": "deeptime:burial_temp_c",
+        "rank_tti": [
+          [
+            "lignite",
+            3
+          ],
+          [
+            "subbituminous",
+            10
+          ],
+          [
+            "high_volatile_bituminous",
+            75
+          ],
+          [
+            "low_volatile_bituminous",
+            500
+          ],
+          [
+            "anthracite",
+            1000000000
+          ]
+        ]
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 1.0,
+        "size_mult_v": 35.0,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "DEFINITION (Ben, decisions log 2026-09-29, \"OK; define coal as seams\"): one deposit is ONE MINABLE SEAM FIELD, a contiguous area of coal-bearing strata with minable seams, tens of km across: field area 300 / 1,000 / 6,000 km2 (P90 / P50 / P10; about 20-90 km across; the P10 was 3,000 km2 until Ben's answer of 2026-10-02, \"Apply all\": several real named fields are larger, Gillette 4,150, Witbank 5,680, Highveld 7,000 km2). Comparable named units (stage 2 WP-9/10, 2026-10-02, read in the sources): the Gillette coalfield study area 4,152 km2 (1,026,000 acres; resource area 3,610 km2; USGS PP 1625-A chap. PG); a Pennsylvania anthracite field (four fields in 484 mi2 = 1,254 km2, mean 313 km2; Averitt 1975); South Africa's 19 coalfields over about 97,000 km2 (mean 5,100 km2; Witbank 5,680, Highveld 7,000, Waterberg 3,600, South Rand 600; Hancox & Gotz 2014); India's ~150 coalfields and lignite occurrences over 34,700 km2 (mean ~230 km2; USGS OFR 2011-1296). Named fields therefore run from a few hundred km2 (Gondwana, anthracite) to several thousand (South Africa, Powder River); the P10 3,000 km2 lies below the larger ones. Not a mine-sized measured block (Circular 891: measured radius 0.4 km, indicated 1.2 km) and not a whole basin or coal province (Circular 891 glossary, printed p. 8: a coal FIELD is 'a discrete area underlain by strata containing one or more coal beds'; a region holds fields, a province holds regions). ESTIMATE, not a USGS figure: no source counts minable seam fields with a common rule.",
+        "DENSITY 4 / 14 / 40 per 100,000 km2 of permissive coal-bearing tract (P90 / P50 / P10; density_basis 'estimate', so the survivor formula uses the P50, 14). Derivation redone from the sources in stage 2 (WP-9/10, 2026-10-02; first written 2026-09-29), density = named fields / coal-bearing area x 1e5, each count the naming of one survey: Powder River, 12 coal fields named in USGS PP 1625-A chaps. PS and PN (text and reference titles) over the Fort Union Formation's 22,000 mi2 = 56,980 km2 (formation extent; the Wyodak-Anderson resource area is 21,911 km2): 21.1 (the 2026-09-29 count of 6-9 gave 10.5-15.8). Sydney Basin onshore, five coalfields named by the Coalfield Geology Council of NSW over about 36,000 km2 (Bioregional Assessments context statement 1.1; the basin, so non-coal strata included): 13.9. Appalachian basin, 23 coal fields named in USGS PP 1708 chap. D.1 over about 173,500 km2 (the sum of the states' coal-bearing areas in Averitt 1975 Table 1, eastern Kentucky estimated): 13.3. South Africa, 19 coalfields over their own 97,000 km2: 19.6 (fields tile that area, so an upper case). Illinois Basin, coal-bearing rocks 36,800 mi2 in Illinois, 6,500 in Indiana and 6,400 in western Kentucky = 49,700 mi2 = 128,723 km2 (Hatch & Affolter 2002, PP 1625-D, p. A1; the 36,800 mi2 used on 2026-09-29 is Illinois alone), which USGS treats as one region and the state surveys as two named fields and Indiana's part: 2.3. India, ~150 entries over 3.29 million km2 of land: 4.6, a floor (land is not a tract). The median of the five basins with a coal-bearing denominator (2.3, 13.3, 13.9, 19.6, 21.1) is 13.9: the P50 14 stands. The P90 4 and P10 40 are judgement (Illinois and India below 5; the Powder River count over its 21,911 km2 resource area gives 55); the engine does not use them. Upper Silesia's 'three coal areas' (2026-09-29) is in no source read: the basin is 5,600 km2 with 120 documented deposits over 3,295 km2 (Smolinski et al. 2014), a mine-scale unit. Geometric check, 1e5 x f / A with f the share of the tract the fields cover and A the mean field area: the coded area distribution has a mean of about 1,500 km2, so P50 14 is f about 0.21. Not found in any source read: Bowen Basin coalfield counts (Geoscience Australia gives the basin as about 160,000 km2, half under the Surat Basin), Chinese and European coalfield counts.",
+        "SOURCES (read in stage 2, WP-9/10, 2026-10-02): USGS Circular 891 (Wood et al. 1983) glossary (printed p. 8), Table 2 and Table 3 (printed p. 24); Averitt 1975, USGS Bulletin 1412 (coal-bearing rocks 458,600 mi2 = 13 % of the US, Table 1 by state; Mammoth zone 3,300 mi2 originally, 484 mi2 in four anthracite fields); USGS PP 1625-A chap. PG (Gillette coalfield, 1,026,000 acres), chap. PS (Flores & Bader; Fort Union 22,000 mi2) and chap. PN (Wyodak-Anderson, 5,414,000 acres); USGS PP 1625-D (Hatch & Affolter 2002; Illinois Basin coal-bearing areas by state); USGS PP 1708 chap. D.1 (Appalachian coal fields); USGS OFR 2011-1296 (Trippi & Tewalt 2011; Table 1 names India's coalfields, no per-field areas; 34.7 thousand km2 of coalfield, CFRI 1993); Bioregional Assessments Programme, Sydney Basin context statement (36,000 km2 onshore, five coalfields); Jeffrey 2005, SAIMM J. 105(2) (19 coalfields, Table I seams); Hancox & Gotz 2014, Int. J. Coal Geol. 132 (coalfield areas); Smolinski et al. 2014 (Upper Silesia). The per-field areas of Jharia, Raniganj, North Karanpura and Singrauli quoted on 2026-09-29 came from Wikipedia and are not in OFR 2011-1296; they are no longer used.",
+        "TONNAGE 3,870 / 23,000 / 193,000 Mt (P90 / P50 / P10; 3,800 / 19,800 / 115,000 with the old P10 area of 3,000 km2) = field area x CUMULATIVE minable seam thickness x 1.32 t/m3 (rebased 2026-09-29 when a field became a stack of seams). Area 300 / 1,000 / 6,000 km2; cumulative thickness (the sum of a field's seams, not one bed) 5 / 14 / 60 m, a judgement from the coalfields the stacking research tabulated (cumulative coal, m: Illinois Basin 4.6-14, Appalachian Allegheny Group 6-12, Highveld 6-19, Illawarra 12-20, Witbank 8-32, Powder River net 30-46 in one merged zone, Jharia ~100, Upper Silesia paralic ~137; checked in stage 2: Witbank 7.5-32 and Highveld 3.5-18 (sums of SAIMM Table I seam ranges), Illawarra 11-22 (Bulli, Wongawilli, Balgownie and Tongarra averages, Bioregional Assessments), Powder River mean net coal 17.5-21.2 m over the resource areas (the 30-46 m is the 100-150 ft class of Table PG-2), Upper Silesia ~137 m is all 110 paralic seams of 1-1.5 m, not a minable sum (Smolinski et al. 2014); the Illinois, Allegheny and Jharia sums are not stated in any source read; USGS PP 1625-D, PP 1625-A chap. PS, PP 1708-D1, SAIMM J. 105(2) Table I, Bioregional Assessments, NMET Jharia proposal; several are the research's own arithmetic, see the STATUS entry), the two treated as independent split lognormals and combined by simulation (P10 / P50 / P90 of the product 3,813 / 19,774 / 114,611 Mt). About 19.8 Mt per km2 at the median (19,800 Mt over 1,000 km2; the '15' written on 2026-09-29 was the median thickness in metres); Earth: the Powder River's Wyodak-Anderson about 23 Mt per km2 (550,000 million short tons over 21,911 km2, PP 1625-A chap. PN), Illinois about 1.4-1.9 (a basin-wide average). An ESTIMATE, not a USGS distribution. Was 540 / 2,500 / 10,000 Mt with ONE bed's thickness (Circular 891's classes 0.71 / 2.13 / 4.27 m), which a stack of seams outgrows. COE's vein amount follows the site's tonnage QUANTILE in this distribution, so rebasing it does not change amounts.",
+        "GEOMETRY: aspect (1, 5.15e-4, 1.5): the field is a cylinder with x : z = 1 : 1.5 whose thickness 2b is the cumulative seam thickness, so at 19,800 Mt the semi-axes are 14.6 km x 7.5 m x 21.9 km, a 1,000 km2 field with 15 m of coal (29 x 44 km across; 49 x 73 blocks semi-axis at 300 m per block). The engine scales all three axes by the cube root of volume, so the tonnage P90 / P50 / P10 give 337 km2 x 8.7 m, 1,105 km2 x 15.8 m and 4,560 km2 x 32 m (before the 2026-10-02 P10 change: 3,230 km2 x 27 m at the P10). The drawn footprint's P10 (4,560 km2) stays below the sourced area P10 (6,000 km2) because the engine spreads a larger tonnage over thickness as well as area. size_mult_h 1: the body IS the field. size_mult_v 35 (20 at 20 m per block before 2026-10-03): a metre of coal is a block, so a seam is drawn 35 x its modelled thickness (a 2 m seam would otherwise be 0.06 blocks); the column inspectors say so beside every seam (game-choice, ledger DEP-127).",
+        "STACK (geometry.stack; Ben, decisions log 2026-09-29, adjoining + stacked): the field holds several parallel seams, written as one body per seam (role ore, consecutive ids, same footprint, yaw and dip), the field's tonnage split across them by thickness (share_sigma 0.7: seam thickness P10-P90 about a factor 7, the research's 0.8-6 m). Count n = round(S / 25 m) clamped to 1-40 and to cumulative thickness / 0.7 m (Circular 891: 28 in, the bituminous reserve-base minimum; no thinner seam is minable), where S is the coal measures the recorded history laid down under the site while its cell was coal-forming: sum over frames of F x deposition x dt, F the cell's favourability (deposition_rate_m_myr and coal_facies are the history's own fields). 25 m of measures per seam and 40 seams at most from the tabulated coalfields (measures per seam: Appalachian Allegheny ~15, Illinois ~11-29, Ruhr 12 for all coals and ~60 for the economic ones, Upper Silesia ~35, Jharia ~19, Highveld 16-60, Illawarra ~27; mineable seams per section: Illinois 40+ named and 20 of minable thickness (Averitt 1975 p. 8; the '75 named' of 2026-09-29 is in no source read), Llewellyn up to 40, Donets 30-40 workable, Highveld 5, Sydney 4 principal units; Heckel 1986 and Rasbury et al. 1998 cyclothems of 160,000-400,000 yr, about one minable seam per two to four cycles). Gaps between seams: gap_sigma 0.6 (a factor 5 P10-P90, the research's 12-60 m). spacing_mult_v 10.5 enlarges the gaps in blocks as size_mult_v does thickness (25 m is 0.71 blocks at 35 m per block, too tight to tell seams apart; now 7.5 blocks, as 6 gave at 20 m per block). The top seam lies half the measures above the ledger's centre depth; erosion drops seams above the ground from the top and clips the one crossing it; the site's tonnage is what is left.",
+        "ADJOINING (Ben, decisions log 2026-09-29): sizing.clustering model 'adjoining' and min_separation_m 0: fields fill a basin's minable area, touching but never overlapping in plan (each placed at random in the tract, largest first, where its ellipse crosses none already placed; the yaw is drawn at placement). The camp spacing and Gaussian clustering of the first version (100 / 40 km) are gone for coal.",
+        "Density of coal in the ground 1.32 t/m3 for bituminous coal: USGS Circular 891 (Wood et al. 1983), Table 2 p. 22 (1,800 short tons per acre-foot; anthracite 1.47, subbituminous 1.30, lignite 1.29 in data/usgs/coal.json).",
+        "PLACEHOLDERS that remain: formation_depth_m 800. The assessment depth is USGS Circular 891's: coal deeper than 6,000 ft (1,800 m) is excluded from resources (printed p. 24, Table 3 p. 24). Design values: the curves, dip, size_mult_v 35 (a metre of coal is a block at 35 m per block).",
+        "Rank from Lopatin TTI of the coal layer: TTI 75 <-> Ro ~ 1.1 % (Waples' correspondence as tabulated by the Kansas Geological Survey, non-USGS; the high-volatile bituminous limit). The lignite, subbituminous and low-volatile bounds are PLACEHOLDERS (no USGS table of reflectance by rank was found).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 20.0 -> 35.0; geometry.stack.spacing_mult_v 6 -> 10.5), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger DEP-127 and ORE-145."
+      ]
+    },
+    {
+      "id": "deeptime:impact_basin_u",
+      "family": "impact",
+      "site_kind": "deposit",
+      "description": "Crater-basin uranium: uranium carried by oxidised groundwater and fixed in the reduced, organic-rich sediments and breccias that fill an impact structure.",
+      "products": [
+        {
+          "material": "c:uranium",
+          "grade_key": "u_pct",
+          "role": "primary"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:crust_thickness_km",
+            "curve": [
+              [
+                15,
+                0
+              ],
+              [
+                30,
+                1
+              ]
+            ],
+            "note": "a uranium source in the target: felsic continental crust (upper crust about 2.7 ppm U, Rudnick & Gao 2003, from-memory; N-MORB about 0.07 ppm, Hofmann 1988, from-memory), so an impact into oceanic crust has none to leach; thresholds design (oceanic crust is about 7 km, continental about 35)"
+          }
+        ],
+        "driver": [
+          {
+            "field": "deeptime:deposition_rate_m_myr",
+            "curve": [
+              [
+                0,
+                0
+              ],
+              [
+                5,
+                1
+              ]
+            ],
+            "note": "the basin is filling with sediment (lake beds, reworked ejecta); design thresholds"
+          }
+        ],
+        "pathway": [
+          {
+            "field": "deeptime:reservoir_quality",
+            "curve": [
+              [
+                0,
+                0.3
+              ],
+              [
+                0.5,
+                1
+              ]
+            ],
+            "note": "the fluid: oxidised groundwater carries uranium (as uranyl) through porous beds and the fractured breccia (design)"
+          }
+        ],
+        "trap": [
+          {
+            "field": "deeptime:impact_basin",
+            "curve": [
+              [
+                0.5,
+                0
+              ],
+              [
+                1.0,
+                1
+              ]
+            ],
+            "note": "inside the rim of an impact structure at least 5 km across: a closed basin"
+          },
+          {
+            "field": "deeptime:source_rock_toc",
+            "curve": [
+              [
+                0,
+                0.3
+              ],
+              [
+                1,
+                1
+              ]
+            ],
+            "note": "the reductant that fixes the uranium: organic matter in the fill (uraninite precipitates where oxidised water meets reduced, organic-rich beds); 1 wt% TOC counts fully (design)"
+          }
+        ]
+      },
+      "clock_gates": [
+        "deeptime:clock/oxygenated_oceans"
+      ],
+      "integration_myr": 20,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "sandstone",
+          "conglomerate",
+          "mudstone",
+          "shale",
+          "black_shale",
+          "impact_breccia"
+        ],
+        "full_at": 0.05
+      },
+      "causes": {
+        "source": [
+          "deeptime:impact_crater"
+        ],
+        "driver": [
+          "deeptime:basin_subsidence"
+        ],
+        "trap": [
+          "deeptime:impact_crater"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse"
+        ]
+      },
+      "cause_radius_km": 150,
+      "sizing": {
+        "grade_tonnage": "impact_structures",
+        "tonnage_mt": {
+          "p90": 0.3,
+          "p50": 2.0,
+          "p10": 15.0
+        },
+        "grades": {
+          "u_pct": {
+            "p90": 0.05,
+            "p50": 0.1,
+            "p10": 0.3,
+            "presence": 1.0
+          }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 2.4,
+        "density_per_1e5km2": {
+          "p90": 1.5,
+          "p50": 4,
+          "p10": 10
+        },
+        "density_basis": "estimate",
+        "min_separation_m": 2000,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 15,
+          "cluster_radius_km": 5
+        }
+      },
+      "geometry": {
+        "shape": "lens",
+        "aspect": [
+          1.0,
+          0.05,
+          0.4
+        ],
+        "dip_deg": [
+          0,
+          10
+        ],
+        "zoning": [
+          {
+            "zone": "roll_front",
+            "d": [
+              0.0,
+              1.0
+            ],
+            "material": "c:uranium",
+            "grade_mult": 1.0,
+            "density": 0.2
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 100,
+        "vertical_extent_m": 20,
+        "erosion_behavior": "truncate",
+        "resistates": []
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 7.0,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "P2-08 (meteor impacts). Uranium in impact structures: the Cluff Lake deposits in the Carswell structure, Saskatchewan (39 km; unconformity-type ore brought up and reworked by the central uplift), and uranium in the crater-fill and breccias of other structures (Grieve & Masaitis 1994 (The economic potential of terrestrial impact craters, Int. Geol. Rev. 36(2):105-151); Grieve 2005, Geol. Soc. London Spec. Publ. 248:1-29). Uranium moves only in oxidised water, hence the clock.",
+        "PLACEHOLDERS (design values, no USGS grade-tonnage or deposit-density model exists for impact deposits; crates/deeptime-core/data/usgs/impact_structures.json): tonnage, grades, ore density, separation, clustering, geometry and the curves' thresholds.",
+        "DENSITY (2026-10-19, coordinator's call, ledger IMP-143): 1.5 / 4 / 10 per 100,000 km2 of permissive crater, from Earth's inventory: the confirmed structures cover about 136,000 km2 (the Wikipedia list of impact structures, from the Earth Impact Database: 199 structures, pi/4 D^2 summed; 134,649 km2 for the 105 at least 8 km across), and 10 of 208 craters host major mineral resources (James et al. 2022 / LPSC 2023; Grieve & Masaitis 1994: about a quarter of craters have economic resources, 12 % are exploited), so about 2 to 3 craters per metal type with about 3 deposits each: about 4 per 100,000 km2. The old 50 and 100 were placeholders some 10 to 25 times that.",
+        "PATHWAY (2026-10-19, ledger IMP-142): source, fluid and trap as in uranium deposit models (a uranium-bearing source, oxidised water to carry it, a reductant to fix it): the source is now felsic crust under the crater (before: the crater itself, which gave uranium to craters in oceanic crust), the fluid the porous fill, the trap the closed basin and its organic matter. Carswell (Cluff Lake) is the type example: basement uranium brought up by the central uplift.",
+        "Crater-basin oil is not a type of its own: the impact stage adds the closure of crater rims and central uplifts to deeptime:trap_structure, impact breccia is a reservoir rock, and deeptime:petroleum_trap names the impact among its trap causes.",
+        "minecraft.claims_scatter is false: impact deposits are too rare to be a world's only source of their products, so the game leaves the pack's own scatter of these materials in place (a material another type claims, such as copper, zinc or gold, stays claimed).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 4.0 -> 7.0), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger IMP-123."
+      ]
+    },
+    {
+      "id": "deeptime:impact_diamond",
+      "family": "impact",
+      "site_kind": "deposit",
+      "description": "Impact diamonds: graphite or coal in the target turned to diamond by the shock wave and scattered through the crater's melt rock and suevite.",
+      "products": [
+        {
+          "material": "c:diamond",
+          "grade_key": "dia_gpt",
+          "role": "primary"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:impact_shock",
+            "curve": [
+              [
+                0.3,
+                0
+              ],
+              [
+                1.0,
+                1
+              ]
+            ],
+            "note": "shock pressures above ~35 GPa over a large volume of target: craters from about 30 km, full at 100 km (Popigai). Thresholds are design."
+          }
+        ],
+        "driver": [],
+        "pathway": [],
+        "trap": []
+      },
+      "clock_gates": [],
+      "integration_myr": 1,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "gneiss",
+          "schist",
+          "black_shale",
+          "coal"
+        ],
+        "full_at": 0.2
+      },
+      "causes": {
+        "source": [
+          "deeptime:impact_crater"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse",
+          "deeptime:orogeny_phase"
+        ]
+      },
+      "cause_radius_km": 200,
+      "sizing": {
+        "grade_tonnage": "impact_structures",
+        "tonnage_mt": {
+          "p90": 20,
+          "p50": 100,
+          "p10": 600
+        },
+        "grades": {
+          "dia_gpt": {
+            "p90": 0.4,
+            "p50": 2.0,
+            "p10": 6.0,
+            "presence": 1.0
+          }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 2.5,
+        "density_per_1e5km2": {
+          "p90": 1,
+          "p50": 3,
+          "p10": 8
+        },
+        "density_basis": "estimate",
+        "min_separation_m": 5000,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 30,
+          "cluster_radius_km": 10
+        }
+      },
+      "geometry": {
+        "shape": "blanket",
+        "aspect": [
+          1.0,
+          0.05,
+          1.0
+        ],
+        "dip_deg": [
+          0,
+          0
+        ],
+        "rock_class": "impact_melt",
+        "zoning": [
+          {
+            "zone": "diamondiferous_melt_rock",
+            "d": [
+              0.0,
+              1.0
+            ],
+            "material": "c:diamond",
+            "grade_mult": 1.0,
+            "density": 0.04
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 100,
+        "vertical_extent_m": 100,
+        "erosion_behavior": "truncate",
+        "resistates": [
+          "c:diamond"
+        ]
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 6.0,
+        "size_mult_v": 7.0,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "P2-08 (meteor impacts). Popigai (100 km, 36 Myr; graphite-bearing gneiss) holds impact diamonds through its tagamite (melt rock) and suevite at grades of a few to some tens of carats per tonne (1 carat = 0.2 g, so 10 ct/t = 2 g/t), and the Ries, Kara and Puchezh-Katunki structures smaller amounts (Masaitis 1998, Meteoritics & Planet. Sci. 33:349-359; Grieve & Masaitis 1994 (The economic potential of terrestrial impact craters, Int. Geol. Rev. 36(2):105-151)).",
+        "PLACEHOLDERS (design values, no USGS grade-tonnage or deposit-density model exists for impact deposits; crates/deeptime-core/data/usgs/impact_structures.json): tonnage, grades, ore density, separation, clustering, geometry and the curves' thresholds.",
+        "DENSITY (2026-10-19, coordinator's call, ledger IMP-143): 1 / 3 / 8 per 100,000 km2 of permissive crater, from Earth's inventory: about 3 impact-diamond deposits of note (Popigai's two fields and Kara; from-memory) over about 128,000 km2 of confirmed structures at least 20 km across (51 structures, pi/4 D^2 summed from the Wikipedia list of impact structures, after the Earth Impact Database), about 2.3 per 100,000 km2. The old 20 was a placeholder.",
+        "The host condition is the carbon in the target: graphitic gneiss and schist, black shale or coal in the top of the column when the crater forms. The ore body's host becomes impact melt rock.",
+        "minecraft.claims_scatter is false: impact deposits are too rare to be a world's only source of their products, so the game leaves the pack's own scatter of these materials in place (a material another type claims, such as copper, zinc or gold, stays claimed).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 4.0 -> 7.0), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger IMP-118."
+      ]
+    },
+    {
+      "id": "deeptime:impact_hydrothermal_cu_zn_au",
+      "family": "impact",
+      "site_kind": "deposit",
+      "description": "Impact-hydrothermal copper-zinc-gold: sulphide lenses and veins left in a crater's breccia and melt rock by the hot water the melt sheet and the central uplift kept circulating after the impact.",
+      "products": [
+        {
+          "material": "c:zinc",
+          "grade_key": "zn_pct",
+          "role": "primary"
+        },
+        {
+          "material": "c:copper",
+          "grade_key": "cu_pct",
+          "role": "coproduct"
+        },
+        {
+          "material": "c:gold",
+          "grade_key": "au_gpt",
+          "role": "byproduct"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:impact_melt_m",
+            "curve": [
+              [
+                10,
+                0
+              ],
+              [
+                200,
+                1
+              ]
+            ],
+            "note": "the metal and heat source: the melt sheet, whose heat drives the system and whose rock and the target under it are leached of base metals (Ames, Watkinson & Parrish 1998: the Onaping Formation's Zn-Cu-Pb above the Sudbury melt sheet); thresholds design (a few tens of metres of melt in an 8 km crater, hundreds in a 20 to 30 km one)"
+          }
+        ],
+        "driver": [
+          {
+            "field": "deeptime:impact_hydrothermal",
+            "curve": [
+              [
+                0.1,
+                0
+              ],
+              [
+                0.6,
+                1
+              ]
+            ],
+            "note": "the fluid: the hydrothermal system of the melt and the uplift lasts 10^4-10^6 yr and grows with the crater (Abramov & Kring 2004; Osinski et al. 2013). Thresholds are design: craters from about 8 km, full at about 25 km."
+          }
+        ],
+        "pathway": [],
+        "trap": [
+          {
+            "field": "deeptime:trap_structure",
+            "curve": [
+              [
+                0,
+                0.3
+              ],
+              [
+                0.5,
+                1
+              ]
+            ],
+            "note": "the trap: the fractured central uplift and the rim's closure, where the impact stage adds structural closure (design)"
+          }
+        ]
+      },
+      "clock_gates": [],
+      "integration_myr": 1,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "impact_breccia",
+          "impact_melt"
+        ],
+        "full_at": 0.02
+      },
+      "causes": {
+        "source": [
+          "deeptime:impact_crater"
+        ],
+        "driver": [
+          "deeptime:impact_crater"
+        ],
+        "trap": [
+          "deeptime:impact_crater"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse",
+          "deeptime:orogeny_phase"
+        ]
+      },
+      "cause_radius_km": 150,
+      "sizing": {
+        "grade_tonnage": "impact_structures",
+        "tonnage_mt": {
+          "p90": 0.1,
+          "p50": 1.0,
+          "p10": 10.0
+        },
+        "grades": {
+          "zn_pct": {
+            "p90": 1.5,
+            "p50": 4.0,
+            "p10": 8.0,
+            "presence": 1.0
+          },
+          "cu_pct": {
+            "p90": 0.5,
+            "p50": 1.3,
+            "p10": 3.0,
+            "presence": 1.0
+          },
+          "au_gpt": {
+            "p90": 0.0,
+            "p50": 0.8,
+            "p10": 3.0,
+            "presence": 0.6
+          }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 3.2,
+        "density_per_1e5km2": {
+          "p90": 1.5,
+          "p50": 4,
+          "p10": 10
+        },
+        "density_basis": "estimate",
+        "min_separation_m": 1000,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 15,
+          "cluster_radius_km": 5
+        }
+      },
+      "geometry": {
+        "shape": "lens",
+        "aspect": [
+          1.0,
+          0.3,
+          0.6
+        ],
+        "dip_deg": [
+          0,
+          30
+        ],
+        "zoning": [
+          {
+            "zone": "core_cu",
+            "d": [
+              0.0,
+              0.5
+            ],
+            "material": "c:copper",
+            "grade_mult": 1.2,
+            "density": 0.25
+          },
+          {
+            "zone": "core_au",
+            "d": [
+              0.0,
+              0.5
+            ],
+            "material": "c:gold",
+            "grade_mult": 1.2,
+            "density": 0.03
+          },
+          {
+            "zone": "outer_zn",
+            "d": [
+              0.3,
+              1.0
+            ],
+            "material": "c:zinc",
+            "grade_mult": 1.1,
+            "density": 0.3
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 150,
+        "vertical_extent_m": 100,
+        "erosion_behavior": "truncate",
+        "resistates": [
+          "c:gold"
+        ]
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 7.0,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "P2-08 (meteor impacts). Examples: the Errington and Vermilion Zn-Cu-Pb deposits in the crater fill of the Sudbury structure (Ames, Watkinson & Parrish 1998, Geology 26:447-450), the sulphide and carbonate veins of Haughton and the Ries (Osinski et al. 2013, Icarus 224:347-363); Grieve & Masaitis 1994 (The economic potential of terrestrial impact craters, Int. Geol. Rev. 36(2):105-151).",
+        "PLACEHOLDERS (design values, no USGS grade-tonnage or deposit-density model exists for impact deposits; crates/deeptime-core/data/usgs/impact_structures.json): tonnage, grades, ore density, separation, clustering, geometry and the curves' thresholds.",
+        "DENSITY (2026-10-19, coordinator's call, ledger IMP-143): 1.5 / 4 / 10 per 100,000 km2 of permissive crater, from Earth's inventory: the confirmed structures cover about 136,000 km2 (the Wikipedia list of impact structures, from the Earth Impact Database: 199 structures, pi/4 D^2 summed; 134,649 km2 for the 105 at least 8 km across), and 10 of 208 craters host major mineral resources (James et al. 2022 / LPSC 2023; Grieve & Masaitis 1994: about a quarter of craters have economic resources, 12 % are exploited), so about 2 to 3 craters per metal type with about 3 deposits each: about 4 per 100,000 km2. The old 50 and 100 were placeholders some 10 to 25 times that.",
+        "PATHWAY (2026-10-19, ledger IMP-142): source, fluid and trap as for any hydrothermal deposit: the melt sheet as metal and heat source, the hydrothermal system as the fluid, the uplift and rim as the trap (before: the hydrothermal system alone, so every crater over 8 km was permissive whatever it held).",
+        "The hosts are the crater's own breccia and melt rock in the strata log, so the type forms in craters cut into the deep-time surface (at least two L1 cells across).",
+        "minecraft.claims_scatter is false: impact deposits are too rare to be a world's only source of their products, so the game leaves the pack's own scatter of these materials in place (a material another type claims, such as copper, zinc or gold, stays claimed).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 4.0 -> 7.0), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger IMP-115."
+      ]
+    },
+    {
+      "id": "deeptime:impact_ni_cu_pge",
+      "family": "impact",
+      "site_kind": "deposit",
+      "description": "Sudbury-type nickel-copper-platinum-group sulphides: immiscible sulphide liquid that settled to the base of a thick, slowly cooled impact melt sheet and into the embayments and dykes of the crater floor.",
+      "products": [
+        {
+          "material": "c:nickel",
+          "grade_key": "ni_pct",
+          "role": "primary"
+        },
+        {
+          "material": "c:copper",
+          "grade_key": "cu_pct",
+          "role": "coproduct"
+        },
+        {
+          "material": "c:platinum",
+          "grade_key": "pge_gpt",
+          "role": "byproduct"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:impact_melt_m",
+            "curve": [
+              [
+                500,
+                0
+              ],
+              [
+                1500,
+                1
+              ]
+            ],
+            "note": "a melt sheet thick enough to stay liquid, differentiate and drop its sulphide: Sudbury's was 2.5-3 km thick; the kilometre-thick sheets of Manicouagan and Morokweng made no ore (Grieve & Masaitis 1994; Naldrett 2004). Thresholds are design."
+          }
+        ],
+        "driver": [],
+        "pathway": [],
+        "trap": [
+          {
+            "field": "deeptime:crust_thickness_km",
+            "curve": [
+              [
+                10,
+                0.3
+              ],
+              [
+                30,
+                1
+              ]
+            ],
+            "note": "continental crust: its melt is siliceous and sulphur-bearing enough to reach sulphide saturation (Sudbury's melt is the bulk crust: Lightfoot 2016, Nickel Sulfide Ores and Impact Melts). Design shape."
+          }
+        ]
+      },
+      "clock_gates": [],
+      "integration_myr": 1,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "impact_melt",
+          "impact_breccia"
+        ],
+        "full_at": 0.1
+      },
+      "causes": {
+        "source": [
+          "deeptime:impact_crater"
+        ],
+        "trap": [
+          "deeptime:impact_crater"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse",
+          "deeptime:orogeny_phase"
+        ]
+      },
+      "cause_radius_km": 300,
+      "sizing": {
+        "grade_tonnage": "impact_structures",
+        "tonnage_mt": {
+          "p90": 5,
+          "p50": 30,
+          "p10": 200
+        },
+        "grades": {
+          "ni_pct": {
+            "p90": 0.8,
+            "p50": 1.2,
+            "p10": 2.0,
+            "presence": 1.0
+          },
+          "cu_pct": {
+            "p90": 0.6,
+            "p50": 1.1,
+            "p10": 2.5,
+            "presence": 1.0
+          },
+          "pge_gpt": {
+            "p90": 0.0,
+            "p50": 0.8,
+            "p10": 3.0,
+            "presence": 0.8
+          }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 3.5,
+        "density_per_1e5km2": {
+          "p90": 30,
+          "p50": 100,
+          "p10": 300
+        },
+        "density_basis": "estimate",
+        "min_separation_m": 2000,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 30,
+          "cluster_radius_km": 10
+        }
+      },
+      "geometry": {
+        "shape": "lens",
+        "aspect": [
+          1.0,
+          0.25,
+          0.6
+        ],
+        "dip_deg": [
+          20,
+          60
+        ],
+        "rock_class": "gabbro",
+        "zoning": [
+          {
+            "zone": "contact_ni",
+            "d": [
+              0.0,
+              0.7
+            ],
+            "material": "c:nickel",
+            "grade_mult": 1.2,
+            "density": 0.3
+          },
+          {
+            "zone": "footwall_cu",
+            "d": [
+              0.3,
+              1.0
+            ],
+            "material": "c:copper",
+            "grade_mult": 1.2,
+            "density": 0.25
+          },
+          {
+            "zone": "footwall_pge",
+            "d": [
+              0.6,
+              1.0
+            ],
+            "material": "c:platinum",
+            "grade_mult": 1.5,
+            "density": 0.03
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 800,
+        "vertical_extent_m": 200,
+        "erosion_behavior": "truncate",
+        "resistates": []
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 7.0,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "P2-08 (meteor impacts). The only known example is the Sudbury Igneous Complex (1.85 Gyr; a 200-250 km crater): about 1,650 Mt of ore at ~1.2 % Ni, ~1.1 % Cu and ~0.8 g/t Pt + Pd in some ninety deposits along the base of the melt sheet (contact and sublayer ores), in its footwall (Cu-PGE veins) and in the offset dykes (Naldrett 2004, Magmatic Sulfide Deposits; Lightfoot 2016; Grieve & Masaitis 1994 (The economic potential of terrestrial impact craters, Int. Geol. Rev. 36(2):105-151)).",
+        "PLACEHOLDERS (design values, no USGS grade-tonnage or deposit-density model exists for impact deposits; crates/deeptime-core/data/usgs/impact_structures.json): tonnage, grades, ore density, deposit density, separation, clustering, geometry and the curves' thresholds.",
+        "The ore body's host becomes gabbro (the norite sublayer). Nickel and platinum have no ore block in every pack: the ore-block resolver places nothing for a material the pack does not have.",
+        "Rarity is the point: on a 16,384-block planet at Earth's rate a crater large enough (about 110 km for a 500 m melt sheet, 210 km for full ore) forms about once in 500 Myr and must survive; impacts.flux raises the odds.",
+        "minecraft.claims_scatter is false: impact deposits are too rare to be a world's only source of their products, so the game leaves the pack's own scatter of these materials in place (a material another type claims, such as copper, zinc or gold, stays claimed).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 4.0 -> 7.0), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger IMP-110."
+      ]
+    },
+    {
+      "id": "deeptime:mvt_zn_pb",
+      "family": "basin_brine",
+      "site_kind": "deposit",
+      "description": "Mississippi Valley-type zinc-lead: replacement and open-space ore in platform carbonates, deposited by hot basinal brines that topography-driven flow from a rising orogen swept across a foreland basin into the carbonate platform at its margin.",
+      "products": [
+        {
+          "material": "c:zinc",
+          "grade_key": "zn_pct",
+          "role": "primary"
+        },
+        {
+          "material": "c:lead",
+          "grade_key": "pb_pct",
+          "role": "coproduct"
+        },
+        {
+          "material": "c:silver",
+          "grade_key": "ag_gpt",
+          "role": "byproduct"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:basin_brine",
+            "curve": [
+              [
+                0,
+                0
+              ],
+              [
+                0.035,
+                1
+              ]
+            ],
+            "note": "hot basinal brines (75\u2013200 \u00b0C, 10\u201330 wt% NaCl; Leach et al. 2005; Garven 1985) from a subsiding sedimentary basin anywhere within the flow reach, not at the site; the field is the share of hot basin within brine_flow_km (regional.rs); full at 0.035, about 40,000 km\u00b2 of hot basin spread within a 600 km reach (design)"
+          }
+        ],
+        "driver": [
+          {
+            "field": "deeptime:regional_head_drop_m_km",
+            "curve": [
+              [
+                0,
+                0
+              ],
+              [
+                1,
+                0.5
+              ],
+              [
+                3.3,
+                1
+              ]
+            ],
+            "note": "topography-driven flow from a rising orogen across the basin (Garven & Freeze 1984; Garven 1985; Bethke & Marshak 1990: 'topographic relief of the tectonic belt provided the dominant driving force'), during contraction (Leach et al. 2001); the field counts only ground rising now (regional.rs); full drive at 3.3 m/km, Garven & Freeze 1984's base case (a 1 km water-table drop over a 300 km basin)"
+          }
+        ],
+        "pathway": [
+          {
+            "field": "deeptime:fault_density",
+            "curve": [
+              [
+                0,
+                0.5
+              ],
+              [
+                0.4,
+                1
+              ]
+            ],
+            "note": "faults, arches and basement highs focus the discharge (Bradley & Leach 2003: flexure-induced faults; design thresholds)"
+          },
+          {
+            "field": "deeptime:crust_thickness_km",
+            "curve": [
+              [
+                20,
+                0
+              ],
+              [
+                30,
+                1
+              ]
+            ],
+            "note": "a platform on continental crust (Leach et al. 2010: platform carbonate sequences); design thresholds"
+          }
+        ],
+        "trap": [
+          {
+            "field": "deeptime:carbonate_platform",
+            "curve": [
+              [
+                0.02,
+                0
+              ],
+              [
+                0.2,
+                1
+              ]
+            ],
+            "note": "platform carbonates as aquifer and reactive host (Leach et al. 2010); a fifth of the column's top kilometre counts fully (design)"
+          }
+        ]
+      },
+      "clock_gates": [
+        "deeptime:clock/oxygenated_oceans"
+      ],
+      "integration_myr": 5,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "limestone",
+          "dolostone"
+        ],
+        "host_bias": {
+          "dolostone": 1.5
+        },
+        "full_at": 0.05,
+        "in_stratum": true
+      },
+      "causes": {
+        "source": [
+          "deeptime:basin_subsidence",
+          "deeptime:marine_transgression"
+        ],
+        "driver": [
+          "deeptime:orogeny_phase",
+          "deeptime:collision",
+          "deeptime:subduction_onset"
+        ],
+        "trap": [
+          "deeptime:marine_transgression"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "mvt_zn_pb",
+        "tonnage_mt": {
+          "p90": 0.93,
+          "p50": 10.0,
+          "p10": 86.0
+        },
+        "grades": {
+          "zn_pct": {
+            "p90": 1.7,
+            "p50": 5.1,
+            "p10": 12.0,
+            "presence": 0.9697
+          },
+          "pb_pct": {
+            "p90": 0.19,
+            "p50": 1.5,
+            "p10": 5.0,
+            "presence": 0.9167
+          },
+          "ag_gpt": {
+            "p90": 0.0,
+            "p50": 0.0,
+            "p10": 37.0,
+            "presence": 0.4394
+          }
+        },
+        "correlations": [
+          [
+            "tonnage_mt",
+            "zn_pct",
+            -0.3
+          ],
+          [
+            "zn_pct",
+            "pb_pct",
+            0.16
+          ],
+          [
+            "pb_pct",
+            "ag_gpt",
+            0.45
+          ]
+        ],
+        "ore_density_t_m3": 2.9,
+        "density_per_1e5km2": {
+          "p90": 1,
+          "p50": 5,
+          "p10": 20
+        },
+        "min_separation_m": 2000,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 30,
+          "cluster_radius_km": 10
+        }
+      },
+      "geometry": {
+        "shape": "lens",
+        "aspect": [
+          1.0,
+          0.1,
+          1.0
+        ],
+        "dip_deg": [
+          0,
+          5
+        ],
+        "zoning": [
+          {
+            "zone": "core_zn",
+            "d": [
+              0.0,
+              0.55
+            ],
+            "material": "c:zinc",
+            "grade_mult": 1.2,
+            "density": 0.65,
+            "raw_share": 0.04
+          },
+          {
+            "zone": "core_pb",
+            "d": [
+              0.0,
+              0.55
+            ],
+            "material": "c:lead",
+            "grade_mult": 1.0,
+            "density": 0.15
+          },
+          {
+            "zone": "core_ag",
+            "d": [
+              0.0,
+              0.55
+            ],
+            "material": "c:silver",
+            "grade_mult": 1.0,
+            "density": 0.02
+          },
+          {
+            "zone": "fringe_zn",
+            "d": [
+              0.55,
+              1.0
+            ],
+            "material": "c:zinc",
+            "grade_mult": 0.7,
+            "density": 0.35
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 1000,
+        "vertical_extent_m": 100,
+        "erosion_behavior": "truncate",
+        "resistates": []
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 5.25,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "RICHNESS (owner, decisions log 2026-10-02, \"Rich Deposits, Thinner Scatter, Also make deposits use some of the vanilla ore vein features\"): the zone densities were raised and the richest zone carries raw-ore blocks (raw_share: that share of its ore blocks is the raw-ore block, as vanilla's ore veins carry 2 %); game-choice, ledger ORE-266; the richness settings scale both in the world (ORE-262). Measured in docs/science/deposits.md.",
+        "Sizing: USGS OFR 2009-1252 (Singer, Berger & Moring 2009), model CAam (carbonate-hosted, amagmatic), n = 132, Table 2 p. 9: tonnage 0.93 / 10 / 86 Mt, Zn 1.7 / 5.1 / 12 %, Pb 0.19 / 1.5 / 5.0 %, Ag 0 / 0 / 37 g/t (unreported grades counted as zero); correlations from the text p. 8; the 2 km same-deposit rule p. 2. The report has no MVT model as such: 93 of its 132 CAam deposits are labelled MVT and 93 of the 105 MVT-labelled deposits fall in CAam. presence = n_reported / 132 counted in the report's database SedZn-PbTX.txt. The MVT-only table of SIR 2010-5070-A (Table 1) is in data/usgs/mvt_zn_pb.json extra. Cu and Au (9 and 3 of 132) are left out.",
+        "PLACEHOLDERS (not found in any USGS source): ore_density_t_m3 2.9 (dolostone with sulfides), density_per_1e5km2 1 / 5 / 20 (no USGS MVT deposit density exists; SIR 2010-5070-A gives district areas of 1,600\u201310,000 km\u00b2 and Pine Point's 60 ore bodies in 1,600 km\u00b2, which local densities far exceed), formation_depth_m 1000.",
+        "Design values: the curves' thresholds, integration_myr 5 (brine flushes are short: 0.5\u20135 Myr at Pine Point, Garven 1985), clustering, zoning, aspect, size multipliers.",
+        "Create stones (decisions file): dolostone (asurine \u2192 zinc) is the preferred host at 1.5.",
+        "HOST (2026-10-19, coordinator's call, decisions log): the body lies in a platform carbonate horizon the column really holds (hosts.in_stratum, deposits::host_stratum): the limestone or dolostone horizon of the drawn column nearest the ledger's depth, the body no thicker than it and bedded with it (dip 0), on crust that is continental now; a site without one is dropped (census no_host, oceanic). MVT hosts are dolostone and limestone of platform sequences (Leach et al. 2010), so chalk (pelagic, deep-water) and marble are not hosts. The body no longer paints its host as dolostone: the old rock_class drew a dolostone lens wherever the site fell, carbonate or not (external review 2026-10-19). Ledger ORE-271.",
+        "Counts (survivor formula, decisions log 2026-09-29, plan \u00a78.6 as built): the density counts deposits that survive to the present, as USGS does; the engine forms more (deposits/survival.rs) so that the expected survivors are \u03c1_p50 \u00b7 permissive area \u00b7 count_mult. balance.count_mult stays 1: a pack lever, not a calibration. Driver reworked 2026-09-29 (Ben: 'Rework its driver'): basin-scale flow \u2014 a hot basin and a rising orogen within brine_flow_km (600 km, the USGS MVT tract criterion) feed brine to carbonate the site holds (deposits/regional.rs); hosts.full_at 0.05 lets a ~100 m carbonate unit in the 2 km host window count fully.",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 3.0 -> 5.25), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger ORE-055."
+      ]
+    },
+    {
+      "id": "deeptime:petroleum_trap",
+      "family": "fuel",
+      "site_kind": "reservoir",
+      "description": "A petroleum system: a mature source-rock kitchen (Lopatin TTI) charging structural traps with seal and reservoir that formed before generation ended; the reservoirs feed Create: Diesel Generators.",
+      "products": [
+        {
+          "material": "c:crude_oil",
+          "grade_key": null,
+          "role": "primary"
+        }
+      ],
+      "components": {
+        "combine": "product"
+      },
+      "clock_gates": [],
+      "integration_myr": 10,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "sandstone",
+          "#deeptime:rock/carbonate"
+        ],
+        "host_bias": {}
+      },
+      "causes": {
+        "source": [
+          "deeptime:basin_subsidence",
+          "deeptime:rift_onset"
+        ],
+        "trap": [
+          "deeptime:orogeny_phase",
+          "deeptime:collision",
+          "deeptime:impact_crater"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "petroleum",
+        "tonnage_mt": {
+          "p90": 0.327,
+          "p50": 1.637,
+          "p10": 12.14
+        },
+        "grades": {},
+        "correlations": [],
+        "ore_density_t_m3": 0.13,
+        "density_per_1e5km2": {
+          "p90": 5,
+          "p50": 20,
+          "p10": 160
+        },
+        "min_separation_m": 2000,
+        "tract_threshold": 0.05,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 20,
+          "cluster_radius_km": 10
+        }
+      },
+      "geometry": {
+        "shape": "dome",
+        "aspect": [
+          1.0,
+          0.1,
+          2.0
+        ],
+        "dip_deg": [
+          0,
+          0
+        ],
+        "zoning": [
+          {
+            "zone": "gas_cap",
+            "v": [
+              0.0,
+              0.25
+            ],
+            "density": 0.0
+          },
+          {
+            "zone": "oil_leg",
+            "v": [
+              0.25,
+              0.8
+            ],
+            "material": "c:crude_oil",
+            "grade_mult": 1.0,
+            "density": 0.0
+          },
+          {
+            "zone": "water_leg",
+            "v": [
+              0.8,
+              1.0
+            ],
+            "density": 0.0
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 2000,
+        "vertical_extent_m": 50,
+        "erosion_behavior": "destroy",
+        "assessment_depth_m": 10000,
+        "resistates": []
+      },
+      "petroleum": {
+        "tti_onset": 15,
+        "tti_peak": 75,
+        "tti_end": 160,
+        "migration_km": 50,
+        "source_field": "deeptime:source_rock_toc",
+        "temperature_field": "deeptime:burial_temp_c",
+        "trap_field": "deeptime:trap_structure",
+        "seal_field": "deeptime:seal",
+        "reservoir_field": "deeptime:reservoir_quality",
+        "trap_threshold": 0.3,
+        "seal_threshold": 0.3,
+        "reservoir_threshold": 0.3,
+        "min_source": 1.0,
+        "min_kitchen_km2": 500
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 3.5,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "Lopatin TTI thresholds 15 (oil onset), 75 (peak), 160 (end of oil): Waples 1980, AAPG Bulletin 64:916 (abstract via OSTI; a journal fact, not USGS). USGS reports use close values: TTI 10 \u2248 Ro 0.6 % for onset and TTI \u2248 160 \u2248 Ro 1.3 % for thermogenic gas (PP 1698 p. 22), an oil window of TTI 10\u2013180 (OFR 88-450-G). See crates/deeptime-core/data/usgs/petroleum.json.",
+        "Field size: the example of USGS World Petroleum Assessment 2000 (DDS-60), Niger Delta Agbada Reservoirs assessment unit 71920101, undiscovered oil fields: median 12 MMBO from the data form; p90 \u2248 2.4 and p10 \u2248 89 MMBO measured off the USGS histogram (the digitiser's log interpolation). Converted to tonnes at 0.1364 t per barrel (a design conversion for crude of 0.858 t/m\u00b3): 0.327 / 1.637 / 12.14 Mt. One province's distribution, not a global model.",
+        "PLACEHOLDERS (not found): density_per_1e5km2 5 / 20 / 160 fields per 100,000 km\u00b2 of charged-trap area, min_separation_m 2000, formation_depth_m 2000; ore_density_t_m3 0.13 is oil tonnes per m\u00b3 of reservoir rock (20 % porosity \u00d7 75 % oil saturation \u00d7 0.85 t/m\u00b3, a design value), so the dome is the reservoir's volume.",
+        "Design values: migration_km 50, the trap/seal/reservoir thresholds, min_source 1 wt% TOC, min_kitchen_km2 500 (about 22 L1 cells: a real history has thousands of one-cell hot spots that are not generative basins), the gas/oil/water legs; a layer generates only while hotter than 80 \u00b0C (petroleum.rs).",
+        "erosion_behavior destroy: erosion into a trap breaches it. Fluids place no blocks (ore_block_policy none); the charge goes to CDG (P1-16) as cdg_charge_mb = oil tonnes / 0.85 t/m\u00b3 \u00d7 1000.",
+        "cdg_scale 0.02 (P1-16, a gameplay value, judged): CDG sees 2 % of the physical charge, split over the trap's chunks by the dome's volume in each, so a chunk holds a few million mB like CDG's own oil chunks (threshold 4,000,000, infinite above 10,000,000 by default) and the thickest chunks of large traps reach CDG's infinite threshold.",
+        "Assessment depth 10 km, i.e. every trap in the build range counts: USGS petroleum assessments have no fixed depth cut-off (each assessment unit carries its own drilling depths; deep gas is counted below 4.5 km, Dyman et al. 2002, Nat. Resour. Res. 11:207). Counts (survivor formula, decisions log 2026-09-29, plan \u00a78.6 as built): the density counts deposits that survive to the present, as USGS does; the engine forms more (deposits/survival.rs) so that the expected survivors are \u03c1_p50 \u00b7 permissive area \u00b7 count_mult. balance.count_mult stays 1: a pack lever, not a calibration. Formation is the trap's charge; a trap that erosion reaches is breached (erosion_behavior destroy), so about three quarters of those charged survive.",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 2.0 -> 3.5), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger ORE-055."
+      ]
+    },
+    {
+      "id": "deeptime:placer_au",
+      "family": "placer",
+      "site_kind": "placer",
+      "child_only": true,
+      "description": "Alluvial gold placer: gold shed by an eroded porphyry, concentrated at the base of stream gravels where the gradient flattens.",
+      "products": [
+        {
+          "material": "c:gold",
+          "grade_key": "au_gpt",
+          "role": "primary"
+        },
+        {
+          "material": "c:silver",
+          "grade_key": "ag_gpt",
+          "role": "byproduct"
+        }
+      ],
+      "components": {
+        "combine": "product"
+      },
+      "clock_gates": [],
+      "integration_myr": 10,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "gravel",
+          "sand"
+        ],
+        "host_bias": {}
+      },
+      "causes": {
+        "preservation": [
+          "deeptime:erosion_pulse"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "placer_au",
+        "tonnage_mt": {
+          "p90": 0.022,
+          "p50": 1.1,
+          "p10": 50
+        },
+        "grades": {
+          "au_gpt": {
+            "p90": 0.084,
+            "p50": 0.2,
+            "p10": 0.48,
+            "presence": 1.0
+          },
+          "ag_gpt": {
+            "p90": 0.0,
+            "p50": 0.0,
+            "p10": 0.036,
+            "presence": 0.2462
+          }
+        },
+        "correlations": [
+          [
+            "tonnage_mt",
+            "au_gpt",
+            -0.35
+          ],
+          [
+            "au_gpt",
+            "ag_gpt",
+            0.66
+          ]
+        ],
+        "ore_density_t_m3": 2.0,
+        "density_per_1e5km2": {
+          "p90": 1,
+          "p50": 1,
+          "p10": 1
+        },
+        "min_separation_m": 1600,
+        "tract_threshold": 0.5,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 0,
+          "cluster_radius_km": 1
+        }
+      },
+      "geometry": {
+        "shape": "channel",
+        "aspect": [
+          8.0,
+          0.02,
+          1.0
+        ],
+        "dip_deg": [
+          0,
+          0
+        ],
+        "rock_class": "gravel",
+        "zoning": [
+          {
+            "zone": "pay_streak",
+            "v": [
+              0.5,
+              1.0
+            ],
+            "material": "c:gold",
+            "grade_mult": 2.0,
+            "density": 0.25
+          },
+          {
+            "zone": "pay_streak_ag",
+            "v": [
+              0.5,
+              1.0
+            ],
+            "material": "c:silver",
+            "grade_mult": 1.0,
+            "density": 0.02
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 0,
+        "vertical_extent_m": 5,
+        "erosion_behavior": "truncate",
+        "resistates": [
+          "c:gold"
+        ]
+      },
+      "placer": {
+        "transport_km": 5,
+        "capture_fraction": 0.5,
+        "flatten_gradient_m_km": 5,
+        "river_reach_km": 30
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 17.5,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "RICHNESS (owner, decisions log 2026-10-02, \"Rich Deposits, Thinner Scatter, Also make deposits use some of the vanilla ore vein features\"): the zone densities were raised and the richest zone carries raw-ore blocks (raw_share: that share of its ore blocks is the raw-ore block, as vanilla's ore veins carry 2 %); game-choice, ledger ORE-266; the richness settings scale both in the world (ORE-262). Measured in docs/science/deposits.md.",
+        "Sizing: USGS Bulletin 1693 (Cox & Singer eds. 1986) model 39a, Placer Au-PGE (Orris & Bliss), n = 65: tonnage 0.022 / 1.1 / 50 Mt of gravel (Fig. 196, p. 263) and Au 0.084 / 0.2 / 0.48 g/t (Fig. 197A, p. 264), figure intercepts; Ag p10 0.036 g/t, 16 of 65 deposits report Ag (p. 262); Au\u2013tonnage r = \u22120.35 and Au\u2013Ag r = 0.66 (p. 262); 2.0 t/m\u00b3, 'the average density of wet sand and gravel' (p. 262); deposits within one mile (1.6 km) are one deposit (p. 262). See crates/deeptime-core/data/usgs/placer_au.json.",
+        "A child of deeptime:porphyry_cu_mo_au: a placer forms where an eroded porphyry lost gold, and holds at most capture_fraction of it.",
+        "PLACEHOLDERS: density_per_1e5km2 and clustering (unused by a child; no USGS placer density found), capture_fraction 0.5 (no quantitative rule for placer concentration efficiency was found; ore_genesis_modeling.md Q5 gaps).",
+        "Design values: transport_km 5 ('a few km'; no USGS distance found), flatten_gradient_m_km 5, aspect (a long thin gravel ribbon), the pay streak at the gravel base (B1693 m39a: gold sits at the base of the gravel and in bedrock traps), size_mult_v 17.5 so the ribbon is at least one block thick (10 at 20 m per block), river_reach_km 30 (100 blocks: the bake moves the placer into the nearest river channel within it and lays it as gravel bars along the channel, from the water down to three blocks under the bed, the pay streak in the lower half; deposits/placer_channels.rs).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 10.0 -> 17.5), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger ORE-055."
+      ]
+    },
+    {
+      "id": "deeptime:porphyry_cu_mo_au",
+      "family": "magmatic_hydrothermal",
+      "site_kind": "deposit",
+      "description": "Porphyry copper-molybdenum-gold: stockwork and disseminated ore in zoned alteration shells around oxidised arc porphyry stocks at convergent margins.",
+      "products": [
+        {
+          "material": "c:copper",
+          "grade_key": "cu_pct",
+          "role": "primary"
+        },
+        {
+          "material": "c:molybdenum",
+          "grade_key": "mo_pct",
+          "role": "byproduct"
+        },
+        {
+          "material": "c:gold",
+          "grade_key": "au_gpt",
+          "role": "byproduct"
+        },
+        {
+          "material": "c:silver",
+          "grade_key": "ag_gpt",
+          "role": "byproduct"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:arc_magma_flux",
+            "curve": [
+              [
+                0,
+                0
+              ],
+              [
+                0.3,
+                0.5
+              ],
+              [
+                1,
+                1
+              ]
+            ],
+            "note": "ore_genesis_modeling.md Q7 example (illustrative shape): arc magma pulses"
+          },
+          {
+            "field": "deeptime:magma_oxidation",
+            "curve": [
+              [
+                0.4,
+                0
+              ],
+              [
+                0.6,
+                1
+              ]
+            ],
+            "note": "Q7 example; hot, hydrous, oxidised magmas (Richards 2003)"
+          }
+        ],
+        "driver": [
+          {
+            "field": "deeptime:convergence_rate_km_myr",
+            "curve": [
+              [
+                30,
+                0.3
+              ],
+              [
+                100,
+                1
+              ],
+              [
+                160,
+                0.6
+              ]
+            ],
+            "note": "peak near 100 km/Myr (Butterworth et al. 2016)"
+          },
+          {
+            "field": "deeptime:obliquity_deg",
+            "curve": [
+              [
+                0,
+                0.6
+              ],
+              [
+                15,
+                1
+              ],
+              [
+                40,
+                0.5
+              ],
+              [
+                70,
+                0.2
+              ]
+            ],
+            "note": "peak near 15\u00b0 (Butterworth et al. 2016); tails are design"
+          },
+          {
+            "field": "deeptime:slab_age_myr",
+            "curve": [
+              [
+                0,
+                0.2
+              ],
+              [
+                25,
+                1
+              ],
+              [
+                70,
+                1
+              ],
+              [
+                120,
+                0.3
+              ]
+            ],
+            "note": "25\u201370 Myr slab age (Butterworth et al. 2016); tails are design"
+          }
+        ],
+        "pathway": [
+          {
+            "field": "deeptime:fault_density",
+            "curve": [
+              [
+                0,
+                0.2
+              ],
+              [
+                0.5,
+                1
+              ]
+            ],
+            "note": "Q7 example; crustal stress controls ascent (Richards 2003)"
+          }
+        ],
+        "trap": [
+          {
+            "field": "deeptime:crust_thickness_km",
+            "curve": [
+              [
+                25,
+                0.3
+              ],
+              [
+                45,
+                1
+              ],
+              [
+                70,
+                1
+              ]
+            ],
+            "note": "Q7 example; thickened compressive arcs (Cooke et al. 2005)"
+          }
+        ]
+      },
+      "clock_gates": [],
+      "integration_myr": 10,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "granodiorite",
+          "granite",
+          "#deeptime:rock/volcanic",
+          "#deeptime:rock/carbonate"
+        ],
+        "host_bias": {
+          "serpentinite": 1.5
+        }
+      },
+      "causes": {
+        "source": [
+          "deeptime:subduction_onset"
+        ],
+        "driver": [
+          "deeptime:orogeny_phase",
+          "deeptime:collision"
+        ],
+        "pathway": [
+          "deeptime:volcano_stratovolcano",
+          "deeptime:volcano_caldera",
+          "deeptime:volcano_arc"
+        ],
+        "trap": [
+          "deeptime:terrane_accretion",
+          "deeptime:orogeny_phase"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse",
+          "deeptime:orogeny_phase"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "porphyry_cu",
+        "tonnage_mt": {
+          "p90": 33,
+          "p50": 240,
+          "p10": 1500
+        },
+        "grades": {
+          "cu_pct": {
+            "p90": 0.24,
+            "p50": 0.44,
+            "p10": 0.75,
+            "presence": 1.0
+          },
+          "mo_pct": {
+            "p90": 0.0,
+            "p50": 0.002,
+            "p10": 0.03,
+            "presence": 0.5403
+          },
+          "au_gpt": {
+            "p90": 0.0,
+            "p50": 0.05,
+            "p10": 0.5,
+            "presence": 0.6066
+          },
+          "ag_gpt": {
+            "p90": 0.0,
+            "p50": 0.0,
+            "p10": 3.8,
+            "presence": 0.4076
+          }
+        },
+        "correlations": [
+          [
+            "tonnage_mt",
+            "cu_pct",
+            0.1
+          ],
+          [
+            "tonnage_mt",
+            "au_gpt",
+            -0.28
+          ],
+          [
+            "mo_pct",
+            "au_gpt",
+            -0.16
+          ],
+          [
+            "au_gpt",
+            "ag_gpt",
+            0.26
+          ]
+        ],
+        "ore_density_t_m3": 2.7,
+        "density_per_1e5km2": {
+          "p90": 4,
+          "p50": 15,
+          "p10": 35
+        },
+        "density_basis": "measured",
+        "min_separation_m": 2000,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 40,
+          "cluster_radius_km": 15
+        }
+      },
+      "geometry": {
+        "shape": "stockwork_shell",
+        "aspect": [
+          1.0,
+          1.43,
+          1.0
+        ],
+        "dip_deg": [
+          0,
+          0
+        ],
+        "zoning": [
+          {
+            "zone": "potassic_core",
+            "d": [
+              0.0,
+              0.45
+            ],
+            "material": "c:copper",
+            "grade_mult": 1.3,
+            "density": 0.6,
+            "raw_share": 0.05
+          },
+          {
+            "zone": "potassic_core_mo",
+            "d": [
+              0.0,
+              0.3
+            ],
+            "material": "c:molybdenum",
+            "grade_mult": 1.5,
+            "density": 0.06
+          },
+          {
+            "zone": "potassic_core_au",
+            "d": [
+              0.0,
+              0.45
+            ],
+            "material": "c:gold",
+            "grade_mult": 1.2,
+            "density": 0.04
+          },
+          {
+            "zone": "phyllic",
+            "d": [
+              0.45,
+              0.75
+            ],
+            "material": "c:copper",
+            "grade_mult": 0.8,
+            "density": 0.35
+          },
+          {
+            "zone": "phyllic_ag",
+            "d": [
+              0.45,
+              0.75
+            ],
+            "material": "c:silver",
+            "grade_mult": 1.0,
+            "density": 0.03
+          },
+          {
+            "zone": "propylitic_halo",
+            "d": [
+              0.75,
+              1.0
+            ],
+            "rock_class": "greenstone",
+            "density": 0.0
+          }
+        ],
+        "extra_bodies": [
+          {
+            "role": "lithocap",
+            "shape": "lens",
+            "when": "preserved",
+            "scale_h": 1.5,
+            "thickness_m": 500,
+            "rock_class": "quartzite",
+            "zones": [
+              {
+                "zone": "advanced_argillic",
+                "d": [
+                  0.0,
+                  1.0
+                ],
+                "density": 0.0
+              }
+            ]
+          },
+          {
+            "role": "gossan",
+            "shape": "blanket",
+            "when": "exposed",
+            "scale_h": 1.1,
+            "thickness_m": 40,
+            "thickness_to_water_table": true,
+            "rock_class": "ironstone",
+            "zones": [
+              {
+                "zone": "gossan_gold",
+                "d": [
+                  0.0,
+                  1.0
+                ],
+                "material": "c:gold",
+                "grade_mult": 1.0,
+                "density": 0.02
+              }
+            ]
+          }
+        ],
+        "children": [
+          {
+            "type_id": "deeptime:supergene_cu_blanket",
+            "relation": "above_watertable"
+          },
+          {
+            "type_id": "deeptime:placer_au",
+            "relation": "downstream"
+          }
+        ]
+      },
+      "preservation": {
+        "formation_depth_m": 1500,
+        "vertical_extent_m": 1250,
+        "erosion_behavior": "spawn_placer",
+        "resistates": [
+          "c:gold"
+        ]
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 1.75,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "RICHNESS (owner, decisions log 2026-10-02, \"Rich Deposits, Thinner Scatter, Also make deposits use some of the vanilla ore vein features\"): the zone densities were raised and the richest zone carries raw-ore blocks (raw_share: that share of its ore blocks is the raw-ore block, as vanilla's ore veins carry 2 %); game-choice, ledger ORE-266; the richness settings scale both in the world (ORE-262). Measured in docs/science/deposits.md.",
+        "Sizing: USGS OFR 2008-1155 (Singer, Berger & Moring 2008), Table 1 (PDF p. 9): all porphyry Cu deposits, n = 422; by-product percentiles count unreported grades as zero; presence = n_reported / 422 from the report's data file PorCuTX2008.txt; correlations (Pearson r of log10) from the text, PDF p. 8. See crates/deeptime-core/data/usgs/porphyry_cu.json.",
+        "Deposit density 4 / 15 / 35 per 100,000 km\u00b2 and the 2 km same-deposit rule: Singer, Berger & Menzie 2005 (USGS authors; Pubs Warehouse record 70197200) and OFR 2008-1155 PDF p. 4.",
+        "PLACEHOLDER: ore_density_t_m3 2.7 (no USGS value found; generic intermediate-felsic intrusive rock).",
+        "Geometry: aspect from SIR 2010-5070-B (median ore area 0.6 km\u00b2, Table E1 p. 28; hypogene ore generally 1\u20131.5 km tall, p. 25); formation depth 1.5 km = median emplacement depth of the Cu subtype (OFR 2008-1155 Fig. 24, digitised).",
+        "Design values: curves' tails, tract_threshold, clustering radii, zoning fractions and densities, lithocap size, size_mult_h 12 (a median porphyry \u2248 20 blocks across).",
+        "GOSSAN (coordinator's call, decisions log 2026-10-17, ledger DEP-209, DEP-210): the iron cap over an exposed porphyry is the leached capping, which ends where the enrichment blanket begins, at the water table: SIR 2010-5070-B p. 65 (0 to several hundred m), p. 67 (hematitic cap as much as tens of m), p. 120; Cook and Porter 2005 (Silver Bell 30 m, Tyrone 60 to 150 m, Inspiration 0 to 300 m). So thickness_to_water_table makes it as thick as the column's water table is deep, at most 300 m, and never under 2 blocks (70 m at 35 m per block); thickness_m 40 is the fallback where the table is not known. It stays the surface block where it crops out (StrataPass keeps the soil off it).",
+        "Create stones (decisions file): serpentinite (veridium) is a preferred copper host at weight 1.5; the gossan is ironstone (ochrum \u2192 gold) and carries gold.",
+        "Density basis measured (decisions log 2026-09-29, \"Use the USGS mean density\"): Singer, Berger, Menzie & Berger 2005 give the distribution over 19 well-explored control areas, so the survivor formula takes its mean, 17.8 per 100,000 km\u00b2 (the split lognormal through 4 / 15 / 35), the expectation over many tracts. Only survivors whose top lies within 1 km of the surface count toward it (Circular 1178 printed p. 5: USGS assessments count deposits to 1 km; a deposit counts if any part is within 1 km); deeper survivors are sites on top. Counts (survivor formula, decisions log 2026-09-29, plan \u00a78.6 as built): the density counts deposits that survive to the present, as USGS does; the engine forms more (deposits/survival.rs) so that the expected survivors are \u03c1 \u00b7 permissive area \u00b7 count_mult (\u03c1 the mean 17.8, above). balance.count_mult stays 1: a pack lever, not a calibration. On the six 500-Myr pipeline_quick_16k test landscapes the permissive arcs cover 40,000\u201382,000 km\u00b2, so 6\u201312 survivors are expected; a third to a half of the porphyries formed survive (STATUS.md, 2026-09-29 survivor formula).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 1.0 -> 1.75), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger DEP-195."
+      ]
+    },
+    {
+      "id": "deeptime:sedex_zn_pb",
+      "family": "basin_brine",
+      "site_kind": "deposit",
+      "description": "Sedimentary exhalative (clastic-dominated) zinc-lead: stratiform sulfide in euxinic black shale of a rift or sag basin beside a thick\u2013thin lithosphere step, zoned Cu \u2192 Pb \u2192 Zn away from its feeder.",
+      "products": [
+        {
+          "material": "c:zinc",
+          "grade_key": "zn_pct",
+          "role": "primary"
+        },
+        {
+          "material": "c:lead",
+          "grade_key": "pb_pct",
+          "role": "coproduct"
+        },
+        {
+          "material": "c:silver",
+          "grade_key": "ag_gpt",
+          "role": "byproduct"
+        },
+        {
+          "material": "c:copper",
+          "grade_key": "cu_pct",
+          "role": "byproduct"
+        }
+      ],
+      "components": {
+        "combine": "product",
+        "source": [
+          {
+            "field": "deeptime:euxinic_basin",
+            "curve": [
+              [
+                0.1,
+                0
+              ],
+              [
+                0.5,
+                1
+              ]
+            ],
+            "note": "euxinic, reduced basin (Leach et al. 2010)"
+          }
+        ],
+        "driver": [
+          {
+            "field": "deeptime:rift_subsidence_m_myr",
+            "curve": [
+              [
+                10,
+                0
+              ],
+              [
+                100,
+                1
+              ]
+            ],
+            "note": "active rift or sag subsidence with growth faults (design thresholds)"
+          },
+          {
+            "field": "deeptime:heat_flow_mw_m2",
+            "curve": [
+              [
+                50,
+                0.3
+              ],
+              [
+                80,
+                1
+              ]
+            ],
+            "note": "basinal brines heated to 100\u2013200 \u00b0C (SIR 2010-5070-N p. 2); thresholds are design"
+          }
+        ],
+        "pathway": [
+          {
+            "field": "deeptime:dist_litho_step_km",
+            "curve": [
+              [
+                0,
+                1
+              ],
+              [
+                200,
+                1
+              ],
+              [
+                400,
+                0
+              ]
+            ],
+            "note": "85 % of sediment-hosted base metals lie within 200 km of a thick\u2013thin lithosphere step (Hoggard et al. 2020); the taper is design"
+          },
+          {
+            "field": "deeptime:fault_density",
+            "curve": [
+              [
+                0,
+                0.3
+              ],
+              [
+                0.5,
+                1
+              ]
+            ],
+            "note": "synsedimentary faults as feeders (design)"
+          }
+        ],
+        "trap": []
+      },
+      "clock_gates": [
+        "deeptime:clock/oxygenated_oceans"
+      ],
+      "integration_myr": 10,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [
+          "black_shale",
+          "shale",
+          "mudstone"
+        ],
+        "host_bias": {
+          "dolostone": 1.5
+        }
+      },
+      "causes": {
+        "source": [
+          "deeptime:basin_subsidence"
+        ],
+        "driver": [
+          "deeptime:rift_onset",
+          "deeptime:basin_subsidence"
+        ],
+        "pathway": [
+          "deeptime:rift_onset"
+        ],
+        "preservation": [
+          "deeptime:erosion_pulse",
+          "deeptime:orogeny_phase"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "sedex_zn_pb",
+        "tonnage_mt": {
+          "p90": 5.0,
+          "p50": 25.0,
+          "p10": 300.0
+        },
+        "grades": {
+          "zn_pct": {
+            "p90": 2.3,
+            "p50": 8.0,
+            "p10": 14.0,
+            "presence": 1.0
+          },
+          "pb_pct": {
+            "p90": 0.88,
+            "p50": 2.1,
+            "p10": 5.3,
+            "presence": 1.0
+          },
+          "ag_gpt": {
+            "p90": 0.0,
+            "p50": 21.0,
+            "p10": 71.0,
+            "presence": 0.72
+          },
+          "cu_pct": {
+            "p90": 0.0,
+            "p50": 0.0,
+            "p10": 1.0,
+            "presence": 0.28
+          }
+        },
+        "correlations": [
+          [
+            "zn_pct",
+            "pb_pct",
+            0.72
+          ]
+        ],
+        "ore_density_t_m3": 3.2,
+        "density_per_1e5km2": {
+          "p90": 1,
+          "p50": 5,
+          "p10": 12.5
+        },
+        "density_basis": "estimate",
+        "min_separation_m": 2000,
+        "tract_threshold": 0.2,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 50,
+          "cluster_radius_km": 15
+        }
+      },
+      "geometry": {
+        "shape": "sheet",
+        "aspect": [
+          1.0,
+          0.03,
+          1.0
+        ],
+        "dip_deg": [
+          0,
+          10
+        ],
+        "rock_class": "black_shale",
+        "zoning": [
+          {
+            "zone": "feeder_cu",
+            "d": [
+              0.0,
+              0.25
+            ],
+            "material": "c:copper",
+            "grade_mult": 1.0,
+            "density": 0.15
+          },
+          {
+            "zone": "proximal_pb",
+            "d": [
+              0.1,
+              0.55
+            ],
+            "material": "c:lead",
+            "grade_mult": 1.3,
+            "density": 0.3
+          },
+          {
+            "zone": "proximal_ag",
+            "d": [
+              0.1,
+              0.55
+            ],
+            "material": "c:silver",
+            "grade_mult": 1.0,
+            "density": 0.02
+          },
+          {
+            "zone": "distal_zn",
+            "d": [
+              0.3,
+              1.0
+            ],
+            "material": "c:zinc",
+            "grade_mult": 1.1,
+            "density": 0.55,
+            "raw_share": 0.03
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 100,
+        "vertical_extent_m": 20,
+        "erosion_behavior": "truncate",
+        "resistates": []
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 7.0,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "RICHNESS (owner, decisions log 2026-10-02, \"Rich Deposits, Thinner Scatter, Also make deposits use some of the vanilla ore vein features\"): the zone densities were raised and the richest zone carries raw-ore blocks (raw_share: that share of its ore blocks is the raw-ore block, as vanilla's ore veins carry 2 %); game-choice, ledger ORE-266; the richness settings scale both in the world (ORE-262). Measured in docs/science/deposits.md.",
+        "Sizing: USGS OFR 2009-1252 (Singer, Berger & Moring 2009), model SHam (shale-hosted, amagmatic), n = 25, Table 2 p. 10: tonnage 5 / 25 / 300 Mt, Zn 2.3 / 8 / 14 %, Pb 0.88 / 2.1 / 5.3 %, Ag 0 / 21 / 71 g/t, Cu 0 / 0 / 1.0 % (unreported grades counted as zero); Zn\u2013Pb r = 0.72 (text); 2 km same-deposit rule (p. 2). All 25 SHam deposits are labelled SEDEX (they are 25 of the report's 179 SEDEX-labelled deposits). presence = n_reported / 25 from the report's database. Bulletin 1693 model 31a (n = 45) is in data/usgs/sedex_zn_pb.json extra. Au (4 of 25) is left out.",
+        "PLACEHOLDERS (not found in any USGS source): ore_density_t_m3 3.2 (sulfide-rich shale), formation_depth_m 100 (syn-sedimentary to early diagenetic).",
+        "Geometry: stratiform sheet; aspect 0.03 from the database's median ore area 0.86 km\u00b2 and ore bodies up to a few tens of metres thick (B1693 m31a); the Cu \u2192 Pb \u2192 Zn lateral zoning away from the feeder (Leach et al. 2010).",
+        "Create stones (decisions file): dolostone (asurine \u2192 zinc) is a preferred host at 1.5; the sheet turns its host to black shale.",
+        "Density (research 2026-09-29, decisions log \"Research real densities\"): no USGS deposit-density model covers sedex (PP 1640-A Table 1 has none; SIR 2010-5070-N, Emsbo et al. 2016, gives none). The 1998 USGS National Mineral Resource Assessment (Circular 1178; tract data at mrdata.usgs.gov/nmra) estimated undiscovered sedimentary-exhalative Zn-Pb deposits (model 31a) tract by tract; its 12 tracts with numeric estimates cover 207,508 km\u00b2 and sum to about 2 / 10 / 26 deposits at P90 / P50 / P10 (e.g. Brooks Range AK-BR23, 29,735 km\u00b2, 2 / 5 / 7; Belt basin NR39, 100,100 km\u00b2, 0 / 2 / 4), about 1 / 5 / 12.5 per 100,000 km\u00b2. Percentiles do not add, and known deposits are not in those counts, so this is an estimate (P50 used, not the mean) and a lower bound. Counts (survivor formula, decisions log 2026-09-29, plan \u00a78.6 as built): the density counts deposits that survive to the present, as USGS does; the engine forms more (deposits/survival.rs) so that the expected survivors are \u03c1_p50 \u00b7 permissive area \u00b7 count_mult. balance.count_mult stays 1: a pack lever, not a calibration. With the placeholder density the euxinic rift tracts of a 16k planet (6,500\u201322,000 km\u00b2) expect 0.1\u20130.45 survivors, so SEDEX is on a minority of planets (STATUS.md, 2026-09-29).",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 4.0 -> 7.0), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger ORE-055."
+      ]
+    },
+    {
+      "id": "deeptime:supergene_cu_blanket",
+      "family": "residual",
+      "site_kind": "supergene",
+      "child_only": true,
+      "description": "Supergene chalcocite enrichment blanket at the (paleo)water table above an exposed porphyry, under a leached, hematitic cap.",
+      "products": [
+        {
+          "material": "c:copper",
+          "grade_key": "cu_pct",
+          "role": "primary"
+        }
+      ],
+      "components": {
+        "combine": "product"
+      },
+      "clock_gates": [],
+      "integration_myr": 10,
+      "formation_time": "peak",
+      "hosts": {
+        "any_of": [],
+        "host_bias": {}
+      },
+      "causes": {
+        "preservation": [
+          "deeptime:erosion_pulse",
+          "deeptime:orogeny_phase"
+        ]
+      },
+      "cause_radius_km": 600,
+      "sizing": {
+        "grade_tonnage": "supergene_cu",
+        "tonnage_mt": {
+          "p90": 10,
+          "p50": 100,
+          "p10": 1500
+        },
+        "grades": {
+          "cu_pct": {
+            "p90": 0.4,
+            "p50": 0.8,
+            "p10": 1.7,
+            "presence": 1.0
+          }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 2.7,
+        "density_per_1e5km2": {
+          "p90": 1,
+          "p50": 1,
+          "p10": 1
+        },
+        "min_separation_m": 0,
+        "tract_threshold": 0.5,
+        "clustering": {
+          "model": "thomas",
+          "camp_spacing_km": 0,
+          "cluster_radius_km": 1
+        }
+      },
+      "geometry": {
+        "shape": "blanket",
+        "aspect": [
+          1.0,
+          0.12,
+          1.0
+        ],
+        "dip_deg": [
+          0,
+          0
+        ],
+        "zoning": [
+          {
+            "zone": "oxide_zone",
+            "v": [
+              0.0,
+              0.3
+            ],
+            "material": "c:copper",
+            "grade_mult": 0.5,
+            "density": 0.25
+          },
+          {
+            "zone": "enrichment_blanket",
+            "v": [
+              0.3,
+              1.0
+            ],
+            "material": "c:copper",
+            "grade_mult": 1.0,
+            "density": 0.7,
+            "raw_share": 0.08
+          }
+        ],
+        "extra_bodies": [],
+        "children": []
+      },
+      "preservation": {
+        "formation_depth_m": 150,
+        "vertical_extent_m": 100,
+        "erosion_behavior": "truncate",
+        "resistates": []
+      },
+      "weathering": {
+        "max_top_depth_m": 300,
+        "min_water_table_m": 50,
+        "precip_mm": [
+          0,
+          1500
+        ],
+        "min_stable_myr": 0.5,
+        "max_erosion_m_myr": 50,
+        "grade_mult": [
+          2.0,
+          3.0
+        ],
+        "leach_depth_m": 300
+      },
+      "balance": {
+        "count_mult": 1.0,
+        "size_mult_h": 12.0,
+        "size_mult_v": 1.75,
+        "richness_mult": 1.0
+      },
+      "requires_fields": {},
+      "notes": [
+        "RICHNESS (owner, decisions log 2026-10-02, \"Rich Deposits, Thinner Scatter, Also make deposits use some of the vanilla ore vein features\"): the zone densities were raised and the richest zone carries raw-ore blocks (raw_share: that share of its ore blocks is the raw-ore block, as vanilla's ore veins carry 2 %); game-choice, ledger ORE-266; the richness settings scale both in the world (ORE-262). Measured in docs/science/deposits.md. The rain floor of the weathering rules is 0 since 2026-10-02 (DEP-040).",
+        "A child of deeptime:porphyry_cu_mo_au: its tonnage and grade come from the parent (copper conserved: the leached column's copper, concentrated k-fold at k \u00d7 the hypogene grade), not from sizing, which only documents the ranges.",
+        "USGS SIR 2010-5070-B (John et al. 2010): enrichment up to 3\u00d7 in the Andes (p. 66, restating Sillitoe 2005), up to ~8\u00d7 in the south-western US; enriched sulfide ore 0.4\u20131.7 % Cu (pp. 4, 65); enriched zone seldom thicker than 200 m (p. 25); blankets form at the top of the water table (p. 120); rainfall of 10 cm/yr or more (p. 68, one Andean stage); the same source says enrichment happens from tropical to hyper-arid climates, so the precip lower bound is 0 (Ben, decisions log 2026-10-02, \"Apply all\"; it was 100 mm/yr). Supergene activity lasted at least 0.4\u20136.2 Myr per deposit (Sillitoe & McKee 1996, USGS record 70018070); the plan's 0.5 Myr minimum (Sillitoe 2005) is used. See crates/deeptime-core/data/usgs/supergene_cu.json.",
+        "Enrichment applies to copper only: Mo, Au and Ag enrichment is not documented (SIR 2010-5070-B).",
+        "PLACEHOLDERS (no USGS grade\u2013tonnage model exists for blankets): tonnage_mt 10 / 100 / 1500 (the text gives 'tens of Mt' to more than 1.5 Gt), cu_pct p50 0.8 inside the 0.4\u20131.7 % range, ore_density_t_m3 2.7, density_per_1e5km2 and clustering (unused by a child), leach_depth_m and max_top_depth_m 300 ('several hundred m' of leached cap).",
+        "Design values: min_water_table_m 50, precip upper bound 1500 mm (hot semi-arid to pluvial, not quantified), max_erosion_m_myr 50 (erosion must not outpace enrichment), zoning split and densities, the blanket's aspect.",
+        "VERTICAL SCALE (decisions log 2026-10-03, \"Keep today's block height\"): at 35 m per block the vertical multipliers are 1.75 times their 20 m values (balance.size_mult_v 1.0 -> 1.75), so a body keeps the height in blocks it had at 20 m per block; its size in metres is unchanged. game-choice, ledger ORE-055."
+      ]
+    }
+  ]
+}

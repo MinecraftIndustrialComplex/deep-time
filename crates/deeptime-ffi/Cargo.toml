@@ -1,0 +1,17 @@
+[package]
+name = "deeptime-ffi"
+description = "Stable C ABI shared library and C header for embedding Deep Time V2 in C++, Unity, Godot, Unreal, Python, or WASM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+deeptime-core.workspace = true
+deeptime-synth.workspace = true
+deeptime-format.workspace = true

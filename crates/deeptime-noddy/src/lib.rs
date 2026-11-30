@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 //
 // Ported from Noddy as published in Loop3D/noddyverse (https://github.com/Loop3D/noddyverse,
 // commit 6a21b2374516f8506c19cabcbe3ead00be9cc45d), MIT License, Copyright (c) 2021 Loop3D;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 //! Cases with known answers: a cylindrical fold of known wavelength and amplitude, a planar fault
 //! of known slip, the order of composition, an angular unconformity, intrusions that cut across
 //! the layering, a tilt. Each reads the model the way a geologist would: where is this horizon

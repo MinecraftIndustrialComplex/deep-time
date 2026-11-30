@@ -1,5 +1,6 @@
 [package]
 name = "deeptime-cli"
+description = "Standalone CLI for running, validating, simulating live dynamics, and exporting Deep Time V2 planets"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,21 +8,9 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
-[[bin]]
-name = "deeptime"
-path = "src/main.rs"
-
 [dependencies]
-# The GPU compute path on (docs/design/gpu-compute.md): `--compute` picks the device.
-deeptime-core = { workspace = true, features = ["gpu"] }
+deeptime-core.workspace = true
+deeptime-synth.workspace = true
 deeptime-format.workspace = true
-deeptime-viewer.workspace = true
-deeptime-tiles = { workspace = true, features = ["tile-source"] }
-mic-viewer.workspace = true
-clap = { version = "4.5", features = ["derive"] }
-serde_json = "1.0.151"
-
-[features]
-# mimalloc under the counting allocator (deeptime_core::alloc).
-mimalloc = ["deeptime-core/mimalloc"]
-mimalloc-v2 = ["deeptime-core/mimalloc-v2"]
+deeptime-studio.workspace = true
+serde_json.workspace = true

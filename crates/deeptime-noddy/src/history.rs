@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 //
 // Ported from Noddy (Loop3D/noddyverse, commit 6a21b23, MIT License, Copyright (c) 2021 Loop3D):
 // `src/unEvents.c` (`reverseEvents`) and `src/which.c` (`whichRock`, `whichLayer`). See NOTICE.md.

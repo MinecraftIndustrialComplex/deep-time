@@ -1,0 +1,15 @@
+[package]
+name = "deeptime-synth"
+description = "On-demand 3D spherical geology evaluator and local geomorphology patch synthesizer (alpine glacial horns, caprock mesas, rivers, karst caves)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+deeptime-core.workspace = true
+deeptime-noddy.workspace = true
+deeptime-format.workspace = true
+serde.workspace = true

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 //! The port against the original C: `tests/data/reference.txt` holds what Noddy's own
 //! `reverseEvents` and `taste` (Loop3D/noddyverse 6a21b23, compiled from `unEvents.c`, `taste.c`,
 //! `utils.c`, `ellFault.c` and `proflib.c` by `tools/validation/noddy/`) did to random points

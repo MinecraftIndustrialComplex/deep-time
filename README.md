@@ -1,41 +1,38 @@
-# Deep Time
+# Deep Time V2
 
-Deep Time (`deeptime`) is a NeoForge 1.21.1 mod that simulates a planet's geologic history and then
-lets you play that planet. A Rust engine moves tectonic plates on a sphere, erodes and deposits the
-land, runs a parametric climate, forms rock strata and ore deposits, and records what happened in one
-shared event log. The result is written into the world folder, and a Java adapter turns it into a
-Minecraft overworld: terrain, climate-driven biomes (vanilla, Terralith, TerraBlender mods), strata
-built from the pack's own stone blocks, and ore deposits that exist where the geology put them. The
-world wraps east–west like a real planet (through Toroidal World) and has soft polar caps.
+An engine-agnostic, research-backed planetary geology, climate, and live dynamics simulator in pure
+Rust (MPL-2.0), plus standalone worldbuilding tools and a zero-copy Minecraft bridge plugin on
+`mic-native`.
 
-Deep Time ships no blocks of its own. It is built for the MIC modpack first and stays usable by any
-pack.
+V1 history is archived on branch `v1-archive` and tag `v1.0-archive`.
 
-**Status:** pre-alpha, Phase 0 (the bridge). See `STATUS.md`.
+## Architecture (Strict Three-Tier Boundary)
 
-## Building
-
-Everything runs inside the Nix dev shell:
-
-```sh
-nix develop -c cargo test --workspace               # Rust core, CLI, viewer
-cd neoforge && nix develop -c ./gradlew build       # the mod jar (builds the host native library)
-./gametest.sh                                       # headless GameTests
-```
-
-The standalone CLI runs any simulation stage without Minecraft and writes an HTML viewer:
-
-```sh
-nix develop -c cargo run -p deeptime-cli -- synth --kind wrap-test --size 16384 --out /tmp/w --viewer /tmp/v
-```
+- **Tier 1 (`deeptime-core`, `deeptime-noddy`, `deeptime-format`, `deeptime-synth`, `deeptime-ffi`):**
+  Pure Rust, pure SI units, zero Minecraft or `mic-native` dependencies. Usable from other games,
+  worldbuilding studios, C/C++/Python/WASM, or GIS pipelines.
+- **Tier 2 (`deeptime-cli`, `deeptime-studio`):**
+  Standalone CLI (`run`, `validate`, `dynamics`, `export`) and self-contained interactive 3D globe
+  and atlas exporter. Zero Minecraft dependencies.
+- **Tier 3 (`deeptime-mc-plugin`):**
+  Thin `mic-native` plugin (`cdylib` + `rlib`) adapting `deeptime-core` and `deeptime-synth` onto
+  `mic-native`'s Foreground/Background pools, publishing lock-free C-ABI services
+  (`deeptime.planet`, `deeptime.dynamics`, `deeptime.sites`), and encoding zero-copy `MNC1` tall
+  chunk columns (`y = -256..1023`, 80 sections with `EmptyAir`/`SingleValue` fast-skip).
 
 ## Documentation
 
-- `docs/deeptime-design-decisions.md` — the design decisions (authoritative)
-- `docs/deeptime-implementation-plan.md` — architecture, data model and the phase plan
-- `docs/research/` — the research report and notes behind the design
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): V2 governing physics, cubed-sphere FV numerics,
+  on-demand local geomorphology synthesis, live dynamics & tracer plumes, binary format, and C FFI.
+- [docs/HANDOFF.md](docs/HANDOFF.md): Specification for the out-of-scope follow-on tracks
+  (Minecraft Java chunk generator / Toroidal World / Distant Horizons / `mic-accel`, MIC simulation
+  integrations, and the future Inflated-Cube Spherical World & Megaproject Storage engine).
 
-## Licence
+## Quickstart
 
-LGPL-3.0-or-later (`COPYING.LESSER`, which builds on `COPYING`). Third-party attributions are in
-`NOTICE.md`.
+```sh
+nix develop -c cargo test --workspace
+nix develop -c cargo run --release -p deeptime-cli -- validate --preset earthlike --myr 500
+nix develop -c cargo run --release -p deeptime-cli -- dynamics --preset earthlike --days 365 --nuke-test
+nix develop -c cargo run --release -p deeptime-cli -- export --preset earthlike --out target/atlas
+```
