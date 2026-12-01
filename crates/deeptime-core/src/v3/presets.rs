@@ -21,8 +21,8 @@ use deeptime_physics::climate::ebm::EbmParams;
 use deeptime_physics::climate::orbit::gough_luminosity;
 use deeptime_physics::climate::topography_sweep::SweepParams;
 use deeptime_physics::hydrology::{
-    GlacierParams, HydraulicGeometry, KnickpointEnv, MegafloodParams, OrbitalCycle,
-    PrescribedMilankovitch, RetreatLaw, RoutingParams, StreamPowerParams, WaterDensities,
+    GlacierParams, KnickpointEnv, MegafloodParams, OrbitalCycle, PrescribedMilankovitch,
+    RetreatLaw, RoutingParams, StreamPowerParams, WaterDensities,
 };
 use deeptime_physics::landforms::impacts::ImpactTarget;
 use deeptime_physics::landforms::monoliths_ergs::SandParams;
@@ -788,47 +788,13 @@ fn waterfall_law() -> RetreatLaw {
 
 fn glacier(gravity: f64) -> GlacierParams {
     GlacierParams {
-        lapse_rate_k_m: 0.0065,
-        pdd_sigma_k: 4.5,
-        degree_day_factor_m_k_day: 0.008,
-        rain_threshold_c: 2.0,
-        sublimation_m_yr: 0.02,
-        nucleation_m_yr: 0.15,
-        glen_rate_factor: 2.4e-24 * 365.25 * 86_400.0,
-        sliding_fraction: 0.5,
-        erosion_k: 2.7e-7,
-        erosion_exponent: 2.02,
-        ice_density_kg_m3: 917.0,
-        water_density_kg_m3: 1028.0,
         gravity_m_s2: gravity,
-        mass_balance_interval_yr: 500.0,
-        max_substeps: 400_000,
+        ..GlacierParams::default()
     }
 }
 
 fn megaflood() -> MegafloodParams {
-    MegafloodParams {
-        breach_efficiency: 1.0,
-        breach_width_m: 1500.0,
-        plucking_k: 5e-13,
-        plucking_exponent: 1.5,
-        critical_shear_pa: 1000.0,
-        critical_stream_power_w_m2: 100.0,
-        geometry: HydraulicGeometry {
-            width_coeff: 4.0,
-            width_exp: 0.5,
-            depth_coeff: 0.27,
-            depth_exp: 0.4,
-        },
-        cataract_min_m: 5.0,
-        cataract_law: RetreatLaw::JointControlled {
-            v0_m_yr: 0.05,
-            p0_w_m: 1.0e6,
-            beta: 2.0,
-            joint_spacing_m: 2.0,
-            ref_spacing_m: 2.0,
-        },
-    }
+    MegafloodParams::default()
 }
 
 fn milankovitch(mean_anomaly_k: f64, far_field_ice_per_k_kg: f64) -> PrescribedMilankovitch {

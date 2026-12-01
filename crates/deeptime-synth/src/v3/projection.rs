@@ -41,8 +41,7 @@
 //! the map is isotropic at the equator. The east-west metric shrinks exactly as `cos(lat)`.
 
 use super::math::{
-    add3, cross3, dot3, mat_vec, norm3, quat_to_matrix, scale3, sin_cos, sub3, tan,
-    unit3,
+    add3, cross3, dot3, mat_vec, norm3, quat_to_matrix, scale3, sin_cos, sub3, tan, unit3,
 };
 use deeptime_model::{
     DeepTimeError, DeepTimeResult, DepthMode, InteriorProfile, ProjectionKind, Realization,
