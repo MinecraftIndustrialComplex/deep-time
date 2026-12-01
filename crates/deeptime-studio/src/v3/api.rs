@@ -19,8 +19,8 @@ use super::{ui, wire};
 use deeptime_format::v3::ContainerProfile;
 use deeptime_model::{
     AnchoredKindId, ContentHash, DeepTimeError, DeepTimeResult, DiffSemantics, ErrorCode,
-    FieldBuffer, InteriorPointSample, InteriorProfile, LayerCatalog, LayerDesc, LayerGroup,
-    MaterialId, ProjectionKind, ReadModel, Realization, StableId, VerticalBudget,
+    FieldBuffer, InteriorLayerKind, InteriorPointSample, InteriorProfile, LayerCatalog, LayerDesc,
+    LayerGroup, MaterialId, ProjectionKind, ReadModel, Realization, StableId, VerticalBudget,
 };
 use deeptime_synth::v3::projection::{dir_to_face_xi_eta, net_tile_face};
 use deeptime_synth::v3::{
@@ -64,6 +64,14 @@ macro_rules! api_struct {
         }
     };
 }
+
+mod geology;
+pub use geology::{
+    AnchoredLinkDto, AnchoredRecordDto, AnchoredResponse, DEFAULT_SECTION_SAMPLES, EventKindCount,
+    EventRecordDto, EventsResponse, LINK_ROLES, MAX_SECTION_SAMPLES, RockAtDepthResponse,
+    RockClassDto, SectionColumnDto, SectionFeatureDto, SectionResponse, SectionUnitDto,
+    anchored_kind, payload_links,
+};
 
 api_struct! {
     /// Body of every non-2xx JSON response.
@@ -170,6 +178,8 @@ api_struct! {
         pub sim_time_s: f64,
         pub face_res: u32,
         pub cell_count: usize,
+        /// Planet radius (m) of the snapshot (`body_params.radius_m`).
+        pub radius_m: f64,
         pub catalog_digest: String,
         pub fields: Vec<FieldSummary>,
         pub materials: Vec<MaterialSummary>,
@@ -591,6 +601,18 @@ pub fn type_docs() -> Vec<TypeDoc> {
         type_doc::<ContinuousDiff>(),
         type_doc::<CategoricalDiff>(),
         type_doc::<DiffResponse>(),
+        type_doc::<EventRecordDto>(),
+        type_doc::<EventKindCount>(),
+        type_doc::<EventsResponse>(),
+        type_doc::<AnchoredLinkDto>(),
+        type_doc::<AnchoredRecordDto>(),
+        type_doc::<AnchoredResponse>(),
+        type_doc::<SectionUnitDto>(),
+        type_doc::<SectionColumnDto>(),
+        type_doc::<SectionFeatureDto>(),
+        type_doc::<SectionResponse>(),
+        type_doc::<RockClassDto>(),
+        type_doc::<RockAtDepthResponse>(),
         type_doc::<FailureHeaderDto>(),
         type_doc::<FailureDto>(),
         type_doc::<FailuresResponse>(),
@@ -738,6 +760,66 @@ pub fn schema() -> ApiSchema {
                 },
                 JSON,
                 LocateResponse::NAME,
+            ),
+            endpoint(
+                &format!("{epoch_path}/events"),
+                vec![],
+                JSON,
+                EventsResponse::NAME,
+            ),
+            endpoint(
+                &format!("{epoch_path}/anchored"),
+                vec![],
+                JSON,
+                AnchoredResponse::NAME,
+            ),
+            endpoint(
+                &format!("{epoch_path}/section"),
+                vec![
+                    p(
+                        "lat0",
+                        "f64",
+                        true,
+                        "latitude of point A in degrees, -90..90",
+                    ),
+                    p(
+                        "lon0",
+                        "f64",
+                        true,
+                        "longitude of point A in degrees east of +Z",
+                    ),
+                    p(
+                        "lat1",
+                        "f64",
+                        true,
+                        "latitude of point B in degrees, -90..90",
+                    ),
+                    p(
+                        "lon1",
+                        "f64",
+                        true,
+                        "longitude of point B in degrees east of +Z",
+                    ),
+                    p(
+                        "n",
+                        "u32",
+                        false,
+                        "samples along the shorter great-circle arc, 2..=2048; defaults to 256",
+                    ),
+                ],
+                JSON,
+                SectionResponse::NAME,
+            ),
+            endpoint(
+                &format!("{epoch_path}/rock_at_depth"),
+                vec![p(
+                    "depth_m",
+                    "f64",
+                    true,
+                    "depth below the local solid surface in metres, >= 0",
+                )],
+                JSON,
+                RockAtDepthResponse::NAME,
             ),
             endpoint(
                 "/api/v3/diff",
@@ -1013,12 +1095,7 @@ fn sid(id: StableId) -> String {
 }
 
 fn kind_name(kind: AnchoredKindId) -> String {
-    match kind {
-        ANCHORED_KIND_ORE_DEPOSIT => "ore_deposit".to_string(),
-        ANCHORED_KIND_DIP_DOMAIN => "dip_domain".to_string(),
-        ANCHORED_KIND_INTRUSIVE_CONTACT => "intrusive_contact".to_string(),
-        AnchoredKindId(k) => format!("kind_0x{k:08x}"),
-    }
+    anchored_kind(kind).0
 }
 
 fn material(model: &ReadModel, id: MaterialId) -> DeepTimeResult<MaterialSummary> {
@@ -1158,21 +1235,6 @@ fn summary(svc: &StudioStoreService, run_id: &str, epoch: u64) -> ApiResult<Epoc
             })
         })
         .collect::<DeepTimeResult<_>>()?;
-    let mut counts: BTreeMap<AnchoredKindId, AnchoredCount> = BTreeMap::new();
-    for h in &m.anchored_headers {
-        let c = counts.entry(h.kind_id).or_insert_with(|| AnchoredCount {
-            kind_id: h.kind_id.0,
-            kind: kind_name(h.kind_id),
-            alive: 0,
-            tombstoned: 0,
-            unborn: 0,
-        });
-        match life_status(h.birth_time_s, h.death_time_s, m.sim_time_s) {
-            "unborn" => c.unborn += 1,
-            "tombstoned" => c.tombstoned += 1,
-            _ => c.alive += 1,
-        }
-    }
     Ok(EpochSummary {
         run_id: run_id.to_string(),
         run_identity: hex(m.run_id.0),
@@ -1182,10 +1244,11 @@ fn summary(svc: &StudioStoreService, run_id: &str, epoch: u64) -> ApiResult<Epoc
         sim_time_s: m.sim_time_s,
         face_res: m.face_res,
         cell_count: m.cell_count(),
+        radius_m: m.body_params.radius_m,
         catalog_digest: hex(m.catalog_digest().0),
         fields,
         materials,
-        anchored_counts: counts.into_values().collect(),
+        anchored_counts: geology::anchored_counts(&m),
         event_count: m.events.len(),
         province_count: m.provinces.nodes.len(),
     })
@@ -1790,6 +1853,22 @@ fn route(
         ["api", "v3", "runs", run, "epochs", epoch, "locate"] => Ok(json_response(
             200,
             &locate(svc, run, parse_epoch(epoch)?, q)?,
+        )),
+        ["api", "v3", "runs", run, "epochs", epoch, "events"] => Ok(json_response(
+            200,
+            &geology::events(svc, run, parse_epoch(epoch)?, q)?,
+        )),
+        ["api", "v3", "runs", run, "epochs", epoch, "anchored"] => Ok(json_response(
+            200,
+            &geology::anchored(svc, run, parse_epoch(epoch)?, q)?,
+        )),
+        ["api", "v3", "runs", run, "epochs", epoch, "section"] => Ok(json_response(
+            200,
+            &geology::section(svc, run, parse_epoch(epoch)?, q)?,
+        )),
+        ["api", "v3", "runs", run, "epochs", epoch, "rock_at_depth"] => Ok(json_response(
+            200,
+            &geology::rock_at_depth(svc, run, parse_epoch(epoch)?, q)?,
         )),
         ["api", "v3", "diff"] => Ok(json_response(200, &diff(svc, q)?)),
         ["api", "v3", "jobs"] => {

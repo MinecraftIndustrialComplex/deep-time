@@ -13,6 +13,7 @@ deeptime-model.workspace = true
 deeptime-live.workspace = true
 deeptime-core.workspace = true
 deeptime-synth.workspace = true
+deeptime-physics.workspace = true
 deeptime-format.workspace = true
 png.workspace = true
 serde.workspace = true
