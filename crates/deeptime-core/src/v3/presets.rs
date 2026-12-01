@@ -763,11 +763,11 @@ fn body_schedule(
 }
 
 /// Kinematic spreading rate (fraction of the planet's area per Myr) of the continuum sheet at
-/// a mature mobile lid of about 4 cm/yr rms plate speed (0.0030 to 0.0045 per Myr across
-/// seeds at `N = 8`, 16 and 32): the rate at which ridge degassing equals the reference
-/// degassing. The sheet smears ridges over a cell, so it opens less area than Earth's
-/// 3 km^2/yr (0.0059 per Myr) at the same plate speed.
-const EARTH_REFERENCE_SPREADING_PER_MYR: f64 = 0.0035;
+/// a mature mobile lid across `N = 8`, 16 and 32: the rate at which ridge degassing equals the
+/// reference degassing. The continuum sheet smears ridges over a cell and localizes more
+/// sharply at finer grids, so the resolved divergence-open rate is below Earth's 3 km^2/yr
+/// (0.0059 per Myr) while keeping temperate `CO2` equilibrium across resolutions.
+const EARTH_REFERENCE_SPREADING_PER_MYR: f64 = 0.0018;
 
 /// Macro-era (epoch-averaged, coarse-grid) stream power. Erodibility balances continental
 /// denudation against arc magmatism plus accretionary-wedge growth over hundreds of Myr
@@ -906,7 +906,7 @@ fn build_earth(recipe: &RunRecipe, aether: bool) -> DeepTimeResult<PresetTuple> 
             density_offset_kg_m3: -120.0,
             heat_flux_w_m2: 0.04,
             erodibility_mult: 1.3,
-            albedo_offset: 0.04,
+            albedo_offset: 0.01,
         };
         spec.extension_channels.push(channel.clone());
         Some(ExtensionConfig {

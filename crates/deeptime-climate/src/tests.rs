@@ -1882,6 +1882,78 @@ fn satellite_relief_shade_contrast_and_bathymetric_tones() {
     assert_eq!(open_water_rgb(&t, 0.0), t.shallow_bottom.rgb);
 }
 
+#[test]
+fn satellite_growing_season_rgb_preserves_broadband_snow_albedo() {
+    let m = mesh(8);
+    let n = m.cell_count();
+    let table = ReflectanceTable::earthlike().unwrap();
+    let mut sweep = crate::topography_sweep::TopographySweep {
+        monthly_t_surf_k: (0..12)
+            .map(|mo| vec![273.15 + 10.0 + 10.0 * (mo as f64 * 0.5).sin(); n])
+            .collect(),
+        monthly_precip_kg_m2_s: vec![vec![0.0; n]; 12],
+        monthly_orographic_kg_m2_s: vec![vec![0.0; n]; 12],
+        monthly_evaporation_kg_m2_s: vec![vec![0.0; n]; 12],
+        annual_precip_mm: vec![1_200.0; n],
+        annual_pet_mm: vec![800.0; n],
+        annual_runoff_mm: vec![400.0; n],
+        aridity: vec![1.5; n],
+        ela_m: vec![4_000.0; n],
+        glaciated: vec![false; n],
+        koppen: vec![KoppenClass::Dfb; n],
+        snow_cover: vec![0.35; n],
+        hydrology: crate::topography_sweep::HydrologyForcing {
+            monthly_rain_kg_m2_s: vec![vec![0.0; n]; 12],
+            monthly_snow_kg_m2_s: vec![vec![0.0; n]; 12],
+            monthly_pet_kg_m2_s: vec![vec![0.0; n]; 12],
+            annual_runoff_m_yr: vec![0.4; n],
+        },
+        water_budget_rel_residual: 0.0,
+        sweeps_per_month: [1; 12],
+    };
+    let elev = vec![300.0; n];
+    let land = vec![1.0; n];
+    let zero = vec![0.0; n];
+    let comp = render_composite(
+        &m,
+        &table,
+        &sweep,
+        &SatelliteInputs {
+            elevation_m: &elev,
+            land_frac: &land,
+            sea_ice_cover: &zero,
+            glacier_frac: &zero,
+            bio_cover: 1.0,
+        },
+    )
+    .unwrap();
+    // Seasonal winter snow (35% of the year) still lifts broadband surface_albedo for EBM
+    // coupling, while visible RGB shows the green temperate forest rather than bleaching white.
+    let [r, g, b] = comp.rgb[0];
+    assert!(
+        g > r && g > b,
+        "temperate forest must stay green, got {:?}",
+        comp.rgb[0]
+    );
+    assert!(comp.surface_albedo[0] > comp.land_albedo[0] + 0.15);
+    // Persistent snowpack (90% of the year) still renders bright white.
+    sweep.snow_cover.fill(0.9);
+    let comp_snow = render_composite(
+        &m,
+        &table,
+        &sweep,
+        &SatelliteInputs {
+            elevation_m: &elev,
+            land_frac: &land,
+            sea_ice_cover: &zero,
+            glacier_frac: &zero,
+            bio_cover: 1.0,
+        },
+    )
+    .unwrap();
+    assert!(comp_snow.rgb[0][0] > 200 && comp_snow.rgb[0][1] > 200 && comp_snow.rgb[0][2] > 200);
+}
+
 // ---------------------------------------------------------------- timing
 
 /// Release timing of `EbmOperators::build` + one `run_year` at N = 32 and N = 64 (run with

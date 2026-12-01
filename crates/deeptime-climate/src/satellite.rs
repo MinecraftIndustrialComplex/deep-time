@@ -321,6 +321,19 @@ pub fn render_composite(
             glacier,
             inputs.bio_cover,
         );
+        // For the visible Blue-Marble mosaic, show growing-season vegetation over mid-latitude
+        // seasonal winter snow while preserving persistent snowpack and glaciers (broadband
+        // albedos below still use the full annual-mean `lc`).
+        let vis_snow = smoothstep(0.45, 0.85, sweep.snow_cover[c]);
+        let vis_lc = land_cover(
+            t_ann,
+            t_hot,
+            sweep.annual_precip_mm[c],
+            sweep.aridity[c],
+            vis_snow,
+            glacier,
+            inputs.bio_cover,
+        );
         let f = inputs.land_frac[c];
         let ai = inputs.sea_ice_cover[c];
         let depth = (-inputs.elevation_m[c]).max(0.0);
@@ -333,7 +346,7 @@ pub fn render_composite(
         let open = open_water_rgb(table, depth);
         let water: [f64; 3] =
             std::array::from_fn(|b| (1.0 - ai) * open[b] * floor_shade + ai * table.sea_ice.rgb[b]);
-        let land_rgb: [f64; 3] = std::array::from_fn(|b| lc.mix(table, |r| r.rgb[b]));
+        let land_rgb: [f64; 3] = std::array::from_fn(|b| vis_lc.mix(table, |r| r.rgb[b]));
         // Broadband albedos: land cover, open water and sea ice only (no relief, no depth).
         let land_bb = lc.mix(table, |r| r.broadband);
         let water_bb = (1.0 - ai) * table.deep_ocean.broadband + ai * table.sea_ice.broadband;
