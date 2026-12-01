@@ -426,6 +426,7 @@ pub struct DeltaDescriptor {
     pub plain_area_m2: f64,
     pub mouths: u8,
     /// Avulsion node distance above the shoreline (backwater length `d / S`, m).
+    #[serde(with = "crate::serde_nonfinite_f64")]
     pub avulsion_length_m: f64,
 }
 

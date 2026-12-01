@@ -232,6 +232,7 @@ pub struct Lake {
     pub pit_cell: u32,
     /// Sill cell through which it overflows (open) or would overflow (closed).
     pub sill_cell: u32,
+    #[serde(with = "crate::serde_nonfinite_f64")]
     pub sill_m: f64,
     pub level_m: f64,
     pub area_m2: f64,

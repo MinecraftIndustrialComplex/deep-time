@@ -657,3 +657,19 @@ fn explicit_errors_persist_loadable_failure_bundles() {
     assert!(store.read_failure(err.failure_bundle_path.unwrap()).is_ok());
     assert_eq!(store.failure_bundles().unwrap().len(), 1);
 }
+
+#[test]
+fn marslike_finisher_checkpoints_endorheic_infinity_sills_cleanly() {
+    let (_dir, store) = fresh_store("mars-finisher-ckpt");
+    let mut eng = CoupledEngine::new(
+        recipe(PresetKind::Marslike, 7, 10.0, 2),
+        SerialExecutor,
+        Arc::new(NoopObserver),
+        Some(store.clone()),
+    )
+    .unwrap();
+    let report = eng.run_to_completion().unwrap();
+    assert_eq!(report.final_epoch, 4);
+    let reloaded = store.load_read_model(report.final_epoch).unwrap();
+    assert_eq!(reloaded.compute_planet_id(), report.final_planet_id);
+}
