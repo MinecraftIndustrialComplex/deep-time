@@ -10,18 +10,27 @@
 //! * [`evaluator`]: `MaterialEvaluator` composing immutable base geology with an uncached
 //!   `deeptime-live` overlay, the per-section chunk compiler, and zero-allocation supercruise
 //!   `query_surface_bounds`.
+//! * [`bvh`] and [`program`]: full-footprint feature lookup and reusable chunk intervals.
+//! * [`mesoscale`] and [`sdf`]: optional planet-frame relief and bounded 3D modifiers.
 //! * [`lod`]: the 14-level Planetarium LOD reducer contract.
 //! * [`fixtures`]: deterministic walking-skeleton fixture planets.
 
+pub mod bvh;
 pub mod evaluator;
 pub mod fixtures;
 pub mod lod;
 pub mod math;
+pub mod mesoscale;
+pub mod program;
 pub mod projection;
+pub mod sdf;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_accel;
 
+pub use bvh::{DisplacedSupport, FaceSpatialBvh};
 pub use evaluator::{
     ANCHORED_KIND_DIP_DOMAIN, ANCHORED_KIND_INTRUSIVE_CONTACT, ANCHORED_KIND_ORE_DEPOSIT,
     BaseColumnSample, ColumnSample, CompiledChunk, CompiledSection, ContactHit, MaterialEvaluator,
@@ -29,7 +38,10 @@ pub use evaluator::{
 };
 pub use fixtures::{fantasy_channel_specimen, non_silicate_ice_specimen, two_age_specimen};
 pub use lod::{LodSample, MAX_LOD_LEVEL, sample_lod_cell};
+pub use mesoscale::{MesoscaleInputs, MesoscaleRefinement};
+pub use program::{ChunkGeologyOptions, ChunkGeologyProgram};
 pub use projection::{
     CellIsometry, ProjectedPoint, QuarterTurn, RadialMap, RadialSpan, SeamBandCell,
     WorldProjection, elev_m_to_y, y_to_depth_below_surface_m, y_to_elev_m,
 };
+pub use sdf::{SdfBox, SdfModifier, SdfModifiers, VerticalWarp};

@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: MPL-2.0
+//! 2D convective mantle buoyancy shell on the cubed sphere and Hoggard-scaled dynamic
+//! topography (docs/science/01 §2.12).
+//!
+//! `delta_t_k` is the depth-averaged mantle temperature anomaly over the shell depth `D_eff`
+//! (zero area-weighted mean). It evolves by implicit-Euler
+//!
+//! ```text
+//! (1 + dt / tau) dT - dt kappa_e lap(dT) = dT_old + dt [ q_ref psi(h_felsic) / (rho c D_eff)
+//!                                                       - S(x) dT_slab h_s / (D_eff tau_slab)
+//!                                                       + swell(x) / tau ]
+//! ```
+//!
+//! where `tau = D_eff^2 / (pi^2 kappa)` is the thermal relaxation time of the shell, `psi` is
+//! the continental insulation fraction (thermal blanketing, which warms sub-continental mantle
+//! over 50 to 150 Myr and drives supercontinent breakup), `S(x)` is the dimensionless slab
+//! occupancy written by tectonics, and `swell` is the optional plume swell target. The diffusion
+//! operator is the kernel's dual-mesh SPD scalar Laplacian, solved by deterministic PCG.
+//!
+//! Dynamic topography lives strictly outside Airy isostasy and flexure:
+//! `h_dyn = C_dyn alpha rho_m / (rho_m - rho_w) D_eff dT`, projected to zero area-weighted mean.
+
+use deeptime_kernel::mesh::{CubedSphere, dot3};
+use deeptime_kernel::solver::{
+    LinearSolver, PreconditionerKind, SolveReport, SolverConfig, SpdMatrix,
+    assemble_scalar_laplacian,
+};
+use deeptime_model::{DeepTimeError, DeepTimeResult, PlanetSpec};
+use serde::{Deserialize, Serialize};
+
+const STAGE: &str = "mantle.shell_2d";
+
+/// Parameters of the buoyancy shell. [`ShellParams::from_spec`] takes gravity, mantle density
+/// and ocean presence from the planet; the rest are physical shell constants.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShellParams {
+    pub gravity_m_s2: f64,
+    pub mantle_density_kg_m3: f64,
+    /// `rho_w` in the dynamic-topography load (0 on an airless world).
+    pub water_density_kg_m3: f64,
+    pub thermal_expansion_per_k: f64,
+    pub mantle_heat_capacity_j_kg_k: f64,
+    pub thermal_diffusivity_m2_s: f64,
+    /// Effective depth of the buoyancy shell (m).
+    pub shell_depth_m: f64,
+    /// Viscous-flow compensation factor `C_dyn`, 0.1 to 0.3 at 1,000 to 3,000 km wavelengths.
+    pub dynamic_compensation: f64,
+    /// Eddy diffusivity of the smoothed global flow (m^2/s).
+    pub eddy_diffusivity_m2_s: f64,
+    /// Maximum fraction of the reference mantle heat flux blocked under thick felsic crust.
+    pub blanket_max_fraction: f64,
+    /// Felsic thickness giving half of the maximum blanketing (m).
+    pub blanket_half_thickness_m: f64,
+    /// Mean cold anomaly of a subducting slab relative to ambient mantle (K).
+    pub slab_cold_anomaly_k: f64,
+    pub slab_thickness_m: f64,
+    /// Slab sinking speed through the shell (m/s).
+    pub slab_sink_speed_m_s: f64,
+    /// Basal traction coupling `epsilon` of the buoyancy pressure gradient (weak, order 0.01).
+    pub traction_coupling: f64,
+}
+
+impl ShellParams {
+    pub fn from_spec(spec: &PlanetSpec) -> DeepTimeResult<Self> {
+        spec.validate()?;
+        let p = Self {
+            gravity_m_s2: spec.gravity_m_s2,
+            mantle_density_kg_m3: spec.mantle_density_kg_m3,
+            water_density_kg_m3: if spec.ocean_water_mass_kg > 0.0 {
+                1_000.0
+            } else {
+                0.0
+            },
+            thermal_expansion_per_k: 3.0e-5,
+            mantle_heat_capacity_j_kg_k: 1_200.0,
+            thermal_diffusivity_m2_s: 1.0e-6,
+            shell_depth_m: 300.0e3,
+            dynamic_compensation: 0.3,
+            eddy_diffusivity_m2_s: 3.0e-4,
+            blanket_max_fraction: 0.75,
+            blanket_half_thickness_m: 10.0e3,
+            slab_cold_anomaly_k: 600.0,
+            slab_thickness_m: 100.0e3,
+            slab_sink_speed_m_s: 4.7e-10,
+            traction_coupling: 0.01,
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    pub fn validate(&self) -> DeepTimeResult<()> {
+        let positive = [
+            ("gravity_m_s2", self.gravity_m_s2),
+            ("mantle_density_kg_m3", self.mantle_density_kg_m3),
+            ("thermal_expansion_per_k", self.thermal_expansion_per_k),
+            (
+                "mantle_heat_capacity_j_kg_k",
+                self.mantle_heat_capacity_j_kg_k,
+            ),
+            ("thermal_diffusivity_m2_s", self.thermal_diffusivity_m2_s),
+            ("shell_depth_m", self.shell_depth_m),
+            ("dynamic_compensation", self.dynamic_compensation),
+            ("eddy_diffusivity_m2_s", self.eddy_diffusivity_m2_s),
+            ("blanket_half_thickness_m", self.blanket_half_thickness_m),
+            ("slab_cold_anomaly_k", self.slab_cold_anomaly_k),
+            ("slab_thickness_m", self.slab_thickness_m),
+            ("slab_sink_speed_m_s", self.slab_sink_speed_m_s),
+        ];
+        for (name, v) in positive {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(DeepTimeError::invalid_config(format!(
+                    "shell param {name} must be finite and > 0, got {v}"
+                )));
+            }
+        }
+        if !(0.0..=1.0).contains(&self.blanket_max_fraction) {
+            return Err(DeepTimeError::invalid_config(
+                "blanket_max_fraction must lie in [0, 1]",
+            ));
+        }
+        if !(self.traction_coupling.is_finite() && self.traction_coupling >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "traction_coupling must be finite and >= 0",
+            ));
+        }
+        if !(self.water_density_kg_m3.is_finite()
+            && (0.0..self.mantle_density_kg_m3).contains(&self.water_density_kg_m3))
+        {
+            return Err(DeepTimeError::invalid_config(
+                "water_density_kg_m3 must lie in [0, mantle density)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Thermal relaxation time `D^2 / (pi^2 kappa)` of an anomaly across the shell (s).
+    pub fn relaxation_time_s(&self) -> f64 {
+        self.shell_depth_m * self.shell_depth_m
+            / (std::f64::consts::PI.powi(2) * self.thermal_diffusivity_m2_s)
+    }
+
+    /// Dynamic topography per kelvin of shell anomaly (m/K).
+    pub fn topography_gain_m_per_k(&self) -> f64 {
+        self.dynamic_compensation * self.thermal_expansion_per_k * self.mantle_density_kg_m3
+            / (self.mantle_density_kg_m3 - self.water_density_kg_m3)
+            * self.shell_depth_m
+    }
+
+    /// Continental insulation fraction `psi(h)` for felsic thickness `h` (m).
+    pub fn blanket_fraction(&self, h_felsic_m: f64) -> f64 {
+        self.blanket_max_fraction * h_felsic_m / (h_felsic_m + self.blanket_half_thickness_m)
+    }
+}
+
+/// Per-step forcing fields (one value per cell).
+#[derive(Clone, Copy, Debug)]
+pub struct ShellForcing<'a> {
+    /// Reference mantle surface heat flux (W/m^2), e.g. the 1D model's `surface_heat_flow`.
+    pub q_reference_w_m2: f64,
+    pub h_felsic_m: &'a [f64],
+    /// Dimensionless slab occupancy `S(x)` in `[0, 1]`.
+    pub slab_state: &'a [f64],
+    /// Optional plume swell target temperature anomaly (K).
+    pub plume_swell_k: Option<&'a [f64]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellStepReport {
+    pub solve: SolveReport,
+    /// Area-weighted mean removed from the solution to hold the zero-mean conservation (K).
+    pub removed_mean_k: f64,
+}
+
+/// Evolving 2D shell state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MantleShell {
+    pub params: ShellParams,
+    pub time_s: f64,
+    /// Depth-averaged temperature anomaly (K), zero area-weighted mean.
+    pub delta_t_k: Vec<f64>,
+    /// Dynamic topography (m), zero area-weighted mean, outside Airy and flexure.
+    pub h_dyn_m: Vec<f64>,
+}
+
+fn check_len(name: &str, len: usize, n: usize) -> DeepTimeResult<()> {
+    if len == n {
+        Ok(())
+    } else {
+        Err(DeepTimeError::invalid_config(format!(
+            "{name} has {len} values for {n} cells"
+        )))
+    }
+}
+
+/// Area-weighted mean of `field` over the mesh.
+pub fn area_mean(mesh: &CubedSphere, field: &[f64]) -> f64 {
+    let total: f64 = mesh.area_m2.iter().sum();
+    mesh.area_m2
+        .iter()
+        .zip(field)
+        .map(|(a, f)| a * f)
+        .sum::<f64>()
+        / total
+}
+
+fn remove_area_mean(mesh: &CubedSphere, field: &mut [f64]) -> f64 {
+    let mean = area_mean(mesh, field);
+    field.iter_mut().for_each(|f| *f -= mean);
+    mean
+}
+
+impl MantleShell {
+    pub fn new(mesh: &CubedSphere, params: ShellParams) -> DeepTimeResult<Self> {
+        params.validate()?;
+        let n = mesh.cell_count();
+        Ok(Self {
+            params,
+            time_s: 0.0,
+            delta_t_k: vec![0.0; n],
+            h_dyn_m: vec![0.0; n],
+        })
+    }
+
+    fn operator(&self, mesh: &CubedSphere, dt_s: f64) -> DeepTimeResult<SpdMatrix> {
+        let n = mesh.cell_count();
+        let lap = assemble_scalar_laplacian(mesh, &vec![self.params.eddy_diffusivity_m2_s; n])?;
+        let area_ref = mesh.area_m2.iter().sum::<f64>() / n as f64;
+        let mut a = lap.csr().clone();
+        a.vals.iter_mut().for_each(|v| *v *= dt_s / area_ref);
+        let relax = 1.0 + dt_s / self.params.relaxation_time_s();
+        for (i, area) in mesh.area_m2.iter().enumerate() {
+            a.add(i, i as u32, area * relax / area_ref)?;
+        }
+        SpdMatrix::new(a, None)
+    }
+
+    /// Advances the anomaly by `dt_s` and refreshes `h_dyn_m`.
+    pub fn step(
+        &mut self,
+        mesh: &CubedSphere,
+        dt_s: f64,
+        forcing: &ShellForcing<'_>,
+    ) -> DeepTimeResult<ShellStepReport> {
+        let n = mesh.cell_count();
+        check_len("delta_t_k", self.delta_t_k.len(), n)?;
+        check_len("h_felsic_m", forcing.h_felsic_m.len(), n)?;
+        check_len("slab_state", forcing.slab_state.len(), n)?;
+        if let Some(swell) = forcing.plume_swell_k {
+            check_len("plume_swell_k", swell.len(), n)?;
+        }
+        if !(dt_s.is_finite() && dt_s > 0.0) {
+            return Err(DeepTimeError::invalid_config(format!(
+                "shell dt must be finite and > 0, got {dt_s}"
+            )));
+        }
+        if !(forcing.q_reference_w_m2.is_finite() && forcing.q_reference_w_m2 >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "q_reference_w_m2 must be finite and >= 0",
+            ));
+        }
+        let p = &self.params;
+        let blanket_scale = forcing.q_reference_w_m2
+            / (p.mantle_density_kg_m3 * p.mantle_heat_capacity_j_kg_k * p.shell_depth_m);
+        let slab_rate = p.slab_cold_anomaly_k * p.slab_thickness_m * p.slab_sink_speed_m_s
+            / (p.shell_depth_m * p.shell_depth_m);
+        let tau = p.relaxation_time_s();
+        let mut rhs = Vec::with_capacity(n);
+        for i in 0..n {
+            let h = forcing.h_felsic_m[i];
+            let s = forcing.slab_state[i];
+            if !(h.is_finite() && h >= 0.0) {
+                return Err(DeepTimeError::invalid_config(format!(
+                    "h_felsic_m[{i}] = {h} must be finite and >= 0"
+                )));
+            }
+            if !(s.is_finite() && (0.0..=1.0).contains(&s)) {
+                return Err(DeepTimeError::invalid_config(format!(
+                    "slab_state[{i}] = {s} must lie in [0, 1]"
+                )));
+            }
+            let mut src = blanket_scale * p.blanket_fraction(h) - slab_rate * s;
+            if let Some(swell) = forcing.plume_swell_k {
+                src += swell[i] / tau;
+            }
+            rhs.push(mesh.area_m2[i] * (self.delta_t_k[i] + dt_s * src));
+        }
+        let area_ref = mesh.area_m2.iter().sum::<f64>() / n as f64;
+        rhs.iter_mut().for_each(|v| *v /= area_ref);
+        let a = self.operator(mesh, dt_s)?;
+        let solver = LinearSolver::new(SolverConfig::new(STAGE, PreconditionerKind::Jacobi));
+        let (mut x, report) = solver.solve(&a, &rhs, Some(&self.delta_t_k))?;
+        let removed = remove_area_mean(mesh, &mut x);
+        self.delta_t_k = x;
+        self.time_s += dt_s;
+        self.refresh_dynamic_topography(mesh)?;
+        Ok(ShellStepReport {
+            solve: report,
+            removed_mean_k: removed,
+        })
+    }
+
+    /// Recomputes `h_dyn_m` from `delta_t_k` (zero-mean projection included).
+    pub fn refresh_dynamic_topography(&mut self, mesh: &CubedSphere) -> DeepTimeResult<()> {
+        check_len("delta_t_k", self.delta_t_k.len(), mesh.cell_count())?;
+        let gain = self.params.topography_gain_m_per_k();
+        self.h_dyn_m = self.delta_t_k.iter().map(|t| gain * t).collect();
+        remove_area_mean(mesh, &mut self.h_dyn_m);
+        Ok(())
+    }
+
+    /// Basal mantle drag traction proxy `-eps rho g alpha D^2 grad(dT)` as `(east, north)`
+    /// components (Pa) per cell, ready for `body_force_rhs`.
+    pub fn basal_traction_pa(&self, mesh: &CubedSphere) -> DeepTimeResult<Vec<[f64; 2]>> {
+        let p = &self.params;
+        let scale = -p.traction_coupling
+            * p.mantle_density_kg_m3
+            * p.gravity_m_s2
+            * p.thermal_expansion_per_k
+            * p.shell_depth_m
+            * p.shell_depth_m;
+        Ok(tangent_gradient(mesh, &self.delta_t_k)?
+            .into_iter()
+            .map(|g| [scale * g[0], scale * g[1]])
+            .collect())
+    }
+}
+
+/// Least-squares surface gradient of a cell field as `(east, north)` components per unit length,
+/// fitted over each cell's 9 (or 8) point stencil in the local tangent plane.
+pub fn tangent_gradient(mesh: &CubedSphere, field: &[f64]) -> DeepTimeResult<Vec<[f64; 2]>> {
+    let n = mesh.cell_count();
+    check_len("field", field.len(), n)?;
+    let r = mesh.radius_m();
+    let mut out = Vec::with_capacity(n);
+    for c in 0..n {
+        let (mut sxx, mut sxy, mut syy, mut bx, mut by) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &j in &mesh.stencil_of(c)[1..] {
+            let j = j as usize;
+            let d = [
+                mesh.pos[j][0] - mesh.pos[c][0],
+                mesh.pos[j][1] - mesh.pos[c][1],
+                mesh.pos[j][2] - mesh.pos[c][2],
+            ];
+            let (dx, dy) = (r * dot3(d, mesh.east[c]), r * dot3(d, mesh.north[c]));
+            let df = field[j] - field[c];
+            sxx += dx * dx;
+            sxy += dx * dy;
+            syy += dy * dy;
+            bx += dx * df;
+            by += dy * df;
+        }
+        let det = sxx * syy - sxy * sxy;
+        if !(det.is_finite() && det > 0.0) {
+            return Err(DeepTimeError::numerical_divergence(
+                STAGE,
+                0,
+                format!("degenerate gradient stencil at cell {c}"),
+            ));
+        }
+        out.push([(syy * bx - sxy * by) / det, (sxx * by - sxy * bx) / det]);
+    }
+    Ok(out)
+}

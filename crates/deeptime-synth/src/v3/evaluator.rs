@@ -26,6 +26,7 @@
 //! `death_time_s <= sim_time_s` are tombstones: kept in the model for history, not rendered.
 //! Other kinds (volcano, ruin, ...) carry no voxel geometry in this evaluator.
 
+use super::bvh::{DisplacedSupport, FaceSpatialBvh};
 use super::math::{
     angle_between, cross3, dot3, fbm3, norm3, scale3, sin_cos, splitmix64, sub3, unit3,
 };
@@ -41,7 +42,7 @@ use deeptime_model::{
     ReadModel, StableId,
 };
 use deeptime_noddy::windowed::bump;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const ANCHORED_KIND_ORE_DEPOSIT: AnchoredKindId = AnchoredKindId(0x0001_0001);
 pub const ANCHORED_KIND_DIP_DOMAIN: AnchoredKindId = AnchoredKindId(0x0001_0002);
@@ -59,8 +60,8 @@ const CRUST_CONDUCTIVITY: f64 = 2.5;
 /// Freezing point (K) separating a liquid ocean fill from a frozen one.
 const FREEZING_K: f64 = 273.15;
 /// Cave carving window below the local solid surface, in blocks.
-const CAVE_MIN_DEPTH_BLOCKS: f64 = 4.0;
-const CAVE_MAX_DEPTH_BLOCKS: f64 = 96.0;
+pub(super) const CAVE_MIN_DEPTH_BLOCKS: f64 = 4.0;
+pub(super) const CAVE_MAX_DEPTH_BLOCKS: f64 = 96.0;
 const CAVE_THRESHOLD: f64 = 0.42;
 
 const SURFACE_ELEVATION: &str = "surface.elevation_m";
@@ -105,7 +106,7 @@ impl VoxelMaterial {
             && self.fallout_kg_m2.to_bits() == other.fallout_kg_m2.to_bits()
     }
 
-    fn air(temperature_k: f32) -> Self {
+    pub(super) fn air(temperature_k: f32) -> Self {
         Self {
             kind: VoxelKind::Air,
             material_id: None,
@@ -116,6 +117,13 @@ impl VoxelMaterial {
             fallout_kg_m2: 0.0,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CrustHost {
+    material: Option<MaterialId>,
+    formation: StableId,
+    ore_grade: f32,
 }
 
 /// Ore deposit hit for one column.
@@ -319,6 +327,7 @@ pub struct MaterialEvaluator {
     climate_temp: Option<FieldId>,
     is_ice: Vec<bool>,
     features: Vec<Feature>,
+    feature_bvh: OnceLock<DeepTimeResult<FaceSpatialBvh>>,
     channels: Vec<ExtensionChannel>,
     detail_seed: u64,
     cave_seed: u64,
@@ -605,6 +614,7 @@ impl MaterialEvaluator {
             climate_temp,
             is_ice,
             features,
+            feature_bvh: OnceLock::new(),
             channels,
             m_nominal,
         })
@@ -781,11 +791,79 @@ impl MaterialEvaluator {
     }
 
     fn base_column_at(&self, p: &ProjectedPoint) -> DeepTimeResult<BaseColumnSample> {
+        self.base_column_with_candidates(p, None, 0.0)
+    }
+
+    pub(super) fn feature_bvh(&self) -> DeepTimeResult<&FaceSpatialBvh> {
+        self.feature_bvh
+            .get_or_init(|| self.build_feature_bvh())
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn build_feature_bvh(&self) -> DeepTimeResult<FaceSpatialBvh> {
+        let vb = self.projection.vertical();
+        let radius = self.model.body_params.radius_m;
+        let supports = self.features.iter().enumerate().flat_map(|(index, f)| {
+            let footprint = (f.footprint_m / self.m_nominal).max(f.rule.min_footprint_units);
+            let isotropic = f.rule.isotropic_in_realized_units;
+            let cylindrical = self.projection.kind() == ProjectionKind::Cylindrical;
+            // The net chart Jacobian has operator norm at most 2 * nominal.
+            // The cylindrical maximum is nominal. Margins bound rounding in
+            // the inverse metric outside the cylindrical polar caps.
+            let scale = match (isotropic, cylindrical) {
+                (true, false) => 2.001,
+                (true, true) => 1.001,
+                (false, _) => 1.0,
+            };
+            let support = DisplacedSupport {
+                index,
+                center_unit: f.pos,
+                angular_radius: scale * footprint * self.m_nominal / radius,
+                // Depths are surface-relative. In particular an ore winner is
+                // picked before depth tests, so retain the full vertical budget.
+                y_min: vb.min_y,
+                y_max: vb.max_y,
+            };
+            let antipode = isotropic.then(|| DisplacedSupport {
+                center_unit: scale3(f.pos, -1.0),
+                // The reference's degenerate tangent branch also accepts this cap.
+                angular_radius: 1e-14,
+                ..support
+            });
+            let polar_cap = |sign| {
+                (isotropic && cylindrical).then(|| DisplacedSupport {
+                    center_unit: self.projection.net_to_planet([0.0, sign, 0.0]),
+                    // Inside this cap the reference's inverse metric can approach
+                    // singularity. Retain all isotropic records there. Outside,
+                    // the metric condition number is bounded by 1/sin(0.001)^2.
+                    angular_radius: 0.001,
+                    ..support
+                })
+            };
+            [Some(support), antipode, polar_cap(1.0), polar_cap(-1.0)]
+                .into_iter()
+                .flatten()
+        });
+        FaceSpatialBvh::from_displaced_supports(&self.projection, supports)
+    }
+
+    pub(super) fn base_column_with_candidates(
+        &self,
+        p: &ProjectedPoint,
+        candidates: Option<&[usize]>,
+        elevation_offset_m: f64,
+    ) -> DeepTimeResult<BaseColumnSample> {
         let dir = p.dir_unit;
         let (st, ..) = self.stencil(dir);
         let cell = self.locate(dir);
         let elev_buf = self.plane(self.elevation);
         let elevation_m = st.blend(|c| plane_f64(elev_buf, c)) + self.detail_m(dir);
+        let elevation_m = if elevation_offset_m == 0.0 {
+            elevation_m
+        } else {
+            elevation_m + elevation_offset_m
+        };
 
         let interior = {
             let prof = &self.model.interior;
@@ -846,7 +924,19 @@ impl MaterialEvaluator {
         let mut ore: Option<OreHit> = None;
         let mut contact: Option<ContactHit> = None;
         let vb = self.projection.vertical();
-        for f in &self.features {
+        for i in 0..candidates.map_or(self.features.len(), <[usize]>::len) {
+            let f = &self.features[candidates.map_or(i, |indices| indices[i])];
+            if candidates.is_some()
+                && match f.shape {
+                    FeatureShape::Contact { .. } => contact.is_some(),
+                    FeatureShape::Ore { grade, .. } => {
+                        ore.is_some_and(|hit| grade.max(0.0) as f32 <= hit.grade)
+                    }
+                    FeatureShape::Dip { .. } => false,
+                }
+            {
+                continue;
+            }
             let theta = angle_between(dir, f.pos);
             let t = sub3(f.pos, scale3(dir, dot3(dir, f.pos)));
             let tn = norm3(t);
@@ -957,7 +1047,7 @@ impl MaterialEvaluator {
         }
     }
 
-    fn compose(
+    pub(super) fn compose(
         &self,
         bx: i64,
         bz: i64,
@@ -1049,7 +1139,16 @@ impl MaterialEvaluator {
             .layer
     }
 
-    fn voxel_in_column(&self, col: &ColumnSample, by: i32) -> VoxelMaterial {
+    pub(super) fn voxel_in_column(&self, col: &ColumnSample, by: i32) -> VoxelMaterial {
+        self.voxel_with_host(col, by, None)
+    }
+
+    pub(super) fn voxel_with_host(
+        &self,
+        col: &ColumnSample,
+        by: i32,
+        host: Option<CrustHost>,
+    ) -> VoxelMaterial {
         let base = &col.base;
         let vb = self.projection.vertical();
         let air_t = col.overlay.map_or(base.surface_temp_k, |o| o.temp_k);
@@ -1094,21 +1193,11 @@ impl MaterialEvaluator {
             InteriorLayerKind::Crust => {
                 let moho = base.interior.moho_depth_m as f64;
                 temp += base.extension_heat_flux_w_m2 * depth.min(moho) / CRUST_CONDUCTIVITY;
-                let (mut material, mut formation) = match base.contact {
-                    Some(c) if depth >= c.top_depth_m => (Some(c.material), c.stable_id),
-                    _ => self.stratum(base, depth - base.dip_offset_m),
-                };
-                let mut ore_grade = 0.0;
-                if let Some(o) = base.ore
-                    && depth >= o.top_depth_m
-                    && depth <= o.bottom_depth_m
-                {
-                    ore_grade = o.grade;
-                    if o.material.is_some() {
-                        material = o.material;
-                        formation = o.stable_id;
-                    }
-                }
+                let CrustHost {
+                    material,
+                    formation,
+                    ore_grade,
+                } = host.unwrap_or_else(|| self.crust_host(base, depth));
                 let kind = match material {
                     Some(m) if self.is_ice[m.0 as usize] => VoxelKind::Ice,
                     _ => VoxelKind::Bedrock,
@@ -1154,6 +1243,38 @@ impl MaterialEvaluator {
             },
         };
         top_fallout(v)
+    }
+
+    pub(super) fn crust_host(&self, base: &BaseColumnSample, depth: f64) -> CrustHost {
+        let (mut material, mut formation) = match base.contact {
+            Some(c) if depth >= c.top_depth_m => (Some(c.material), c.stable_id),
+            _ => self.stratum(base, depth - base.dip_offset_m),
+        };
+        let mut ore_grade = 0.0;
+        if let Some(o) = base.ore
+            && depth >= o.top_depth_m
+            && depth <= o.bottom_depth_m
+        {
+            ore_grade = o.grade;
+            if o.material.is_some() {
+                material = o.material;
+                formation = o.stable_id;
+            }
+        }
+        CrustHost {
+            material,
+            formation,
+            ore_grade,
+        }
+    }
+
+    pub(super) fn rock_kind(&self, material: MaterialId) -> DeepTimeResult<VoxelKind> {
+        self.model.material_catalog.get(material)?;
+        Ok(if self.is_ice[material.0 as usize] {
+            VoxelKind::Ice
+        } else {
+            VoxelKind::Bedrock
+        })
     }
 
     /// Stratum `(material, formation)` at `depth_m` below the surface (top-down walk of the

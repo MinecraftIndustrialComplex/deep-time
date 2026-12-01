@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Formation during accepted epochs and irreversible erosion in host-material coordinates.
+
+use crate::{fraction, nonnegative, positive, require};
+use deeptime_kernel::mesh::{dot3, norm3};
+use deeptime_model::{
+    AnchoredHeader, AnchoredKindId, DeepTimeError, DeepTimeResult, StableId, StrataStack,
+};
+use deeptime_runtime::{AnchoredPayload, AnchoredRecord};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepositKind {
+    Bif,
+    PorphyryCuAu,
+    IronGossan,
+    OrogenicAu,
+    Vms,
+    MvtPbZn,
+    Sedex,
+    Coal,
+    PetroleumTrap,
+    PaleoPlacer,
+    ImpactNiCu,
+    GeothermalTravertine,
+}
+
+/// Roles refer to archived events, structures and formations, including tombstones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MineralProvenance {
+    pub source_event: StableId,
+    pub energy_driver: StableId,
+    pub pathway_structure: StableId,
+    pub trap_formation: StableId,
+    pub preservation_note: String,
+}
+
+impl MineralProvenance {
+    fn validate(&self) -> DeepTimeResult<()> {
+        require(
+            ![
+                self.source_event,
+                self.energy_driver,
+                self.pathway_structure,
+                self.trap_formation,
+            ]
+            .contains(&StableId::ZERO)
+                && !self.preservation_note.trim().is_empty(),
+            "incomplete mineral provenance",
+        )
+    }
+}
+
+/// Bottom of a tabular lens above the host base. Thickness and offset are restored meters.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lens {
+    pub host_formation_id: StableId,
+    pub offset_m: f64,
+    pub thickness_m: f64,
+}
+
+impl Lens {
+    fn host_geometry(self, stack: &StrataStack) -> DeepTimeResult<(f64, f64)> {
+        require(
+            self.host_formation_id != StableId::ZERO,
+            "missing host formation id",
+        )?;
+        nonnegative(self.offset_m, "invalid lens offset")?;
+        positive(self.thickness_m, "invalid lens thickness")?;
+        require(
+            stack.truncation_index <= stack.units.len(),
+            "invalid stack truncation index",
+        )?;
+        let mut host = None;
+        let mut overburden = 0.0;
+        for (i, unit) in stack.units.iter().enumerate() {
+            let original = f64::from(unit.deposited_thickness_m);
+            let current = f64::from(unit.remaining_thickness_m);
+            require(
+                original.is_finite() && (0.0..=original).contains(&current),
+                "invalid strata thickness",
+            )?;
+            let remaining = if i < stack.truncation_index {
+                current
+            } else {
+                0.0
+            };
+            if unit.formation_id == self.host_formation_id {
+                require(host.is_none(), "ambiguous mineral host formation")?;
+                require(
+                    self.offset_m + self.thickness_m <= original,
+                    "lens outside original host",
+                )?;
+                host = Some(remaining);
+            } else if host.is_some() {
+                overburden += remaining;
+            }
+        }
+        Ok((
+            host.ok_or_else(|| DeepTimeError::invalid_config("mineral host absent from stack"))?,
+            overburden,
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MineralBody {
+    pub header: AnchoredHeader,
+    #[serde(flatten)]
+    pub deposit: DepositState,
+}
+
+pub const MINERAL_BODY_KIND: AnchoredKindId = AnchoredKindId(0x0005_0001);
+
+/// Only the mineral-specific state is archived in the runtime payload. The single
+/// transport kernel owns the moving header and is free to change its host or position.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DepositState {
+    pub kind: DepositKind,
+    #[serde(flatten)]
+    pub lens: Lens,
+    pub provenance: MineralProvenance,
+    pub parent_deposit_id: Option<StableId>,
+    original_tonnage_kg: f64,
+    irreversible_eroded_kg: f64,
+}
+
+fn validate_header(h: &AnchoredHeader) -> DeepTimeResult<()> {
+    require(
+        h.kind_id == MINERAL_BODY_KIND
+            && h.stable_id != StableId::ZERO
+            && h.host_carrier_id != StableId::ZERO
+            && h.birth_time_s.is_finite()
+            && h.death_time_s
+                .is_none_or(|t| t.is_finite() && t >= h.birth_time_s)
+            && (norm3(h.pos_unit) - 1.0).abs() < 1e-9
+            && (norm3(h.tangent_east) - 1.0).abs() < 1e-9
+            && dot3(h.pos_unit, h.tangent_east).abs() < 1e-9,
+        "invalid mineral anchor",
+    )?;
+    nonnegative(h.footprint_radius_m, "invalid mineral footprint")?;
+    Ok(())
+}
+
+impl MineralBody {
+    pub fn form(
+        header: AnchoredHeader,
+        kind: DepositKind,
+        lens: Lens,
+        stack: &StrataStack,
+        tonnage_kg: f64,
+        provenance: MineralProvenance,
+    ) -> DeepTimeResult<Self> {
+        require(
+            kind != DepositKind::PaleoPlacer,
+            "placer requires a parent mass transfer",
+        )?;
+        Self::emplace(header, kind, lens, stack, tonnage_kg, provenance, None)
+    }
+
+    fn emplace(
+        header: AnchoredHeader,
+        kind: DepositKind,
+        lens: Lens,
+        stack: &StrataStack,
+        tonnage_kg: f64,
+        provenance: MineralProvenance,
+        parent: Option<StableId>,
+    ) -> DeepTimeResult<Self> {
+        provenance.validate()?;
+        positive(tonnage_kg, "invalid deposit mass")?;
+        validate_header(&header)?;
+        require(
+            header.death_time_s.is_none(),
+            "cannot emplace a dead deposit",
+        )?;
+        let (remaining, _) = lens.host_geometry(stack)?;
+        require(
+            lens.offset_m + lens.thickness_m <= remaining,
+            "ore emplacement above surviving host",
+        )?;
+        Ok(Self {
+            header,
+            deposit: DepositState {
+                kind,
+                lens,
+                provenance,
+                original_tonnage_kg: tonnage_kg,
+                irreversible_eroded_kg: 0.0,
+                parent_deposit_id: parent,
+            },
+        })
+    }
+
+    pub fn to_anchored_record(&self) -> DeepTimeResult<AnchoredRecord> {
+        validate_header(&self.header)?;
+        let value = serde_json::to_value(&self.deposit)
+            .map_err(|e| DeepTimeError::invalid_config(format!("mineral payload: {e}")))?;
+        Ok(AnchoredRecord {
+            header: self.header.clone(),
+            payload: AnchoredPayload::Json(value),
+        })
+    }
+
+    pub fn from_anchored_record(record: &AnchoredRecord) -> DeepTimeResult<Self> {
+        validate_header(&record.header)?;
+        let AnchoredPayload::Json(value) = &record.payload else {
+            return Err(DeepTimeError::invalid_config(
+                "expected a JSON mineral record",
+            ));
+        };
+        let deposit: DepositState = serde_json::from_value(value.clone())
+            .map_err(|e| DeepTimeError::invalid_config(format!("mineral payload: {e}")))?;
+        deposit.provenance.validate()?;
+        positive(deposit.original_tonnage_kg, "invalid archived mass")?;
+        require(
+            (0.0..=deposit.original_tonnage_kg).contains(&deposit.irreversible_eroded_kg)
+                && (deposit.original_tonnage_kg != deposit.irreversible_eroded_kg
+                    || record.header.death_time_s.is_some()),
+            "invalid erosion ledger",
+        )?;
+        require(
+            (deposit.kind == DepositKind::PaleoPlacer) == deposit.parent_deposit_id.is_some()
+                && deposit
+                    .parent_deposit_id
+                    .is_none_or(|id| id != StableId::ZERO && id != record.header.stable_id),
+            "invalid archived placer parent",
+        )?;
+        nonnegative(deposit.lens.offset_m, "invalid archived offset")?;
+        positive(deposit.lens.thickness_m, "invalid archived lens thickness")?;
+        require(
+            deposit.lens.host_formation_id != StableId::ZERO,
+            "missing archived host formation",
+        )?;
+        Ok(Self {
+            header: record.header.clone(),
+            deposit,
+        })
+    }
+
+    pub fn original_tonnage_kg(&self) -> f64 {
+        self.deposit.original_tonnage_kg
+    }
+    pub fn irreversible_eroded_kg(&self) -> f64 {
+        self.deposit.irreversible_eroded_kg
+    }
+    pub fn remaining_kg(&self) -> f64 {
+        self.deposit.original_tonnage_kg - self.deposit.irreversible_eroded_kg
+    }
+
+    /// Depth to the top of surviving mineralization. A tombstone has no physical depth.
+    pub fn burial_depth_m(&self, stack: &StrataStack) -> DeepTimeResult<Option<f64>> {
+        if self.header.death_time_s.is_some() {
+            return Ok(None);
+        }
+        let (host, cover) = self.deposit.lens.host_geometry(stack)?;
+        let available = host - self.deposit.lens.offset_m;
+        if available <= 0.0 {
+            return Ok(None);
+        }
+        let retained = self.deposit.lens.thickness_m
+            * (self.remaining_kg() / self.deposit.original_tonnage_kg);
+        Ok(Some(cover + (available - retained).max(0.0)))
+    }
+
+    /// Apply truncation before adding younger cover. Repeated evaluation of the same
+    /// accepted stack yields zero additional mass. Removed material can be routed once.
+    pub fn erode(&mut self, stack: &StrataStack, time_s: f64) -> DeepTimeResult<ErosionTransfer> {
+        require(
+            time_s.is_finite() && time_s >= self.header.birth_time_s,
+            "erosion before mineral birth",
+        )?;
+        let mut removed = 0.0;
+        if self.header.death_time_s.is_none() {
+            let (host, _) = self.deposit.lens.host_geometry(stack)?;
+            let fraction_left = ((host - self.deposit.lens.offset_m)
+                / self.deposit.lens.thickness_m)
+                .clamp(0.0, 1.0);
+            let cumulative = self.deposit.original_tonnage_kg * (1.0 - fraction_left);
+            removed = (cumulative - self.deposit.irreversible_eroded_kg).max(0.0);
+            self.deposit.irreversible_eroded_kg =
+                self.deposit.irreversible_eroded_kg.max(cumulative);
+            if self.remaining_kg() == 0.0 {
+                self.header.death_time_s = Some(time_s);
+            }
+        }
+        Ok(ErosionTransfer {
+            parent_id: self.header.stable_id,
+            removed_kg: removed,
+            time_s,
+        })
+    }
+}
+
+/// Resolve the material ancestry of a placer from an immutable snapshot, including
+/// fully consumed parents. The child records its own fluvial driver, channel and bed;
+/// each parent retains the causal roles of its original mineralizing system.
+pub fn mineral_lineage(
+    model: &deeptime_model::ReadModel,
+    id: StableId,
+) -> DeepTimeResult<Vec<MineralBody>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut headers = BTreeMap::new();
+    for h in model
+        .anchored_headers
+        .iter()
+        .filter(|h| h.kind_id == MINERAL_BODY_KIND)
+    {
+        require(
+            headers.insert(h.stable_id, h).is_none(),
+            "duplicate mineral record in snapshot",
+        )?;
+    }
+    let mut lineage = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut next = Some(id);
+    let mut latest_birth = model.sim_time_s;
+    while let Some(current) = next {
+        require(seen.insert(current), "cycle in placer ancestry")?;
+        let header = *headers.get(&current).ok_or_else(|| {
+            DeepTimeError::invalid_config(format!("missing ancestral mineral {current}"))
+        })?;
+        require(
+            header.birth_time_s <= latest_birth,
+            "ancestral mineral postdates its child or snapshot",
+        )?;
+        latest_birth = header.birth_time_s;
+        let payload = model.anchored_payloads.get(&current).ok_or_else(|| {
+            DeepTimeError::invalid_config(format!("missing mineral payload {current}"))
+        })?;
+        let body = MineralBody::from_anchored_record(&AnchoredRecord {
+            header: header.clone(),
+            payload: AnchoredPayload::Json(payload.clone()),
+        })?;
+        next = body.deposit.parent_deposit_id;
+        lineage.push(body);
+    }
+    Ok(lineage)
+}
+
+/// Sediment parcel debited only after successful redeposition. The caller supplies the downstream depositional carrier and bed.
+#[derive(Debug)]
+pub struct ErosionTransfer {
+    parent_id: StableId,
+    removed_kg: f64,
+    time_s: f64,
+}
+
+pub struct ErosionProducts {
+    pub placer: Option<MineralBody>,
+    pub dissolved_kg: f64,
+    pub particulate_export_kg: f64,
+}
+
+impl ErosionTransfer {
+    pub fn removed_kg(&self) -> f64 {
+        self.removed_kg
+    }
+
+    pub fn redeposit(
+        &mut self,
+        downstream: AnchoredHeader,
+        lens: Lens,
+        stack: &StrataStack,
+        provenance: MineralProvenance,
+        resistate_fraction: f64,
+        dissolved_fraction: f64,
+    ) -> DeepTimeResult<ErosionProducts> {
+        fraction(resistate_fraction, "invalid placer fraction")?;
+        fraction(dissolved_fraction, "invalid dissolved fraction")?;
+        require(
+            resistate_fraction + dissolved_fraction <= 1.0,
+            "erosion fractions exceed mass",
+        )?;
+        let placer_kg = self.removed_kg * resistate_fraction;
+        let dissolved_kg = self.removed_kg * dissolved_fraction;
+        let placer = if placer_kg > 0.0 {
+            require(
+                downstream.stable_id != self.parent_id && downstream.birth_time_s >= self.time_s,
+                "invalid child id or birth time",
+            )?;
+            Some(MineralBody::emplace(
+                downstream,
+                DepositKind::PaleoPlacer,
+                lens,
+                stack,
+                placer_kg,
+                provenance,
+                Some(self.parent_id),
+            )?)
+        } else {
+            None
+        };
+        Ok(ErosionProducts {
+            placer,
+            dissolved_kg,
+            particulate_export_kg: std::mem::take(&mut self.removed_kg)
+                * (1.0 - (resistate_fraction + dissolved_fraction)),
+        })
+    }
+}
+
+/// Directed regional Darcy flow. The head drop is measured from recharge to the named host.
+#[derive(Clone, Copy, Debug)]
+pub struct BrineFlow {
+    pub permeability_m2: f64,
+    pub viscosity_pa_s: f64,
+    pub density_kg_m3: f64,
+    pub gravity_m_s2: f64,
+    pub head_drop_m: f64,
+    pub path_m: f64,
+}
+
+impl BrineFlow {
+    pub fn flux_m_s(self) -> DeepTimeResult<f64> {
+        let k = nonnegative(self.permeability_m2, "invalid permeability")?;
+        let mu = positive(self.viscosity_pa_s, "invalid brine viscosity")?;
+        let rho = positive(self.density_kg_m3, "invalid brine density")?;
+        let g = positive(self.gravity_m_s2, "invalid gravity")?;
+        let length = positive(self.path_m, "invalid aquifer length")?;
+        require(self.head_drop_m.is_finite(), "invalid aquifer head drop")?;
+        let q = k * (rho * g / mu) * (self.head_drop_m / length);
+        require(q.is_finite(), "Darcy flux overflow")?;
+        Ok(q)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum BrineTrap {
+    CarbonateReplacement {
+        carbonate_host: bool,
+        reductant_present: bool,
+    },
+    SeafloorExhalation {
+        euxinic_basin: bool,
+        growth_fault: bool,
+    },
+}
+
+/// Local mass supply and trapping conditions for one accepted interval. Fractions and
+/// physical rates are provided by the caller's planet material laws and current stage fields.
+#[derive(Clone, Copy, Debug)]
+pub enum MineralSystem {
+    ArcStockwork {
+        arc_magma_kg_s: f64,
+        hydrothermal_yield: f64,
+        fractured_cupola: bool,
+    },
+    SupergeneCap {
+        weatherable_iron_kg: f64,
+        oxidation_rate_s_inv: f64,
+        water_table_depth_m: f64,
+        burial_depth_m: f64,
+        drawdown_m_s: f64,
+        erosion_m_s: f64,
+    },
+    ForelandBrine {
+        flow: BrineFlow,
+        cross_section_m2: f64,
+        metal_kg_m3: f64,
+        oxidized_brine: bool,
+        trap: BrineTrap,
+    },
+    FerruginousShelf {
+        iron_supply_kg_s: f64,
+        shelf: bool,
+        ferruginous_deep_water: bool,
+        oxygen_pa: f64,
+        oxidation_window_pa: [f64; 2],
+    },
+    ShearZone {
+        devolatilized_fluid_kg_s: f64,
+        gold_mass_fraction: f64,
+        transpression: bool,
+        pressure_drop_pa: f64,
+    },
+    SubmarineVent {
+        vent_flow_m3_s: f64,
+        metal_kg_m3: f64,
+        submarine_rift: bool,
+    },
+    ImpactMelt {
+        segregating_melt_kg_s: f64,
+        sulfide_yield: f64,
+        sulfur_saturated: bool,
+    },
+    PeatBurial {
+        organic_burial_kg_s: f64,
+        anoxic_fraction: f64,
+    },
+    ThermalSpring {
+        carbonate_host: bool,
+        slope_break: bool,
+        temperature_k: f64,
+        saturation_ratio: f64,
+        rate_m_s: f64,
+        wet_area_m2: f64,
+        density_kg_m3: f64,
+    },
+}
+
+impl MineralSystem {
+    /// Create the anchored mineral record from this interval's physical yield.
+    pub fn form_during(
+        self,
+        dt_s: f64,
+        header: AnchoredHeader,
+        lens: Lens,
+        stack: &StrataStack,
+        provenance: MineralProvenance,
+    ) -> DeepTimeResult<Option<MineralBody>> {
+        let (kind, kg) = self.yield_kg(dt_s)?;
+        if kg == 0.0 {
+            return Ok(None);
+        }
+        MineralBody::form(header, kind, lens, stack, kg, provenance).map(Some)
+    }
+
+    /// Mass of the precipitated or transformed phase in kg during this step.
+    /// For a gossan this is weathered parent iron, to be debited from the supplied inventory.
+    pub fn yield_kg(self, dt_s: f64) -> DeepTimeResult<(DepositKind, f64)> {
+        nonnegative(dt_s, "invalid mineral step duration")?;
+        let (kind, mass, active) = match self {
+            Self::ArcStockwork {
+                arc_magma_kg_s,
+                hydrothermal_yield,
+                fractured_cupola,
+            } => (
+                DepositKind::PorphyryCuAu,
+                nonnegative(arc_magma_kg_s, "invalid arc flux")?
+                    * fraction(hydrothermal_yield, "invalid stockwork yield")?
+                    * dt_s,
+                fractured_cupola,
+            ),
+            Self::SupergeneCap {
+                weatherable_iron_kg,
+                oxidation_rate_s_inv,
+                water_table_depth_m,
+                burial_depth_m,
+                drawdown_m_s,
+                erosion_m_s,
+            } => {
+                let available = nonnegative(weatherable_iron_kg, "invalid weatherable iron")?;
+                let rate = nonnegative(oxidation_rate_s_inv, "invalid oxidation rate")?;
+                nonnegative(water_table_depth_m, "invalid water table depth")?;
+                nonnegative(burial_depth_m, "invalid burial depth")?;
+                require(drawdown_m_s.is_finite(), "invalid drawdown")?;
+                nonnegative(erosion_m_s, "invalid erosion rate")?;
+                (
+                    DepositKind::IronGossan,
+                    available * -(-rate * dt_s).exp_m1(),
+                    burial_depth_m < water_table_depth_m && drawdown_m_s >= erosion_m_s,
+                )
+            }
+            Self::ForelandBrine {
+                flow,
+                cross_section_m2,
+                metal_kg_m3,
+                oxidized_brine,
+                trap,
+            } => {
+                let (kind, active) = match trap {
+                    BrineTrap::CarbonateReplacement {
+                        carbonate_host,
+                        reductant_present,
+                    } => (DepositKind::MvtPbZn, carbonate_host && reductant_present),
+                    BrineTrap::SeafloorExhalation {
+                        euxinic_basin,
+                        growth_fault,
+                    } => (DepositKind::Sedex, euxinic_basin && growth_fault),
+                };
+                (
+                    kind,
+                    flow.flux_m_s()?.max(0.0)
+                        * nonnegative(cross_section_m2, "invalid aquifer area")?
+                        * nonnegative(metal_kg_m3, "invalid brine load")?
+                        * dt_s,
+                    active && oxidized_brine,
+                )
+            }
+            Self::FerruginousShelf {
+                iron_supply_kg_s,
+                shelf,
+                ferruginous_deep_water,
+                oxygen_pa,
+                oxidation_window_pa: [lo, hi],
+            } => {
+                nonnegative(oxygen_pa, "invalid oxygen pressure")?;
+                require(
+                    lo.is_finite() && hi.is_finite() && lo >= 0.0 && lo < hi,
+                    "invalid oxidation window",
+                )?;
+                (
+                    DepositKind::Bif,
+                    nonnegative(iron_supply_kg_s, "invalid iron supply")? * dt_s,
+                    shelf && ferruginous_deep_water && (lo..hi).contains(&oxygen_pa),
+                )
+            }
+            Self::ShearZone {
+                devolatilized_fluid_kg_s,
+                gold_mass_fraction,
+                transpression,
+                pressure_drop_pa,
+            } => {
+                require(pressure_drop_pa.is_finite(), "invalid pressure drop")?;
+                (
+                    DepositKind::OrogenicAu,
+                    nonnegative(devolatilized_fluid_kg_s, "invalid fluid supply")?
+                        * fraction(gold_mass_fraction, "invalid gold fraction")?
+                        * dt_s,
+                    transpression && pressure_drop_pa > 0.0,
+                )
+            }
+            Self::SubmarineVent {
+                vent_flow_m3_s,
+                metal_kg_m3,
+                submarine_rift,
+            } => (
+                DepositKind::Vms,
+                nonnegative(vent_flow_m3_s, "invalid vent flow")?
+                    * nonnegative(metal_kg_m3, "invalid vent metal load")?
+                    * dt_s,
+                submarine_rift,
+            ),
+            Self::ImpactMelt {
+                segregating_melt_kg_s,
+                sulfide_yield,
+                sulfur_saturated,
+            } => (
+                DepositKind::ImpactNiCu,
+                nonnegative(segregating_melt_kg_s, "invalid melt flux")?
+                    * fraction(sulfide_yield, "invalid sulfide yield")?
+                    * dt_s,
+                sulfur_saturated,
+            ),
+            Self::PeatBurial {
+                organic_burial_kg_s,
+                anoxic_fraction,
+            } => (
+                DepositKind::Coal,
+                nonnegative(organic_burial_kg_s, "invalid peat flux")?
+                    * fraction(anoxic_fraction, "invalid peat retention")?
+                    * dt_s,
+                true,
+            ),
+            Self::ThermalSpring {
+                carbonate_host,
+                slope_break,
+                temperature_k,
+                saturation_ratio,
+                rate_m_s,
+                wet_area_m2,
+                density_kg_m3,
+            } => {
+                positive(temperature_k, "invalid spring temperature")?;
+                let excess =
+                    (nonnegative(saturation_ratio, "invalid calcite saturation")? - 1.0).max(0.0);
+                (
+                    DepositKind::GeothermalTravertine,
+                    excess
+                        * nonnegative(rate_m_s, "invalid calcite rate")?
+                        * nonnegative(wet_area_m2, "invalid terrace area")?
+                        * positive(density_kg_m3, "invalid calcite density")?
+                        * dt_s,
+                    carbonate_host && slope_break && temperature_k > 293.15,
+                )
+            }
+        };
+        nonnegative(mass, "mineral yield overflow")?;
+        Ok((kind, if active { mass } else { 0.0 }))
+    }
+}

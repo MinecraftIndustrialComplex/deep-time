@@ -1,2 +1,46 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Deep Time V2 tectonics physics stage crate.
+//! Deep Time V2 tectonics physics stage crate (M1, Decision D-01).
+//!
+//! - `provider`: the `TectonicProvider` seam, the shared `TectonicState` / `BoundaryState`
+//!   contract, the single `classify_boundaries` authority, persistent segment tracking for the
+//!   `EventLog`, and the Euler-pole `KinematicFixture`.
+//! - `solver`: the continuum viscoplastic thin sheet (Picard on the kernel's SPD viscous
+//!   operator) with slip-based crack-band damage.
+//! - `slab`: the mantle-frame slab state `S(x)`, its nucleation, feed, sinking and break-off,
+//!   slab pull, megathrust weakening, arc/back-arc triggers and the cold mantle sink flux.
+//! - `trench`: the Stern-Scholl trench sediment and subduction-erosion ledger.
+//! - `model`: the coupled `TectonicModel` provider.
+//! - `regime`: mobile / episodic / stagnant lid diagnosis from the same equations.
+
+pub mod grad;
+pub mod model;
+pub mod provider;
+pub mod regime;
+pub mod slab;
+pub mod solver;
+pub mod trench;
+
+pub use grad::{GradientOperator, strain_invariant, strain_of, sym_eigen};
+pub use model::{TectonicModel, slab_forcing};
+pub use provider::{
+    BoundaryClass, BoundaryParams, BoundarySegment, BoundaryState, BoundaryTracker, EulerPlate,
+    KinematicFixture, StrainFields, TectonicProvider, TectonicState, classify_boundaries,
+};
+pub use regime::{
+    LidRegime, RegimeProbeParams, RegimeReport, RegimeSample, failure_ratios, probe_lid_regime,
+};
+pub use slab::{
+    SECONDS_PER_MYR, SlabForcing, SlabOutputs, SlabParams, SlabState, SlabStepReport,
+    half_space_mass_deficit,
+};
+pub use solver::{
+    ColumnFields, DamageParams, ForceReport, SheetColumns, SheetParams, SheetSolution, damage_step,
+    net_rotation, plastic_dissipation_per_length, solve_sheet, yield_strengths,
+};
+pub use trench::{
+    AU_M3_S, TrenchLedger, TrenchParams, TrenchReservoir, TrenchSegmentInput, TrenchStepReport,
+    km3_per_km_myr, trench_inputs_from_boundaries,
+};
+
+#[cfg(test)]
+mod tests;
