@@ -574,16 +574,18 @@ fn composite_returns_class_and_packed_rgb_per_cell() {
 #[test]
 fn snowball_frozen_planet_keeps_moisture_iterates_non_negative() {
     let mut p = steep_peak_planet(16, 8_000.0);
-    // Deep Snowball Earth: all sea-level temperatures well below freezing and full sea ice.
+    // Deep Snowball Earth: all sea-level temperatures well below freezing and high ice albedo.
     for m in 0..12 {
         for c in 0..p.mesh.cell_count() {
-            p.monthly_t_sl_k[m][c] = 215.0;
-            p.monthly_sea_ice[m][c] = 1.0;
+            p.t_air[m][c] = 215.0;
         }
+    }
+    for a in &mut p.albedo {
+        *a = 0.65;
     }
     let s = p.sweep();
     for m in 0..12 {
-        let rep = &s.solver_reports[m];
+        let rep = &s.moisture[m];
         assert!(
             rep.min_vapour_kg_m2 >= 0.0 && rep.min_cloud_kg_m2 >= 0.0,
             "month {m}: negative moisture state {rep:?}"
