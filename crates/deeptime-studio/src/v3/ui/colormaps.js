@@ -5,6 +5,7 @@
 // cividis). Diverging maps are symmetric about zero so the sign of an anomaly or an A/B delta is
 // never ambiguous. Topography uses a hypsometric map with an explicit break at sea level.
 // Categorical codes are drawn from a fixed qualitative palette and are never interpolated.
+// Packed 24-bit sRGB planes (unit "rgb8", climate.satellite_rgb) are unpacked and shown as-is.
 
 const hex = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
 
@@ -34,25 +35,61 @@ const STOPS = {
 export const LUTS = Object.fromEntries(Object.entries(STOPS).map(([k, v]) => [k, lutFromStops(v)]));
 
 // Hypsometric tint: [elevation_m, colour]. Linear between anchors, hard break at 0 m.
+// Ocean: trench, abyssal plain, basin, mid-ocean ridge, slope, shelf, coastal shallows.
+// Land: coastal lowland, plains, foothills, dry uplands, montane ochre, alpine slate, high
+// peaks, glacier and summit snow.
 const HYPSO = [
-  [-11000, "#030c2c"], [-8000, "#08306b"], [-5000, "#08519c"], [-3000, "#2171b5"],
-  [-1500, "#4292c6"], [-500, "#6baed6"], [-100, "#9ecae1"], [-0.0001, "#c6dbef"],
-  [0, "#3d7a45"], [200, "#6f9f4a"], [600, "#b9bd68"], [1200, "#d6a95e"],
-  [2000, "#b07a4a"], [3000, "#8a6656"], [4500, "#c9c1ba"], [6500, "#ffffff"],
+  [-11000, "#040d26"], [-6000, "#092b5e"], [-4500, "#134b8a"], [-2600, "#2472ad"],
+  [-1200, "#4398c9"], [-200, "#79c2dc"], [-0.0001, "#bce4ee"],
+  [0, "#2d6a40"], [150, "#528e46"], [500, "#8fb054"], [1000, "#c8b468"],
+  [1800, "#b8844c"], [2800, "#8d7466"], [4200, "#d6d2ce"], [6000, "#f8fafc"],
 ].map(([e, c]) => [e, hex(c)]);
+
+// Shaded relief base tint: cool slate sea floor, warm stone land. Hillshade supplies the form.
+const STONE = [
+  [-11000, "#3c434c"], [-4000, "#59626c"], [-0.0001, "#8a939b"],
+  [0, "#a39a8a"], [1000, "#bdb2a0"], [3000, "#d6ccbb"], [6000, "#f4f1ea"],
+].map(([e, c]) => [e, hex(c)]);
+
+function rampInto(stops, v, out, o) {
+  let c = stops[stops.length - 1][1];
+  if (v <= stops[0][0]) c = stops[0][1];
+  else {
+    for (let k = 1; k < stops.length; k++) {
+      if (v <= stops[k][0]) {
+        const e0 = stops[k - 1][0];
+        const c0 = stops[k - 1][1];
+        const c1 = stops[k][1];
+        const f = (v - e0) / (stops[k][0] - e0);
+        out[o] = c0[0] + (c1[0] - c0[0]) * f;
+        out[o + 1] = c0[1] + (c1[1] - c0[1]) * f;
+        out[o + 2] = c0[2] + (c1[2] - c0[2]) * f;
+        return;
+      }
+    }
+  }
+  out[o] = c[0];
+  out[o + 1] = c[1];
+  out[o + 2] = c[2];
+}
 
 /** Hypsometric RGB of an absolute elevation in metres. */
 export function hypsometric(elev) {
-  if (elev <= HYPSO[0][0]) return HYPSO[0][1];
-  for (let k = 1; k < HYPSO.length; k++) {
-    if (elev <= HYPSO[k][0]) {
-      const [e0, c0] = HYPSO[k - 1];
-      const [e1, c1] = HYPSO[k];
-      const f = (elev - e0) / (e1 - e0);
-      return [0, 1, 2].map((i) => c0[i] + (c1[i] - c0[i]) * f);
-    }
-  }
-  return HYPSO[HYPSO.length - 1][1];
+  const out = [0, 0, 0];
+  rampInto(HYPSO, elev, out, 0);
+  return out;
+}
+
+/** Warm-stone shaded relief base RGB of an absolute elevation in metres. */
+export function stone(elev) {
+  const out = [0, 0, 0];
+  rampInto(STONE, elev, out, 0);
+  return out;
+}
+
+/** Unpacks a packed 24-bit sRGB value (r << 16) | (g << 8) | b to [r, g, b]. */
+export function unpackRgb8(v) {
+  return [(v >>> 16) & 255, (v >>> 8) & 255, v & 255];
 }
 
 /** Qualitative palette (Tableau 20 order, colour-blind tolerant ordering first). */
@@ -66,8 +103,8 @@ export const CATEGORICAL = [
 export function categorical(code) {
   const c = Math.round(code);
   if (c >= 0 && c < CATEGORICAL.length) return CATEGORICAL[c];
-  let h = (c * 2654435761) >>> 0;
-  h ^= h >>> 15;
+  let h = Math.imul(c, 2654435761) >>> 0;
+  h = (h ^ (h >>> 15)) >>> 0;
   return CATEGORICAL[h % CATEGORICAL.length];
 }
 
@@ -75,14 +112,22 @@ export const NO_DATA = [38, 42, 50];
 export const MASK_SAME = [44, 52, 64];
 export const MASK_DIFF = [255, 138, 30];
 
+/** True for packed 24-bit sRGB planes (unit "rgb8", e.g. climate.satellite_rgb). */
+export function isRgb8({ unit = "", si_unit = "", field = "" } = {}) {
+  return unit === "rgb8" || si_unit === "rgb8" || field === "climate.satellite_rgb";
+}
+
 /**
  * Picks a rendering style for a scalar source.
- * kind: "continuous" | "categorical" | "angle" | "mask"; returns
- * { name, kind, symmetric, hypso, lut }.
+ * kind: "continuous" | "categorical" | "angle" | "mask" | "rgb" | "relief"; returns
+ * { name, kind, symmetric, hypso, stone, lut }. "rgb" cells are packed sRGB shown as-is;
+ * "relief" is a continuous elevation drawn as warm-stone shaded relief.
  */
 export function styleFor({ key = "", unit = "", kind = "continuous", isDiff = false }) {
   if (kind === "mask") return { name: "mismatch mask", kind };
   if (kind === "categorical") return { name: "categorical", kind };
+  if (kind === "rgb" || (!isDiff && unit === "rgb8")) return { name: "true color (rgb8)", kind: "rgb" };
+  if (kind === "relief") return { name: "shaded relief", kind: "continuous", stone: true };
   if (kind === "angle" || unit === "rad" && /angle|azimuth|bearing|wrap/.test(key)) {
     return { name: "phase (cyclic)", kind: "angle", lut: LUTS.phase, symmetric: true };
   }
@@ -109,7 +154,40 @@ export function colorOf(s, v, lo, hi) {
   if (v === null || v === undefined || Number.isNaN(v)) return NO_DATA;
   if (s.kind === "mask") return v ? MASK_DIFF : MASK_SAME;
   if (s.kind === "categorical") return categorical(v);
-  if (s.hypso) return hypsometric(v);
+  const out = [0, 0, 0];
+  colorInto(s, v, lo, hi, out, 0);
+  return out;
+}
+
+/**
+ * Allocation-free colorOf for the render loop: writes the RGB of v into out[o..o + 2].
+ * Handles every kind; categorical and mask codes are rounded, never blended.
+ */
+export function colorInto(s, v, lo, hi, out, o) {
+  let c = null;
+  if (v === null || v === undefined || Number.isNaN(v)) c = NO_DATA;
+  else if (s.kind === "mask") c = v ? MASK_DIFF : MASK_SAME;
+  else if (s.kind === "categorical") c = categorical(v);
+  if (c) {
+    out[o] = c[0];
+    out[o + 1] = c[1];
+    out[o + 2] = c[2];
+    return;
+  }
+  if (s.kind === "rgb") {
+    out[o] = (v >>> 16) & 255;
+    out[o + 1] = (v >>> 8) & 255;
+    out[o + 2] = v & 255;
+    return;
+  }
+  if (s.hypso) {
+    rampInto(HYPSO, v, out, o);
+    return;
+  }
+  if (s.stone) {
+    rampInto(STONE, v, out, o);
+    return;
+  }
   let t;
   if (s.symmetric) {
     const m = Math.max(Math.abs(lo), Math.abs(hi)) || 1;
@@ -118,8 +196,14 @@ export function colorOf(s, v, lo, hi) {
     t = hi > lo ? (v - lo) / (hi - lo) : 0.5;
   }
   const k = Math.max(0, Math.min(255, Math.round(t * 255))) * 3;
-  return [s.lut[k], s.lut[k + 1], s.lut[k + 2]];
+  out[o] = s.lut[k];
+  out[o + 1] = s.lut[k + 1];
+  out[o + 2] = s.lut[k + 2];
 }
+
+// Colour bar of a true-colour plane: a representative satellite palette from deep ocean through
+// shelf, rainforest, grassland and desert to tundra and ice. It is a key, not a value scale.
+const TRUE_COLOR_KEY = ["#0a1f3f", "#1f4f7a", "#3f86a8", "#24502c", "#5c7a3a", "#a89a66", "#d8c38f", "#8c8478", "#f2f4f6"].map(hex);
 
 /** Draws a horizontal colour bar for style s over [lo, hi] into a canvas. */
 export function drawColorbar(canvas, s, lo, hi) {
@@ -136,6 +220,15 @@ export function drawColorbar(canvas, s, lo, hi) {
     }
     return;
   }
+  if (s.kind === "rgb") {
+    const n = TRUE_COLOR_KEY.length;
+    for (let k = 0; k < n; k++) {
+      const c = TRUE_COLOR_KEY[k];
+      ctx.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`;
+      ctx.fillRect((k * w) / n, 0, Math.ceil(w / n), h);
+    }
+    return;
+  }
   const img = ctx.createImageData(w, 1);
   let a = lo;
   let b = hi;
@@ -146,8 +239,8 @@ export function drawColorbar(canvas, s, lo, hi) {
   }
   for (let x = 0; x < w; x++) {
     const v = a + ((b - a) * x) / Math.max(1, w - 1);
-    const c = colorOf(s, v, lo, hi);
-    img.data.set([c[0], c[1], c[2], 255], x * 4);
+    colorInto(s, v, lo, hi, img.data, x * 4);
+    img.data[x * 4 + 3] = 255;
   }
   for (let y = 0; y < h; y++) ctx.putImageData(img, 0, y);
 }

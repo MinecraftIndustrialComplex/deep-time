@@ -5,17 +5,32 @@
 //   globe     orthographic sphere; drag rotates, wheel zooms, click probes
 //   net       4s x 3s cube cross-net (row 0 +Y cap, row 1 +Z +X -Z -X belt, row 2 -Y cap)
 //   equirect  equirectangular longitude/latitude map
-// Every displayed pixel reads exactly one stored cell (nearest cell, no interpolation), so
-// categorical planes are never blended and continuous planes show their true cell structure.
+// Sampling: with Smooth off every pixel reads exactly one stored cell (nearest cell), so the true
+// cell structure shows. With Smooth on, continuous scalars and true-colour planes are bilinear
+// between cell centres across face edges (raster.js). Categorical, mask and cyclic-angle planes
+// always read the nearest cell, whatever the toggle, so discrete codes are never blended.
+//
+// Relief: an optional per-cell hillshade from the epoch's surface.elevation_m multiplies the
+// colour, and the globe gets a soft Rayleigh limb and terminator. The inner render loop writes
+// straight into the ImageData buffer and allocates nothing per pixel.
 
-import { colorOf, displayRange, drawColorbar, fmt, NO_DATA, styleFor } from "./colormaps.js";
+import { colorInto, colorOf, displayRange, drawColorbar, fmt, NO_DATA, styleFor } from "./colormaps.js";
 import {
-  cellCenterDir, dirToFaceXiEta, dirToLatLon, FACES, faceUvToDir, latLonToDir, netTileFace,
-  planeCell, RAD,
+  bilinear, bilinearRgbInto, faceXiEtaInto, nearestCell, padPlane, RELIEF_PRESETS, reliefShade,
+} from "./raster.js";
+import {
+  cellCenterDir, dirToFaceXiEta, dirToLatLon, FACES, faceUvToDir, latLonToDir, netTileFace, planeCell,
+  RAD,
 } from "./sphere.js";
 
 const BG = [12, 15, 20];
 const VOID = [20, 24, 31];
+/** Rayleigh limb tint of the globe (sRGB). */
+const ATMO = [118, 182, 255];
+/** Hillshade per elevation plane and preset, so scrubbing back through epochs is instant. */
+const SHADE_CACHE = new WeakMap();
+/** View-space light of the globe terminator (towards upper left, in front). */
+const VIEW_LIGHT = [-0.35, 0.45, 0.82];
 
 export class Viewport {
   /**
@@ -32,23 +47,34 @@ export class Viewport {
     this.zoom = 1;
     this.source = null;
     this.cellRgb = null;
+    this.padded = null;
     this.markers = [];
     this.highlight = null;
     this.drag = null;
     this.pending = false;
     this.lowRes = false;
+    this.smooth = true;
+    this.atmosphere = true;
+    this.shade = null;
+    this.shadeKey = null;
+    this.scratchDir = new Float64Array(3);
+    this.scratchFxe = new Float64Array(3);
+    this.scratchRgb = new Float64Array(3);
     this.installEvents();
     new ResizeObserver(() => this.requestRender()).observe(canvas);
   }
 
   /**
    * Sets the plane to draw. src = { values: Float64Array (NaN = no data), faceRes, key, unit,
-   * label, kind: continuous | categorical | angle | mask, isDiff, min, max, note }.
+   * label, kind: continuous | categorical | angle | mask | rgb | relief, isDiff, min, max, note,
+   * relief: optional { values: elevation Float64Array, faceRes, preset } for hillshade }.
    */
   setSource(src) {
     this.source = src;
+    this.updateShade();
     if (!src) {
       this.cellRgb = null;
+      this.padded = null;
       this.requestRender();
       return;
     }
@@ -80,7 +106,47 @@ export class Viewport {
       rgb[i * 3 + 2] = c[2];
     }
     this.cellRgb = rgb;
+    // Padded planes for smooth sampling: values for continuous scalars, colours for true colour.
+    this.padded = style.kind === "continuous" ? padPlane(src.values, src.faceRes)
+      : style.kind === "rgb" ? padPlane(rgb, src.faceRes, 3) : null;
     drawColorbar(this.colorbar, style, lo, hi);
+    this.requestRender();
+  }
+
+  /** Recomputes the per-cell hillshade when the relief elevation plane or preset changed. */
+  updateShade() {
+    const r = this.source && this.source.relief;
+    if (!r || !r.values || !r.faceRes || r.values.length !== 6 * r.faceRes * r.faceRes) {
+      this.shade = null;
+      this.shadeKey = null;
+      return;
+    }
+    const preset = RELIEF_PRESETS[r.preset] || RELIEF_PRESETS.overlay;
+    if (this.shadeKey && this.shadeKey.values === r.values && this.shadeKey.preset === preset) return;
+    let byPreset = SHADE_CACHE.get(r.values);
+    if (!byPreset) {
+      byPreset = new Map();
+      SHADE_CACHE.set(r.values, byPreset);
+    }
+    let shade = byPreset.get(preset);
+    if (!shade) {
+      const k = reliefShade(r.values, r.faceRes, preset);
+      shade = { k, padded: padPlane(k, r.faceRes), n: r.faceRes };
+      byPreset.set(preset, shade);
+    }
+    this.shade = shade;
+    this.shadeKey = { values: r.values, preset };
+  }
+
+  /** Smooth: bilinear sampling of continuous and true-colour planes (discrete planes never). */
+  setSmooth(on) {
+    this.smooth = !!on;
+    this.requestRender();
+  }
+
+  /** Atmosphere: Rayleigh limb glow and soft terminator on the globe. */
+  setAtmosphere(on) {
+    this.atmosphere = !!on;
     this.requestRender();
   }
 
@@ -88,7 +154,10 @@ export class Viewport {
   legend() {
     if (!this.source) return null;
     const [a, b] = displayRange(this.style, this.range[0], this.range[1]);
-    return { style: this.style.name, lo: a, hi: b, dataMin: this.range[0], dataMax: this.range[1], unit: this.source.unit };
+    return {
+      style: this.style.name, kind: this.style.kind, lo: a, hi: b,
+      dataMin: this.range[0], dataMax: this.range[1], unit: this.source.unit,
+    };
   }
 
   setMode(mode) {
@@ -214,40 +283,11 @@ export class Viewport {
     const img = new ImageData(w, h);
     const lay = this.layout(w, h);
     const B = this.basis();
-    const src = this.source;
-    const rgb = this.cellRgb;
-    const n = src ? src.faceRes : 0;
-    const shade = this.mode === "globe";
-    const L = [-0.35, 0.45, 0.82];
-    const d = img.data;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const dir = this.pixelToDir(x + 0.5, y + 0.5, lay, B);
-        const o = (y * w + x) * 4;
-        let c = BG;
-        let k = 1;
-        if (dir === undefined) c = VOID;
-        else if (dir) {
-          if (rgb && n) {
-            const cell = planeCell(n, dir);
-            c = [rgb[cell * 3], rgb[cell * 3 + 1], rgb[cell * 3 + 2]];
-          } else c = NO_DATA;
-          if (shade) {
-            const px = (x + 0.5 - lay.cx) / lay.r;
-            const py = (lay.cy - y - 0.5) / lay.r;
-            const pz = Math.sqrt(Math.max(0, 1 - px * px - py * py));
-            k = 0.55 + 0.45 * Math.max(0, px * L[0] + py * L[1] + pz * L[2]);
-          }
-        }
-        d[o] = c[0] * k;
-        d[o + 1] = c[1] * k;
-        d[o + 2] = c[2] * k;
-        d[o + 3] = 255;
-      }
-    }
+    this.rasterize(img.data, w, h, lay, B);
     const off = new OffscreenCanvas(w, h);
     off.getContext("2d").putImageData(img, 0, 0);
-    ctx.imageSmoothingEnabled = false;
+    // A low-res drag frame is upscaled smoothly only when Smooth is on.
+    ctx.imageSmoothingEnabled = this.lowRes && this.smooth;
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(off, 0, 0, w * step, h * step);
     ctx.save();
@@ -257,7 +297,160 @@ export class Viewport {
     if (this.handlers.onRendered) this.handlers.onRendered({ w, h, step });
   }
 
+  /**
+   * Fills a w x h RGBA buffer for the current mode. Allocation-free per pixel: directions,
+   * face coordinates and colours go through preallocated scratch arrays.
+   */
+  rasterize(d, w, h, lay, B) {
+    const src = this.source;
+    const rgb = this.cellRgb;
+    const n = src && rgb ? src.faceRes : 0;
+    const style = this.style;
+    const kind = n ? style.kind : "";
+    // Only continuous scalars and true colour are ever blended; categorical, mask and angle never.
+    const padded = this.padded;
+    const blend = this.smooth && padded !== null && (kind === "rgb" || kind === "continuous");
+    const blendValues = blend && kind === "continuous";
+    const lo = this.range ? this.range[0] : 0;
+    const hi = this.range ? this.range[1] : 0;
+    const sh = this.shade;
+    const globe = this.mode === "globe";
+    const atmo = globe && this.atmosphere;
+    const dir = this.scratchDir;
+    const fxe = this.scratchFxe;
+    const col = this.scratchRgb;
+    const L0 = VIEW_LIGHT[0];
+    const L1 = VIEW_LIGHT[1];
+    const L2 = VIEW_LIGHT[2];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        d[o + 3] = 255;
+        const hit = this.pixelFaceInto(x + 0.5, y + 0.5, lay, B, dir, fxe);
+        if (hit <= 0) {
+          const c = hit < 0 ? VOID : BG;
+          d[o] = c[0];
+          d[o + 1] = c[1];
+          d[o + 2] = c[2];
+          continue;
+        }
+        const face = fxe[0];
+        const xi = fxe[1];
+        const eta = fxe[2];
+        if (!n) {
+          col[0] = NO_DATA[0];
+          col[1] = NO_DATA[1];
+          col[2] = NO_DATA[2];
+        } else if (blendValues) {
+          colorInto(style, bilinear(padded, n, face, xi, eta), lo, hi, col, 0);
+        } else if (blend) {
+          bilinearRgbInto(padded, n, face, xi, eta, col, 0);
+        } else {
+          const c3 = nearestCell(n, face, xi, eta) * 3;
+          col[0] = rgb[c3];
+          col[1] = rgb[c3 + 1];
+          col[2] = rgb[c3 + 2];
+        }
+        let k = 1;
+        if (sh) {
+          k = this.smooth ? bilinear(sh.padded, sh.n, face, xi, eta) : sh.k[nearestCell(sh.n, face, xi, eta)];
+          if (!Number.isFinite(k)) k = 1;
+        }
+        let r = col[0] * k;
+        let g = col[1] * k;
+        let b = col[2] * k;
+        if (globe) {
+          const px = (x + 0.5 - lay.cx) / lay.r;
+          const py = (lay.cy - y - 0.5) / lay.r;
+          const pz = Math.sqrt(Math.max(0, 1 - px * px - py * py));
+          const ndl = px * L0 + py * L1 + pz * L2;
+          if (atmo) {
+            // Wrapped Lambert: a soft terminator that never hides the night side's data.
+            const lit = Math.max(0, (ndl + 0.3) / 1.3);
+            const kk = 0.42 + 0.58 * lit;
+            r *= kk;
+            g *= kk;
+            b *= kk;
+            const rim = 1 - pz;
+            const a = 0.6 * rim * rim * rim * (0.35 + 0.65 * lit);
+            r += (ATMO[0] - r) * a;
+            g += (ATMO[1] - g) * a;
+            b += (ATMO[2] - b) * a;
+          } else {
+            const kk = 0.55 + 0.45 * Math.max(0, ndl);
+            r *= kk;
+            g *= kk;
+            b *= kk;
+          }
+        }
+        d[o] = r;
+        d[o + 1] = g;
+        d[o + 2] = b;
+      }
+    }
+  }
+
+  /**
+   * Face coordinates under pixel (x, y) written to fxe = [face, xi, eta] (dir receives the unit
+   * direction where one is computed). Returns 1 on the planet, 0 on background, -1 on a void
+   * cross-net tile. Allocation-free.
+   */
+  pixelFaceInto(x, y, lay, B, dir, fxe) {
+    if (this.mode === "globe") {
+      const px = (x - lay.cx) / lay.r;
+      const py = (lay.cy - y) / lay.r;
+      const q = px * px + py * py;
+      if (q > 1) return 0;
+      const pz = Math.sqrt(1 - q);
+      dir[0] = px * B.e[0] + py * B.n[0] + pz * B.f[0];
+      dir[1] = px * B.e[1] + py * B.n[1] + pz * B.f[1];
+      dir[2] = px * B.e[2] + py * B.n[2] + pz * B.f[2];
+      faceXiEtaInto(dir[0], dir[1], dir[2], fxe);
+      return 1;
+    }
+    const u = (x - lay.x0) / lay.mw;
+    const v = (y - lay.y0) / lay.mh;
+    if (u < 0 || u >= 1 || v < 0 || v >= 1) return 0;
+    if (this.mode === "equirect") {
+      const lat = (0.5 - v) * Math.PI;
+      const lon = (u - 0.5) * 2 * Math.PI;
+      const c = Math.cos(lat);
+      dir[0] = c * Math.sin(lon);
+      dir[1] = Math.sin(lat);
+      dir[2] = c * Math.cos(lon);
+      faceXiEtaInto(dir[0], dir[1], dir[2], fxe);
+      return 1;
+    }
+    const col = Math.floor(u * 4);
+    const row = Math.floor(v * 3);
+    const face = netTileFace(col, row);
+    if (face < 0) return -1;
+    fxe[0] = face;
+    fxe[1] = 2 * (u * 4 - col) - 1;
+    fxe[2] = 1 - 2 * (v * 3 - row);
+    return 1;
+  }
+
+  /** Soft Rayleigh halo just outside the globe limb (drawn in the step-scaled overlay space). */
+  drawAtmosphere(ctx, lay) {
+    const r = lay.r;
+    const outer = r * 1.09;
+    const g = ctx.createRadialGradient(lay.cx, lay.cy, r * 0.985, lay.cx, lay.cy, outer);
+    g.addColorStop(0, "rgba(150, 205, 255, 0.55)");
+    g.addColorStop(0.18, "rgba(105, 170, 255, 0.30)");
+    g.addColorStop(0.5, "rgba(70, 125, 235, 0.10)");
+    g.addColorStop(1, "rgba(40, 80, 200, 0)");
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(lay.cx, lay.cy, outer, 0, 2 * Math.PI);
+    ctx.arc(lay.cx, lay.cy, r * 0.985, 0, 2 * Math.PI, true);
+    ctx.fillStyle = g;
+    ctx.fill("evenodd");
+    ctx.restore();
+  }
+
   drawOverlay(ctx, lay, B, step) {
+    if (this.mode === "globe" && this.atmosphere) this.drawAtmosphere(ctx, lay);
     ctx.lineWidth = 1 / step;
     ctx.strokeStyle = "rgba(220,230,240,0.18)";
     // Graticule every 30 degrees.
@@ -305,7 +498,7 @@ export class Viewport {
         }
       }
     }
-    if (this.mode === "globe") {
+    if (this.mode === "globe" && !this.atmosphere) {
       ctx.strokeStyle = "rgba(160,190,220,0.35)";
       ctx.beginPath();
       ctx.arc(lay.cx, lay.cy, lay.r, 0, 2 * Math.PI);
@@ -360,7 +553,9 @@ export class Viewport {
       info.cell = planeCell(this.source.faceRes, dir);
       info.value = this.source.values[info.cell];
       info.unit = this.source.unit;
-      info.text = this.source.kind === "mask" ? (info.value ? "mismatch" : "equal") : fmt(info.value, this.source.unit);
+      info.text = this.source.kind === "mask" ? (info.value ? "mismatch" : "equal")
+        : this.style && this.style.kind === "rgb" ? rgbText(info.value)
+          : fmt(info.value, this.source.unit);
     }
     return info;
   }
@@ -413,4 +608,13 @@ export class Viewport {
   static cellDir(faceRes, cell) {
     return cellCenterDir(faceRes, cell);
   }
+}
+
+/** Probe text of a packed sRGB cell: rgb(r, g, b) #rrggbb. */
+function rgbText(v) {
+  if (!Number.isFinite(v)) return "no data";
+  const r = (v >>> 16) & 255;
+  const g = (v >>> 8) & 255;
+  const b = v & 255;
+  return `rgb(${r}, ${g}, ${b}) #${((r << 16) | (g << 8) | b).toString(16).padStart(6, "0")}`;
 }

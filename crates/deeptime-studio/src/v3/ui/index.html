@@ -31,6 +31,10 @@
       <button data-mode="net">Cube net 4s x 3s</button>
       <button data-mode="equirect">Equirect</button>
     </div>
+    <div class="seg toggles" role="group" aria-label="render options">
+      <label class="tgl" title="bilinear between cell centres for continuous and true-color planes; categorical and mask planes always show exact cells"><input id="opt-smooth" type="checkbox" checked> Smooth</label>
+      <label class="tgl" title="terrain and bathymetry hillshade from surface.elevation_m (sun NW, 45 deg) plus the globe's atmospheric limb"><input id="opt-relief" type="checkbox" checked> Relief</label>
+    </div>
     <label class="field"><span>realization</span>
       <select id="proj">
         <option value="cube">cube cross-net</option>
