@@ -39,6 +39,8 @@ const CONVECTIVE_SEED_STREAM: &str = "mantle.shell_2d.convective_seed";
 const CONVECTIVE_SEED_DEGREES: std::ops::RangeInclusive<u32> = 2..=5;
 /// Keyed zonal-harmonic axes summed per degree.
 const CONVECTIVE_SEED_AXES_PER_DEGREE: u64 = 3;
+/// Keyed stream of the spin axes and periods of the evolving convective planform.
+const CONVECTIVE_PLANFORM_STREAM: &str = "mantle.shell_2d.convective_planform";
 
 /// Legendre polynomial `P_l(x)` by the Bonnet recurrence.
 fn legendre(l: u32, x: f64) -> f64 {
@@ -253,6 +255,104 @@ impl MantleShell {
             delta_t_k: vec![0.0; n],
             h_dyn_m: vec![0.0; n],
         })
+    }
+
+    /// The keyed large-scale convective planform of the mantle at `time_s` (K, zero area mean,
+    /// area-weighted RMS `rms_anomaly_k`).
+    ///
+    /// The planform is the keyed sum of zonal harmonics of [`Self::with_convective_seed`], with
+    /// every mode's symmetry axis turning about a keyed axis of its own at the rate
+    /// `2 pi / (p_k reorganization_time_s)` (`p_k` keyed in `[0.5, 1.5]`): a vigorously
+    /// convecting mantle keeps a statistically steady lateral anomaly whose up- and downwellings
+    /// migrate and reorganize on the overturn time instead of freezing in place. At
+    /// `time_s = 0` it is exactly the seed planform.
+    pub fn convective_planform(
+        mesh: &CubedSphere,
+        seed: u64,
+        rms_anomaly_k: f64,
+        time_s: f64,
+        reorganization_time_s: f64,
+    ) -> DeepTimeResult<Vec<f64>> {
+        if !(rms_anomaly_k.is_finite() && rms_anomaly_k >= 0.0) {
+            return Err(DeepTimeError::invalid_config(format!(
+                "convective planform rms_anomaly_k must be finite and >= 0, got {rms_anomaly_k}"
+            )));
+        }
+        if !(time_s.is_finite() && reorganization_time_s.is_finite() && reorganization_time_s > 0.0)
+        {
+            return Err(DeepTimeError::invalid_config(format!(
+                "convective planform needs finite time and a positive reorganization time, got \
+                 {time_s} s and {reorganization_time_s} s"
+            )));
+        }
+        let mut field = vec![0.0; mesh.cell_count()];
+        if rms_anomaly_k == 0.0 {
+            return Ok(field);
+        }
+        let unit = |v: [f64; 3], what: &str| -> DeepTimeResult<[f64; 3]> {
+            let norm = dot3(v, v).sqrt();
+            if !(norm.is_finite() && norm > 0.0) {
+                return Err(DeepTimeError::numerical_divergence(
+                    STAGE,
+                    0,
+                    format!("degenerate convective planform {what}"),
+                ));
+            }
+            Ok([v[0] / norm, v[1] / norm, v[2] / norm])
+        };
+        for l in CONVECTIVE_SEED_DEGREES {
+            let rng = Philox4x64::new(seed, CONVECTIVE_SEED_STREAM, l as u64, 0);
+            let spin = Philox4x64::new(seed, CONVECTIVE_PLANFORM_STREAM, l as u64, 0);
+            for k in 0..CONVECTIVE_SEED_AXES_PER_DEGREE {
+                let d = 4 * k;
+                let axis = unit(
+                    [
+                        rng.standard_normal(d),
+                        rng.standard_normal(d + 1),
+                        rng.standard_normal(d + 2),
+                    ],
+                    "axis",
+                )?;
+                let amp = rng.standard_normal(d + 3) / l as f64;
+                // Rodrigues rotation of the mode axis about its keyed spin axis.
+                let w = unit(
+                    [
+                        spin.standard_normal(d),
+                        spin.standard_normal(d + 1),
+                        spin.standard_normal(d + 2),
+                    ],
+                    "spin axis",
+                )?;
+                let period = reorganization_time_s * (0.5 + spin.f64(d + 3));
+                let angle = std::f64::consts::TAU * time_s / period;
+                let (sa, ca) = angle.sin_cos();
+                let wxa = [
+                    w[1] * axis[2] - w[2] * axis[1],
+                    w[2] * axis[0] - w[0] * axis[2],
+                    w[0] * axis[1] - w[1] * axis[0],
+                ];
+                let wa = dot3(w, axis);
+                let rot = [
+                    axis[0] * ca + wxa[0] * sa + w[0] * wa * (1.0 - ca),
+                    axis[1] * ca + wxa[1] * sa + w[1] * wa * (1.0 - ca),
+                    axis[2] * ca + wxa[2] * sa + w[2] * wa * (1.0 - ca),
+                ];
+                for (f, p) in field.iter_mut().zip(&mesh.pos) {
+                    *f += amp * legendre(l, dot3(rot, *p));
+                }
+            }
+        }
+        remove_area_mean(mesh, &mut field);
+        let rms = area_mean(mesh, &field.iter().map(|t| t * t).collect::<Vec<_>>()).sqrt();
+        if !(rms.is_finite() && rms > 0.0) {
+            return Err(DeepTimeError::numerical_divergence(
+                STAGE,
+                0,
+                format!("convective planform has degenerate RMS {rms}"),
+            ));
+        }
+        let scale = rms_anomaly_k / rms;
+        Ok(field.into_iter().map(|t| t * scale).collect())
     }
 
     /// A shell that starts from a large-scale convective planform instead of a quiescent mantle.

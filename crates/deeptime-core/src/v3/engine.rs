@@ -773,7 +773,8 @@ fn init_state<E: Executor>(
     let ext = extension_values(ctx)?;
     let t0 = ctx.params.climate.initial_surface_temp_k;
     let mantle = init_mantle(ctx, t0, body0, &ext)?;
-    let crust = initial_crust(ctx, &mantle.shell.delta_t_k)?;
+    let lid_mobile = mantle.diag.lid_regime == deeptime_physics::mantle::LidRegime::Mobile;
+    let crust = initial_crust(ctx, &mantle.shell.delta_t_k, lid_mobile)?;
     let (carriers, structure) = init_carriers(ctx, &crust.columns)?;
     let (outs, bed, interior) = column_stage(
         ctx,
@@ -814,6 +815,7 @@ fn init_state<E: Executor>(
         surface.sea_level_m,
         &surface.airy_m,
         crust.inherited_damage,
+        crust.slab,
         exec,
         cancel,
     )?;

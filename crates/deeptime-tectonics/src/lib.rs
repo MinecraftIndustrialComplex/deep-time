@@ -40,9 +40,9 @@ pub use slab::{
     half_space_mass_deficit,
 };
 pub use solver::{
-    ColumnFields, DamageParams, ForceReport, SheetColumns, SheetParams, SheetSolution, damage_step,
-    net_rotation, plastic_dissipation_per_length, solve_sheet, solve_sheet_with_executor,
-    yield_strengths,
+    ColumnFields, DamageParams, ForceReport, SheetColumns, SheetForces, SheetParams, SheetSolution,
+    damage_step, gpe_force, mantle_flow_filter, net_rotation, plastic_dissipation_per_length,
+    sheet_forces, solve_sheet, solve_sheet_with_executor, weakness_of, yield_strengths,
 };
 pub use trench::{
     AU_M3_S, TrenchLedger, TrenchParams, TrenchReservoir, TrenchSegmentInput, TrenchStepReport,

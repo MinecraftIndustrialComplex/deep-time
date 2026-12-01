@@ -218,6 +218,16 @@ pub struct CrustInit {
     pub oceanic_age_myr: [f64; 2],
     /// Felsic thickness above which a carrier counts as continental (buoyant, unsubductable).
     pub continental_threshold_m: f64,
+    /// Geodesic spacing (rad) of the oceanic plates of the initial plate network of a planet
+    /// whose lid starts mobile: oceanic plate seeds are added by farthest-point sampling until
+    /// every ocean cell lies within this angle of a seed or craton (0.7 rad is about 4,500 km
+    /// on Earth).
+    #[serde(default = "default_plate_spacing_rad")]
+    pub plate_spacing_rad: f64,
+}
+
+fn default_plate_spacing_rad() -> f64 {
+    0.7
 }
 
 /// Climate configuration.
@@ -762,12 +772,11 @@ fn body_schedule(
     Ok(out)
 }
 
-/// Kinematic spreading rate (fraction of the planet's area per Myr) of the continuum sheet at
-/// a mature mobile lid across `N = 8`, 16 and 32: the rate at which ridge degassing equals the
-/// reference degassing. The continuum sheet smears ridges over a cell and localizes more
-/// sharply at finer grids, so the resolved divergence-open rate is below Earth's 3 km^2/yr
-/// (0.0059 per Myr) while keeping temperate `CO2` equilibrium across resolutions.
-const EARTH_REFERENCE_SPREADING_PER_MYR: f64 = 0.0018;
+/// Kinematic spreading rate (fraction of the planet's area per Myr) at which ridge degassing
+/// equals its share of the reference degassing: present Earth's new ocean floor, about
+/// 3 km^2/yr over 5.1e8 km^2. The lid starts as a mature plate network that spreads at
+/// Earth-like rates, so the reference is Earth's own rate.
+const EARTH_REFERENCE_SPREADING_PER_MYR: f64 = 0.006;
 
 /// Macro-era (epoch-averaged, coarse-grid) stream power. Erodibility balances continental
 /// denudation against arc magmatism plus accretionary-wedge growth over hundreds of Myr
@@ -957,6 +966,7 @@ fn build_earth(recipe: &RunRecipe, aether: bool) -> DeepTimeResult<PresetTuple> 
             continental_age_myr: 600.0,
             oceanic_age_myr: [10.0, 150.0],
             continental_threshold_m: 5_000.0,
+            plate_spacing_rad: default_plate_spacing_rad(),
         },
         materials: CrustMaterials::silicate(),
         climate: ClimateConfig {
@@ -1064,6 +1074,7 @@ fn build_mars(recipe: &RunRecipe) -> DeepTimeResult<PresetTuple> {
             continental_age_myr: 0.0,
             oceanic_age_myr: [3_000.0, 4_000.0],
             continental_threshold_m: 5_000.0,
+            plate_spacing_rad: default_plate_spacing_rad(),
         },
         materials: CrustMaterials::silicate(),
         climate: ClimateConfig {
@@ -1174,6 +1185,7 @@ fn build_venus(recipe: &RunRecipe) -> DeepTimeResult<PresetTuple> {
             continental_age_myr: 700.0,
             oceanic_age_myr: [100.0, 700.0],
             continental_threshold_m: 5_000.0,
+            plate_spacing_rad: default_plate_spacing_rad(),
         },
         materials: CrustMaterials::silicate(),
         climate: ClimateConfig {
@@ -1389,6 +1401,7 @@ fn build_europa(recipe: &RunRecipe) -> DeepTimeResult<PresetTuple> {
             continental_age_myr: 0.0,
             oceanic_age_myr: [40.0, 90.0],
             continental_threshold_m: 5_000.0,
+            plate_spacing_rad: default_plate_spacing_rad(),
         },
         materials: CrustMaterials::icy(),
         climate: ClimateConfig {

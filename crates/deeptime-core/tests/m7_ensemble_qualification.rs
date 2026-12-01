@@ -3,7 +3,8 @@
 //!
 //! 1. 6-seed Earthlike coupled ensemble (`seeds 101..=106`, `N = 8`) across all three eras
 //!    (`DeepTime` -> `RecentFinisher` -> `LiveDynamics`), verifying distinct content-addressed
-//!    `PlanetId`s, closed conservation ledgers (`<= 1e-9`), mobile lid regime, Earthlike
+//!    `PlanetId`s, closed conservation ledgers (`<= 1e-9`), mobile lid regime with moving plates
+//!    on every seed (RMS speed `>= 1.8` cm/yr, median cell speed `>= 1` cm/yr), Earthlike
 //!    scorecard metrics, and cold store reload parity.
 //! 2. 5-world planetary diversity gate (`earthlike`, `marslike`, `venuslike`, `europa_ice`,
 //!    `aether_fantasy`) verifying physical regime separation, non-silicate Europa ice strata,
@@ -86,6 +87,8 @@ struct SeedOutcome {
     report: CoupledRunReport,
     card: ScorecardReport,
     elevation_m: Vec<f32>,
+    /// Median cell plate speed at the end of the deep-time era (cm/yr).
+    v_p50_cm_yr: f64,
     elapsed_s: f64,
 }
 
@@ -121,11 +124,21 @@ fn m7_six_seed_earthlike_coupled_ensemble() {
                     let card = EarthScorecard::evaluate(&model, &report)
                         .expect("evaluate earth scorecard");
                     let elevation_m = f32_plane(&model, FIELD_ELEVATION).to_vec();
+                    let v = &eng.state().tectonics.v;
+                    let mut speeds: Vec<f64> = v
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|[e, n]| e.hypot(*n) / (0.01 / 3.155_76e7))
+                        .collect();
+                    speeds.sort_by(f64::total_cmp);
+                    let v_p50_cm_yr = speeds[((speeds.len() - 1) as f64 * 0.5).round() as usize];
                     SeedOutcome {
                         seed,
                         report,
                         card,
                         elevation_m,
+                        v_p50_cm_yr,
                         elapsed_s: t0.elapsed().as_secs_f64(),
                     }
                 })
@@ -138,7 +151,7 @@ fn m7_six_seed_earthlike_coupled_ensemble() {
         "\n=== M7 6-Seed Earthlike Coupled Ensemble (N=8, 10 Myr + 2 kyr finisher + Live) ==="
     );
     eprintln!(
-        "{:<6} {:<14} {:>7} {:>7} {:>8} {:>8} {:>8} {:>7} {:>6} {:>5} {:>5} {:>10} {:<7} {:>7} {:>6}",
+        "{:<6} {:<14} {:>7} {:>7} {:>8} {:>8} {:>8} {:>7} {:>6} {:>6} {:>5} {:>5} {:>10} {:<7} {:>7} {:>6}",
         "seed",
         "planet_id",
         "land_f",
@@ -147,6 +160,7 @@ fn m7_six_seed_earthlike_coupled_ensemble() {
         "CO2_ppm",
         "q_mW/m2",
         "v_cm/y",
+        "v_p50",
         "ores",
         "prov",
         "wond",
@@ -168,7 +182,7 @@ fn m7_six_seed_earthlike_coupled_ensemble() {
         let fail = c.count(MetricStatus::Fail);
         let id_hex = r.final_planet_id.0.to_hex();
         eprintln!(
-            "{:<6} {:<14} {:>7.3} {:>7.2} {:>8.2} {:>8.1} {:>8.2} {:>7.2} {:>6} {:>5} {:>5} {:>10.2e} {:<7} {:>2}/{:>2}/{:>1} {:>6.2}",
+            "{:<6} {:<14} {:>7.3} {:>7.2} {:>8.2} {:>8.1} {:>8.2} {:>7.2} {:>6.2} {:>6} {:>5} {:>5} {:>10.2e} {:<7} {:>2}/{:>2}/{:>1} {:>6.2}",
             out.seed,
             &id_hex[..12],
             c.land_fraction,
@@ -177,6 +191,7 @@ fn m7_six_seed_earthlike_coupled_ensemble() {
             c.co2_ppm,
             c.mean_heat_flow_mw_m2,
             c.rms_plate_speed_cm_yr,
+            out.v_p50_cm_yr,
             c.ore_deposit_count,
             c.province_count,
             c.wonder_classes_present,
@@ -254,6 +269,18 @@ fn m7_six_seed_earthlike_coupled_ensemble() {
         // Physical Earthlike regime and scorecard sanity.
         assert_eq!(r.lid_regime, "mobile", "seed {} lid regime", out.seed);
         assert_eq!(c.lid_regime, "mobile", "seed {} scorecard lid", out.seed);
+        assert!(
+            c.rms_plate_speed_cm_yr >= 1.8,
+            "seed {} rms plate speed {} cm/yr",
+            out.seed,
+            c.rms_plate_speed_cm_yr
+        );
+        assert!(
+            out.v_p50_cm_yr >= 1.0,
+            "seed {} median plate speed {} cm/yr",
+            out.seed,
+            out.v_p50_cm_yr
+        );
         assert_eq!(c.metrics.len(), 12);
         assert!(
             c.land_fraction > 0.1 && c.land_fraction < 0.6,

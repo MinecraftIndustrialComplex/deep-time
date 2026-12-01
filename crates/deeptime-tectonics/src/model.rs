@@ -25,15 +25,17 @@ use deeptime_model::{DeepTimeError, DeepTimeResult};
 
 /// Builds the slab forcing from the classified boundaries and the sheet stresses.
 ///
-/// - Convergence feeds only convergent boundary cells (`Trench`, `CollisionOrogen`).
-/// - The entering column of a cell is its stencil neighbour most opposed to the slab polarity
-///   (upstream on the subducting side); without a slab it is the denser boundary side, and
-///   away from boundaries the cell itself.
+/// - Convergence feeds only convergent boundary cells (`Trench`, `CollisionOrogen`), with the
+///   boundary's normal convergence rate and along-strike length.
+/// - The subduction direction of a cell is its slab polarity; a cell without a slab subducts
+///   toward its nucleation direction (down the net-deficit gradient, toward the buoyant side),
+///   and without either it takes the denser boundary side. The entering column is the stencil
+///   neighbour most opposed to that direction (upstream on the subducting side), or the cell
+///   itself away from boundaries.
 /// - Nucleation drive is `ColumnFields::nucleation_drive_n_m` (the unsupported edge load of the
 ///   column plus the compressive line stress, so a smoothly cooling ocean floor whose columns
-///   hang between equally dense neighbours does not fail, while a passive margin or a sharp
-///   age offset does); polarity points down the net-deficit gradient (toward the buoyant side),
-///   with contrast weight `clamp(|grad dm_net| h / scale, 0, 1)`.
+///   hang between equally dense neighbours does not fail, while a passive margin or a sharp age
+///   offset does), with contrast weight `clamp(|grad dm_net| h / scale, 0, 1)`.
 #[allow(clippy::too_many_arguments)]
 pub fn slab_forcing(
     mesh: &CubedSphere,
@@ -58,11 +60,13 @@ pub fn slab_forcing(
     )
 }
 
-/// As [`slab_forcing`], optionally using the continuum velocity divergence `div_v_s` (s^-1) to
-/// feed an already-nucleated slab in converging lithosphere (`div_v_s[c] < 0`) continuously by
-/// the divergence theorem (`v_conv * l_c / A_c = -div_v_s[c]`), avoiding the artificial startup
-/// deadlock where a young trench below the discrete boundary classifier's median-ratio cutoff
-/// gets zero feed despite active convergence.
+/// As [`slab_forcing`], but with the convergence measured by the continuum velocity divergence
+/// `div_v_s` (s^-1) when it is given: a cell whose lithosphere converges (`div_v_s[c] < 0`)
+/// consumes plate area at the rate `-div_v_s[c] A_c`, so its convergence is `-div_v_s[c] h` over
+/// the trench length `A_c / h` (the divergence theorem, `v_conv l_c / A_c = -div_v_s[c]`).
+/// This is the exact kinematic consumption rate of the sheet, whether or not the convergent band
+/// is sharp enough for the boundary classifier's median-ratio cutoff, and it is the same
+/// operator that updates the column thickness.
 #[allow(clippy::too_many_arguments)]
 pub fn slab_forcing_with_divergence(
     mesh: &CubedSphere,
@@ -91,17 +95,43 @@ pub fn slab_forcing_with_divergence(
     let net_grad = grad.scalar_gradient(net)?;
     let mut f = SlabForcing::quiescent(n);
     for c in 0..n {
+        let h = mesh.cell_spacing_m(c);
+        f.nucleation_drive_n_m[c] = fields.nucleation_drive_n_m(grad, c, compressive_stress_n_m[c]);
+        f.yield_strength_n_m[c] = yield_strength_n_m[c];
+        let gl = net_grad[c];
+        let gm = gl[0].hypot(gl[1]);
+        if net[c] > 0.0 && gm > 0.0 {
+            f.nucleation_dir[c] = mesh.tangent_to_3d(c, [-gl[0] / gm, -gl[1] / gm]);
+            f.nucleation_contrast[c] = (gm * h / contrast_scale_kg_m2).clamp(0.0, 1.0);
+        }
         let class = boundaries.class[c];
         let convergent = matches!(
             class,
             BoundaryClass::Trench | BoundaryClass::CollisionOrogen
         ) && boundaries.convergence_m_s[c] > 0.0;
+        // Convergence rate and trench length of the lithosphere consumed in the cell.
+        let (v_conv, l_c) = match div_v_s {
+            Some(div) => {
+                if div[c].is_finite() && div[c] < 0.0 {
+                    (-div[c] * h, mesh.area_m2[c] / h)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            None if convergent => (boundaries.convergence_m_s[c], boundaries.line_length_m[c]),
+            None => (0.0, 0.0),
+        };
+        // Subduction direction: the slab polarity, else the nucleation direction.
         let pol = slab.polarity_dir[c];
+        let dir = if norm3(pol) > 0.0 {
+            pol
+        } else {
+            f.nucleation_dir[c]
+        };
         let mut entering = c;
         let mut feed_dir = [0.0; 3];
-        let mut continuous_conv: Option<(f64, f64)> = None;
-        if norm3(pol) > 0.0 {
-            let pl = mesh.tangent_from_3d(c, pol);
+        if norm3(dir) > 0.0 {
+            let pl = mesh.tangent_from_3d(c, dir);
             let mut best = (0.0, c);
             for &(s, u, _) in grad.neighbors(c) {
                 let a = -(u[0] * pl[0] + u[1] * pl[1]);
@@ -110,18 +140,7 @@ pub fn slab_forcing_with_divergence(
                 }
             }
             entering = best.1;
-            if convergent {
-                feed_dir = pol;
-            } else if let Some(div) = div_v_s
-                && div[c].is_finite()
-                && div[c] < 0.0
-            {
-                let h = mesh.cell_spacing_m(c);
-                let v_conv = -div[c] * h;
-                let l_c = mesh.area_m2[c] / h;
-                feed_dir = pol;
-                continuous_conv = Some((v_conv, l_c));
-            }
+            feed_dir = dir;
         } else if convergent {
             let [sm, sp] = boundaries.side_cells[c];
             let (sub, over) = if net[sm as usize] >= net[sp as usize] {
@@ -138,25 +157,13 @@ pub fn slab_forcing_with_divergence(
                 feed_dir = scale3(t, 1.0 / nt);
             }
         }
-        if convergent {
-            f.convergence_m_s[c] = boundaries.convergence_m_s[c];
-            f.trench_length_m[c] = boundaries.line_length_m[c];
-        } else if let Some((v_conv, l_c)) = continuous_conv {
+        if v_conv > 0.0 && norm3(feed_dir) > 0.0 {
             f.convergence_m_s[c] = v_conv;
             f.trench_length_m[c] = l_c;
+            f.feed_dir[c] = feed_dir;
         }
-        f.feed_dir[c] = feed_dir;
         f.entering_thermal_deficit_kg_m2[c] = fields.thermal_deficit_kg_m2[entering];
         f.entering_net_deficit_kg_m2[c] = net[entering];
-        f.nucleation_drive_n_m[c] = fields.nucleation_drive_n_m(grad, c, compressive_stress_n_m[c]);
-        f.yield_strength_n_m[c] = yield_strength_n_m[c];
-        let gl = net_grad[c];
-        let gm = gl[0].hypot(gl[1]);
-        if net[c] > 0.0 && gm > 0.0 {
-            f.nucleation_dir[c] = mesh.tangent_to_3d(c, [-gl[0] / gm, -gl[1] / gm]);
-            f.nucleation_contrast[c] =
-                (gm * mesh.cell_spacing_m(c) / contrast_scale_kg_m2).clamp(0.0, 1.0);
-        }
     }
     Ok(f)
 }
