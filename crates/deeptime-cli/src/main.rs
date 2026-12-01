@@ -241,14 +241,24 @@ fn main() {
         }
         _ => {
             println!(
-                "Deep Time CLI (v3 store commands: deeptime v3 <fixture-run|inspect|pack-client|bisect|bench|serve|experiment|select-seed>)"
+                "Deep Time CLI (v3 store commands: deeptime v3 <fixture-run|inspect|pack-client|bisect|bench|run|fork|scorecard|serve|experiment|select-seed>)"
+            );
+            println!(
+                "  deeptime v3 run         --preset <earthlike|marslike|venuslike|europa_ice|aether_fantasy> --store <dir> [--seed 42] [--face-res 16] [--duration-myr 50] [--dt-myr 5] [--finisher-steps 3] [--threads <n>] [--stop-after <epoch>] [--resume]"
+            );
+            println!(
+                "  deeptime v3 fork        --from-store <dir> --epoch <u64> --out-store <dir> [--seed <u64>] [--co2-ppm <f64>] [--duration-myr <f64>] [--threads <n>]"
+            );
+            println!("  deeptime v3 scorecard   --store <dir> [--epoch <u64>]");
+            println!(
+                "  deeptime v3 bench       [--face-res 16] [--json] [--compute cpu|gpu] [--gpu-adapter high-performance|low-power|software]"
             );
             println!(
                 "  deeptime v3 serve       --runs-root <dir> [--port 8643] [--max-cache-mb 512] [--allow-non-loopback] [--once-check]"
             );
             println!("  deeptime v3 experiment  --manifest <file.json> [--out-dir <dir>]");
             println!(
-                "  deeptime v3 select-seed --require <wonder_class>[,...] --seed-start <u64> --max-seeds <usize> --out-store <dir>"
+                "  deeptime v3 select-seed --require <wonder_class>[,...] --seed-start <u64> --max-seeds <usize> --out-store <dir> [--preset <name> [--face-res 16] [--duration-myr 50]]"
             );
             println!(
                 "  deeptime watch    --port 8642 --preset earthlike --seed 42 --res 32 --myr 500"

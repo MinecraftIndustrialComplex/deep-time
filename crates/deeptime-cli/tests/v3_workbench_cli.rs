@@ -350,31 +350,39 @@ fn v3_experiment_runs_manifest_diffs_and_serves_output_containers() {
         "{overwrite}"
     );
 
-    // CoupledPreset fails explicitly (zero silent fallback, D-04).
+    // An invalid coupled recipe fails explicitly before any run starts (D-04).
     let coupled_path = scratch.0.join("coupled.json");
     fs::write(
         &coupled_path,
         serde_json::to_vec(&json!({
             "schema_version": 1,
-            "name": "coupled-future",
+            "name": "coupled-invalid",
             "runs": [{
                 "id": "earth-01",
                 "seed": 42,
-                "kind": { "type": "coupled_preset", "preset": "earthlike", "face_res": 32 }
+                "kind": { "type": "coupled_preset", "preset": "earthlike", "face_res": 12 }
             }]
         }))
         .unwrap(),
     )
     .unwrap();
-    let coupled_err = cli_fail_json(&["v3", "experiment", "--manifest", p(&coupled_path)]);
+    let coupled_out = scratch.0.join("coupled-out");
+    let coupled_err = cli_fail_json(&[
+        "v3",
+        "experiment",
+        "--manifest",
+        p(&coupled_path),
+        "--out-dir",
+        p(&coupled_out),
+    ]);
     assert!(
         coupled_err["error"]
             .as_str()
             .unwrap()
-            .contains("deeptime-core::v3"),
+            .contains("run 'earth-01': coupled_preset: [InvalidConfig] face_res 12"),
         "{coupled_err}"
     );
-    assert_eq!(coupled_err["details"]["runner"], "coupled_preset");
+    assert!(!coupled_out.exists(), "validation must precede any output");
 
     // Strict serde validation rejects unknown manifest fields.
     let bad_path = scratch.0.join("bad.json");
@@ -573,7 +581,7 @@ fn v3_select_seed_finds_matching_wonders_and_respects_d02_d04_budget() {
         coupled_runner["error"]
             .as_str()
             .unwrap()
-            .contains("deeptime-core::v3"),
+            .contains("--runner coupled-preset requires --preset"),
         "{coupled_runner}"
     );
 }
@@ -583,7 +591,15 @@ fn help_text_lists_all_v3_subcommands() {
     let top = Command::new(CLI).output().unwrap();
     assert!(top.status.success());
     let top_out = String::from_utf8_lossy(&top.stdout);
-    for cmd in ["serve", "experiment", "select-seed"] {
+    for cmd in [
+        "serve",
+        "experiment",
+        "select-seed",
+        "v3 run",
+        "v3 fork",
+        "v3 scorecard",
+        "--compute cpu|gpu",
+    ] {
         assert!(
             top_out.contains(cmd),
             "top-level help missing '{cmd}': {top_out}"
@@ -593,7 +609,15 @@ fn help_text_lists_all_v3_subcommands() {
     let v3_help = Command::new(CLI).arg("v3").output().unwrap();
     assert_eq!(v3_help.status.code(), Some(2));
     let v3_err = String::from_utf8_lossy(&v3_help.stderr);
-    for cmd in ["serve", "experiment", "select-seed"] {
+    for cmd in [
+        "serve",
+        "experiment",
+        "select-seed",
+        "v3 run",
+        "v3 fork",
+        "v3 scorecard",
+        "--compute cpu|gpu",
+    ] {
         assert!(v3_err.contains(cmd), "v3 usage missing '{cmd}': {v3_err}");
     }
 }

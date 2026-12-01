@@ -198,6 +198,7 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-core",
  "deeptime-format",
+ "deeptime-gpu",
  "deeptime-kernel",
  "deeptime-live",
  "deeptime-model",

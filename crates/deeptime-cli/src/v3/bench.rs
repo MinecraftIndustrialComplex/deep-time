@@ -14,6 +14,14 @@
 //! default `N_d` (32) from its idealized Earth-like baseline: the `face_res = 16` fixture is too
 //! coarse to restrict onto an `N_d = 32` grid, and `N_d = 32` is what yields the ~30.8 KB Orbis
 //! cubemap. The synth stages use the fixed `face_res = 16` two-age fixture.
+//!
+//! `--compute gpu` (M7) additionally solves a shifted SPD scalar Laplacian and a viscous-sheet
+//! system at `--face-res` on a real `wgpu` adapter through `deeptime_gpu::GpuLinearSolver`,
+//! each next to a CPU Jacobi PCG solve of the same system for parity. It needs a build with
+//! `--features gpu` (Tier 1/2 only, never in `deeptime-mc-plugin`, D-10). A build without the
+//! feature, a missing adapter, or any device error is an explicit exit-2 error; the CPU solver is
+//! never substituted silently (D-04). `--gpu-adapter software` explicitly selects the platform
+//! software adapter (for example lavapipe) on GPU-less hosts.
 
 use super::alloc;
 use super::args::Args;
@@ -40,15 +48,100 @@ use std::time::Instant;
 const R_EARTH_M: f64 = 6_371_000.0;
 const MYR_S: f64 = 3.155_76e13;
 
+/// Requested adapter class for `--compute gpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GpuAdapter {
+    HighPerformance,
+    LowPower,
+    Software,
+}
+
+impl GpuAdapter {
+    fn parse(raw: &str) -> CliResult<Self> {
+        match raw {
+            "high-performance" => Ok(Self::HighPerformance),
+            "low-power" => Ok(Self::LowPower),
+            "software" => Ok(Self::Software),
+            other => Err(CliError::new(format!(
+                "unknown --gpu-adapter '{other}' (expected high-performance, low-power or software)"
+            ))),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::HighPerformance => "high-performance",
+            Self::LowPower => "low-power",
+            Self::Software => "software",
+        }
+    }
+}
+
+/// Compute backend of the benchmark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Compute {
+    Cpu,
+    Gpu(GpuAdapter),
+}
+
+impl Compute {
+    fn parse(compute: Option<&str>, adapter: Option<&str>) -> CliResult<Self> {
+        match (compute.unwrap_or("cpu"), adapter) {
+            ("cpu", None) => Ok(Self::Cpu),
+            ("cpu", Some(_)) => Err(CliError::new("--gpu-adapter applies only to --compute gpu")),
+            ("gpu", a) => Ok(Self::Gpu(
+                a.map(GpuAdapter::parse)
+                    .transpose()?
+                    .unwrap_or(GpuAdapter::HighPerformance),
+            )),
+            (other, _) => Err(CliError::new(format!(
+                "unknown --compute '{other}' (expected cpu or gpu)"
+            ))),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu(_) => "gpu",
+        }
+    }
+}
+
+/// The explicit error for `--compute gpu` on a build without the `gpu` feature (D-04).
+#[cfg(not(feature = "gpu"))]
+fn gpu_feature_missing(adapter: GpuAdapter) -> CliError {
+    CliError::with_details(
+        "--compute gpu requires deeptime-cli built with `--features gpu`; this build has no GPU \
+         backend and never falls back to the CPU solver silently (D-04)",
+        json!({
+            "compute": "gpu",
+            "gpu_adapter": adapter.label(),
+            "required_feature": "gpu",
+            "gpu_feature_enabled": false,
+        }),
+    )
+}
+
 pub fn run(raw: &[String]) -> CliResult<Output> {
-    let a = Args::parse(raw, &["--face-res"], &["--json"])?;
+    let a = Args::parse(
+        raw,
+        &["--face-res", "--compute", "--gpu-adapter"],
+        &["--json"],
+    )?;
     let face_res: u32 = a.parse_opt("--face-res")?.unwrap_or(16);
     if !KERNEL_FACE_RES.contains(&face_res) {
         return Err(CliError::new(format!(
             "--face-res {face_res} is not a kernel resolution (expected one of {KERNEL_FACE_RES:?})"
         )));
     }
-    let report = measure(face_res)?;
+    let compute = Compute::parse(a.get("--compute"), a.get("--gpu-adapter"))?;
+    // Fail before any work when the GPU backend is not compiled in.
+    #[cfg(not(feature = "gpu"))]
+    if let Compute::Gpu(adapter) = compute {
+        return Err(gpu_feature_missing(adapter));
+    }
+    let report = measure(face_res, compute)?;
     if a.flag("--json") {
         Ok(Output::Json(report.to_json()))
     } else {
@@ -63,7 +156,7 @@ pub(super) fn measure_json(face_res: u32) -> CliResult<Value> {
             "face_res {face_res} is not a kernel resolution (expected one of {KERNEL_FACE_RES:?})"
         )));
     }
-    Ok(measure(face_res)?.to_json())
+    Ok(measure(face_res, Compute::Cpu)?.to_json())
 }
 
 struct Rss {
@@ -104,6 +197,9 @@ struct StageRecord {
 
 struct Report {
     face_res: u32,
+    compute: Compute,
+    /// Adapter and backend of a `--compute gpu` run.
+    gpu: Option<Value>,
     cells: usize,
     stages: Vec<StageRecord>,
     end_rss: Option<Rss>,
@@ -170,7 +266,7 @@ fn uniform(n: usize, v: f64) -> Vec<f64> {
     vec![v; n]
 }
 
-fn measure(face_res: u32) -> CliResult<Report> {
+fn measure(face_res: u32, compute: Compute) -> CliResult<Report> {
     let started = Instant::now();
     let mut st: Vec<StageRecord> = Vec::new();
 
@@ -458,8 +554,15 @@ fn measure(face_res: u32) -> CliResult<Report> {
         synth_scale(&mut st, &fixture, &scale)?;
     }
 
+    let gpu = match compute {
+        Compute::Cpu => None,
+        Compute::Gpu(adapter) => Some(gpu_stages(&mut st, &mesh, adapter)?),
+    };
+
     Ok(Report {
         face_res,
+        compute,
+        gpu,
         cells: n,
         stages: st,
         end_rss: read_rss()?,
@@ -598,6 +701,8 @@ impl Report {
         json!({
             "command": "bench",
             "schema": "deeptime-bench-v1",
+            "compute": self.compute.label(),
+            "gpu": self.gpu,
             "face_res": self.face_res,
             "cells": self.cells,
             "stages": stages,
@@ -612,9 +717,10 @@ impl Report {
 
     fn to_table(&self) -> String {
         let mut out = format!(
-            "deeptime v3 bench: face_res {} ({} cells)\n{:<40} {:>10} {:>12} {:>12} {:>12} {:>9}\n",
+            "deeptime v3 bench: face_res {} ({} cells, compute {})\n{:<40} {:>10} {:>12} {:>12} {:>12} {:>9}\n",
             self.face_res,
             self.cells,
+            self.compute.label(),
             "stage",
             "wall_ms",
             "alloc_total",
@@ -641,4 +747,185 @@ impl Report {
         }
         out
     }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn gpu_stages(
+    _st: &mut Vec<StageRecord>,
+    _mesh: &CubedSphere,
+    adapter: GpuAdapter,
+) -> CliResult<Value> {
+    Err(gpu_feature_missing(adapter))
+}
+
+/// GPU SPD solves (shifted scalar Laplacian, viscous sheet) next to CPU Jacobi PCG references.
+#[cfg(feature = "gpu")]
+fn gpu_stages(
+    st: &mut Vec<StageRecord>,
+    mesh: &CubedSphere,
+    adapter: GpuAdapter,
+) -> CliResult<Value> {
+    use deeptime_gpu::{
+        AdapterPreference, GpuConfig, GpuContext, GpuLinearSolver, GpuSolverConfig,
+    };
+    use deeptime_kernel::mesh::cross3;
+    use deeptime_kernel::solver::{
+        DofKind, DofLayout, LinearSolver, PreconditionerKind, SolverConfig, body_force_rhs, norm2,
+    };
+    use deeptime_model::DeepTimeError;
+    use deeptime_runtime::CancelToken;
+
+    const MAX_ITERS: usize = 50_000;
+    let gpu_err = |e: DeepTimeError| {
+        CliError::with_details(
+            e.to_string(),
+            json!({
+                "compute": "gpu",
+                "gpu_adapter": adapter.label(),
+                "code": format!("{:?}", e.code),
+                "stage": e.stage,
+                "cpu_fallback": false,
+            }),
+        )
+    };
+    let pref = match adapter {
+        GpuAdapter::HighPerformance => AdapterPreference::HighPerformance,
+        GpuAdapter::LowPower => AdapterPreference::LowPower,
+        GpuAdapter::Software => AdapterPreference::FallbackSoftware,
+    };
+    let n = mesh.cell_count();
+    let ctx = timed(st, "deeptime-gpu", "gpu.context_request", || {
+        let ctx = GpuContext::request(&GpuConfig { adapter: pref }).map_err(gpu_err)?;
+        Ok(Done {
+            retained_est_bytes: 0,
+            detail: json!({ "adapter": ctx.adapter_summary() }),
+            value: ctx,
+        })
+    })?;
+    let info = ctx.adapter_info().clone();
+    let solver = timed(st, "deeptime-gpu", "gpu.pipeline_build", || {
+        let mut cfg = GpuSolverConfig::new("bench.gpu");
+        cfg.solver.max_iters = MAX_ITERS;
+        let s = GpuLinearSolver::new(ctx, cfg).map_err(gpu_err)?;
+        Ok(Done {
+            retained_est_bytes: 0,
+            detail: json!({ "precision": s.config.precision.label() }),
+            value: s,
+        })
+    })?;
+
+    // Scalar Laplacian shifted by 4/R^2 per unit area (SPD, no constant null space).
+    let laplacian = {
+        let k = assemble_scalar_laplacian(mesh, &uniform(n, 1.0))?;
+        let mut csr = k.csr().clone();
+        let shift = 4.0 / (mesh.radius_m() * mesh.radius_m());
+        for (i, area) in mesh.area_m2.iter().enumerate() {
+            csr.add(i, i as u32, shift * area)?;
+        }
+        let a = SpdMatrix::new(
+            csr,
+            Some(DofLayout {
+                face_res: mesh.face_res(),
+                kind: DofKind::Scalar,
+            }),
+        )?;
+        let b: Vec<f64> = mesh
+            .pos
+            .iter()
+            .zip(&mesh.area_m2)
+            .map(|(p, area)| area * (p[0] * p[1] + 0.3 * p[2] - 0.1 * p[0]))
+            .collect();
+        (a, b)
+    };
+    // Viscous sheet with a weak equatorial band (viscosity contrast 1e2) under a smooth traction.
+    let sheet = {
+        let axis = [1.0, 2.0, 3.0].map(|x: f64| x / 14f64.sqrt());
+        let band = 12f64.to_radians().sin();
+        let eta: Vec<f64> = mesh
+            .pos
+            .iter()
+            .map(|p| {
+                if dot3(*p, axis).abs() < band {
+                    1e24
+                } else {
+                    1e26
+                }
+            })
+            .collect();
+        let a = assemble_viscous_sheet(mesh, &eta, &uniform(n, 1e13), &uniform(n, 0.0))?;
+        let traction: Vec<[f64; 2]> = mesh
+            .pos
+            .iter()
+            .enumerate()
+            .map(|(c, p)| {
+                let t = mesh.tangent_from_3d(c, cross3([0.2, 1.0, -0.4], *p));
+                [1e3 * t[0] * (1.0 + p[2]), 1e3 * t[1] * (1.0 - p[0] * p[1])]
+            })
+            .collect();
+        (a, body_force_rhs(mesh, &traction)?)
+    };
+
+    let mut solves = Vec::new();
+    for (tag, cpu_stage, gpu_stage, (a, b)) in [
+        (
+            "laplacian",
+            "kernel.cpu_jacobi_pcg_laplacian",
+            "gpu.pcg_laplacian",
+            &laplacian,
+        ),
+        (
+            "viscous_sheet",
+            "kernel.cpu_jacobi_pcg_viscous_sheet",
+            "gpu.pcg_viscous_sheet",
+            &sheet,
+        ),
+    ] {
+        let x_cpu = timed(st, "deeptime-kernel", cpu_stage, || {
+            let mut cfg = SolverConfig::new("bench.cpu", PreconditionerKind::Jacobi);
+            cfg.max_iters = MAX_ITERS;
+            let (x, r) = LinearSolver::new(cfg).solve(a, b, None)?;
+            Ok(Done {
+                retained_est_bytes: vec_bytes(&x),
+                detail: json!({
+                    "dofs": a.dim(),
+                    "iters": r.iters,
+                    "rel_residual": r.rel_residual,
+                    "converged": r.converged,
+                }),
+                value: x,
+            })
+        })?;
+        let (x_gpu, report) = timed(st, "deeptime-gpu", gpu_stage, || {
+            let (x, r) = solver
+                .solve(a, b, None, &CancelToken::default())
+                .map_err(gpu_err)?;
+            Ok(Done {
+                retained_est_bytes: vec_bytes(&x),
+                detail: json!({
+                    "dofs": a.dim(),
+                    "iters": r.iters,
+                    "rel_residual": r.rel_residual,
+                    "converged": r.converged,
+                }),
+                value: (x, r),
+            })
+        })?;
+        let diff: Vec<f64> = x_gpu.iter().zip(&x_cpu).map(|(g, c)| g - c).collect();
+        solves.push(json!({
+            "system": tag,
+            "dofs": a.dim(),
+            "gpu_iters": report.iters,
+            "gpu_rel_residual": report.rel_residual,
+            "rel_diff_vs_cpu": norm2(&diff) / norm2(&x_cpu),
+        }));
+    }
+    Ok(json!({
+        "adapter": format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type),
+        "adapter_preference": adapter.label(),
+        "device_type": format!("{:?}", info.device_type),
+        "backend": format!("{:?}", info.backend),
+        "precision": solver.config.precision.label(),
+        "cpu_fallback": false,
+        "solves": solves,
+    }))
 }

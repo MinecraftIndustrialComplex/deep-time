@@ -6,7 +6,11 @@
 //! * `inspect`: opens a container cold (no simulation) and probes an exact column.
 //! * `pack-client`: exports a slim Orbis `PlanetClient` bundle.
 //! * `bisect`: first divergent `(epoch, stage, field)` of two `StateHashLedger` files.
-//! * `bench`: per-stage wall time, allocation and RSS ledger (M0b Gate #7).
+//! * `bench`: per-stage wall time, allocation and RSS ledger (M0b Gate #7), optionally with
+//!   real GPU SPD solves (`--compute gpu`, needs `--features gpu`, M7).
+//! * `run`: a coupled V3 planet run (`deeptime_core::v3::CoupledEngine`), fresh or `--resume`d.
+//! * `fork`: an independent lineage branch from a checkpoint of a coupled run.
+//! * `scorecard`: cold `EarthScorecard` and provenance of a coupled run store (no simulation).
 //! * `serve`: starts the loopback-first Studio v3 HTTP server over a `runs_root` directory (D-10).
 //! * `experiment`: deterministic multi-run experiment manifest schema, runner, and A/B diff report.
 //! * `select-seed`: external offline D-02 Natural Wonders seed-selection wrapper.
@@ -19,10 +23,14 @@ pub mod alloc;
 mod args;
 mod bench;
 mod bisect;
+mod coupled;
 mod experiment;
 mod fixture;
+mod fork;
 mod inspect;
 mod pack;
+mod run;
+mod scorecard;
 mod select_seed;
 mod serve;
 
@@ -100,10 +108,14 @@ Deep Time v3 subcommands:
   deeptime-cli v3 inspect     --store <dir> [--epoch <u64>] [--bx <i64> --bz <i64> --proj cross_net|strip|cyl --circ <i64> [--sections 80|191]]
   deeptime-cli v3 pack-client --store <dir> --out <dir>
   deeptime-cli v3 bisect      --ledger-a <path.json> --ledger-b <path.json>
-  deeptime-cli v3 bench       [--face-res 16] [--json]
+  deeptime-cli v3 bench       [--face-res 16] [--json] [--compute cpu|gpu] [--gpu-adapter high-performance|low-power|software]
+  deeptime-cli v3 run         --preset <earthlike|marslike|venuslike|europa_ice|aether_fantasy> --store <dir> [--seed 42] [--face-res 16] [--duration-myr 50] [--dt-myr 5] [--finisher-steps 3] [--threads <n>] [--stop-after <epoch>]
+  deeptime-cli v3 run         --store <dir> --resume [--stop-after <epoch>] [--threads <n>]
+  deeptime-cli v3 fork        --from-store <dir> --epoch <u64> --out-store <dir> [--seed <u64>] [--co2-ppm <f64>] [--duration-myr <f64>] [--threads <n>]
+  deeptime-cli v3 scorecard   --store <dir> [--epoch <u64>]
   deeptime-cli v3 serve       --runs-root <dir> [--bind 127.0.0.1] [--port 8643] [--max-cache-mb 512] [--allow-non-loopback] [--once-check]
   deeptime-cli v3 experiment  --manifest <file.json> [--out-dir <dir>]
-  deeptime-cli v3 select-seed --require <wonder_class>[,...] --seed-start <u64> --max-seeds <usize> --out-store <dir> [--runner fixture-wonders|coupled-preset] [--profile planet|run]";
+  deeptime-cli v3 select-seed --require <wonder_class>[,...] --seed-start <u64> --max-seeds <usize> --out-store <dir> [--runner fixture-wonders|coupled-preset] [--profile planet|run] [--preset <name> [--face-res 16] [--duration-myr 50]]";
 
 /// Runs one v3 subcommand and returns the process exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -117,6 +129,9 @@ pub fn run(args: &[String]) -> i32 {
         "pack-client" => pack::run(rest).map(Output::Json),
         "bisect" => bisect::run(rest).map(Output::Json),
         "bench" => bench::run(rest),
+        "run" => run::run(rest).map(Output::Json),
+        "fork" => fork::run(rest).map(Output::Json),
+        "scorecard" => scorecard::run(rest).map(Output::Json),
         "serve" => serve::run(rest),
         "experiment" => experiment::run(rest).map(Output::Json),
         "select-seed" => select_seed::run(rest).map(Output::Json),

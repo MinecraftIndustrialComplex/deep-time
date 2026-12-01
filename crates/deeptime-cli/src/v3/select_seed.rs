@@ -9,12 +9,23 @@
 //! matching container to `--out-store` along with an explicit `d02_selection.json` provenance
 //! sidecar so it can never contaminate scientific emergence ensembles, and exits with code 2 and
 //! a JSON error if no seed satisfies all required classes within `--max-seeds`.
+//!
+//! Two candidate runners exist. The default `fixture-wonders` runner is a fast deterministic
+//! specimen with seed-sampled landform observations. `--preset <name>` (or `--runner
+//! coupled-preset` with `--preset`) screens real coupled planets: each candidate seed runs
+//! `deeptime_core::v3::CoupledEngine` to completion with exactly the recipe `v3 run --preset
+//! <name> --seed <seed> --face-res <N> --duration-myr <D>` would use, so the selected planet is
+//! reproducible from the printed `replay_command`. A candidate whose run fails stops the search
+//! with that error (never skipped silently).
 
 use super::args::Args;
+use super::coupled::{self, RecipeFlags};
 use super::{CliError, CliResult, to_json};
+use deeptime_core::v3::{CoupledEngine, PresetKind, RunRecipe};
 use deeptime_format::v3::{ContainerProfile, ContainerStore};
 use deeptime_model::{
-    AnchoredHeader, AnchoredKindId, CausalEvent, ContentHash, ReadModel, RunId, SimEra, StableId,
+    AnchoredHeader, AnchoredKindId, CausalEvent, ContentHash, NoopObserver, ReadModel, RunId,
+    SimEra, StableId,
 };
 use deeptime_physics::minerals::views::{
     LandformMetrics, LandformObservation, WonderKind, WonderRegistry,
@@ -25,6 +36,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 const POLICY_TAG: &str = "d02_external_offline_seed_selection";
@@ -38,7 +50,7 @@ enum CandidateRunner {
     /// Deterministic cubed-sphere specimen paired with seed-sampled physical `LandformMetrics`
     /// observations evaluated through `WonderRegistry::from_read_model`.
     FixtureWonders,
-    /// Extension seam for the full coupled V3 engine once `deeptime-core::v3` merges.
+    /// Full coupled V3 engine run per candidate seed (`--preset`).
     CoupledPreset,
 }
 
@@ -161,6 +173,9 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
             "--out-store",
             "--runner",
             "--profile",
+            "--preset",
+            "--face-res",
+            "--duration-myr",
         ],
         &[],
     )?;
@@ -179,18 +194,38 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
         ))
     })?;
     let out_store = PathBuf::from(a.require("--out-store")?);
-    let runner = match a.get("--runner") {
-        Some(r) => CandidateRunner::parse(r)?,
-        None => CandidateRunner::FixtureWonders,
+    let preset = a.get("--preset").map(PresetKind::from_name).transpose()?;
+    let runner = match (
+        a.get("--runner").map(CandidateRunner::parse).transpose()?,
+        preset,
+    ) {
+        (Some(CandidateRunner::FixtureWonders), Some(_)) => {
+            return Err(CliError::new(
+                "--preset screens coupled planets and conflicts with --runner fixture-wonders",
+            ));
+        }
+        (Some(CandidateRunner::CoupledPreset), None) => {
+            return Err(CliError::new(
+                "--runner coupled-preset requires --preset <earthlike|marslike|venuslike|\
+                 europa_ice|aether_fantasy>",
+            ));
+        }
+        (_, Some(_)) => CandidateRunner::CoupledPreset,
+        (r, None) => r.unwrap_or(CandidateRunner::FixtureWonders),
     };
-    let profile = parse_profile(a.get("--profile"))?;
-
-    if runner == CandidateRunner::CoupledPreset {
+    let coupled_flags = RecipeFlags {
+        face_res: a.parse_opt("--face-res")?,
+        duration_myr: a.parse_opt("--duration-myr")?,
+        ..RecipeFlags::default()
+    };
+    if preset.is_none()
+        && (coupled_flags.face_res.is_some() || coupled_flags.duration_myr.is_some())
+    {
         return Err(CliError::new(
-            "--runner coupled-preset awaits deeptime-core::v3 merge \
-             (zero silent fallback per Decision D-04)",
+            "--face-res and --duration-myr apply only to coupled screening (--preset)",
         ));
     }
+    let profile = parse_profile(a.get("--profile"))?;
     if out_store.join("manifest.json").try_exists()? {
         return Err(CliError::new(format!(
             "{} already contains a container; pass a fresh --out-store path",
@@ -203,7 +238,13 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
 
     for offset in 0..max_seeds {
         let seed = seed_start + offset as u64;
-        let model = evaluate_candidate(runner, seed)?;
+        let (model, recipe) = match preset {
+            Some(p) => {
+                let (m, r) = coupled_candidate(p, &coupled_flags, seed)?;
+                (m, Some(r))
+            }
+            None => (build_seeded_wonder_candidate(seed)?, None),
+        };
         let registry = WonderRegistry::from_read_model(&model)?;
         let present: BTreeSet<&'static str> = registry
             .wonders
@@ -235,9 +276,26 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
                 .collect();
             let all_wonder_classes: Vec<&'static str> = present.into_iter().collect();
 
+            let replay_command = recipe.as_ref().map(|r| {
+                format!(
+                    "deeptime-cli v3 run --preset {} --seed {} --face-res {} --duration-myr {} \
+                     --store <dir>",
+                    r.preset.name(),
+                    r.seed,
+                    r.face_res,
+                    r.duration_myr
+                )
+            });
+            let recipe_json = match &recipe {
+                Some(r) => to_json!(r),
+                None => Value::Null,
+            };
             let selection_policy = json!({
                 "policy": POLICY_TAG,
                 "runner": runner.slug(),
+                "preset": preset.map(PresetKind::name),
+                "recipe": recipe_json,
+                "replay_command": replay_command,
                 "required_classes": required_slugs,
                 "seed_start": seed_start,
                 "max_seeds": max_seeds,
@@ -254,6 +312,9 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
             return Ok(json!({
                 "command": "select-seed",
                 "runner": runner.slug(),
+                "preset": preset.map(PresetKind::name),
+                "recipe": recipe_json,
+                "replay_command": replay_command,
                 "profile": to_json!(&profile),
                 "out_store": out_store.display().to_string(),
                 "selection_metadata_path": metadata_path.display().to_string(),
@@ -283,6 +344,7 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
         json!({
             "policy": POLICY_TAG,
             "runner": runner.slug(),
+            "preset": preset.map(PresetKind::name),
             "seed_start": seed_start,
             "seed_end_inclusive": seed_end_inclusive,
             "max_seeds": max_seeds,
@@ -293,13 +355,36 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
     ))
 }
 
-fn evaluate_candidate(runner: CandidateRunner, seed: u64) -> CliResult<ReadModel> {
-    match runner {
-        CandidateRunner::FixtureWonders => build_seeded_wonder_candidate(seed),
-        CandidateRunner::CoupledPreset => Err(CliError::new(
-            "coupled-preset runner awaits deeptime-core::v3 merge",
-        )),
+/// Runs one coupled candidate planet to completion (storeless) and returns its final model.
+fn coupled_candidate(
+    preset: PresetKind,
+    flags: &RecipeFlags,
+    seed: u64,
+) -> CliResult<(ReadModel, RunRecipe)> {
+    let recipe = RecipeFlags {
+        seed: Some(seed),
+        ..flags.clone()
     }
+    .recipe(preset)?;
+    let fail = |e: deeptime_model::DeepTimeError| {
+        let mut err = coupled::engine_error(e);
+        err.message = format!("candidate seed {seed} ({}): {}", preset.name(), err.message);
+        err
+    };
+    let mut engine = CoupledEngine::new(
+        recipe.clone(),
+        coupled::executor(None)?,
+        Arc::new(NoopObserver),
+        None,
+    )
+    .map_err(fail)?;
+    let driven = coupled::drive(&mut engine, None).map_err(fail)?;
+    let model = driven.final_model.ok_or_else(|| {
+        CliError::new(format!(
+            "candidate seed {seed} completed without a final read model"
+        ))
+    })?;
+    Ok((model, recipe))
 }
 
 /// Pure deterministic mapping `seed -> ReadModel` with physical `LandformObservation` records
