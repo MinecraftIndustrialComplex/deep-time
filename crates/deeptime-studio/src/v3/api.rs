@@ -76,10 +76,11 @@ pub use editor::{
     SpecOverrides, editor_catalog, estimate, parse_body, share_decode, share_encode,
 };
 pub use geology::{
-    AnchoredLinkDto, AnchoredRecordDto, AnchoredResponse, DEFAULT_SECTION_SAMPLES, EventKindCount,
-    EventRecordDto, EventsResponse, LINK_ROLES, MAX_SECTION_SAMPLES, RockAtDepthResponse,
-    RockClassDto, SectionColumnDto, SectionFeatureDto, SectionResponse, SectionUnitDto,
-    anchored_kind, payload_links,
+    AnchoredLinkDto, AnchoredRecordDto, AnchoredResponse, CensusKindDto, CensusPointDto,
+    CensusResponse, DEFAULT_SECTION_SAMPLES, EventKindCount, EventRecordDto, EventsResponse,
+    LINK_ROLES, MAX_SECTION_SAMPLES, OUTLINE_VERTICES, RockAtDepthResponse, RockClassDto,
+    SectionColumnDto, SectionFeatureDto, SectionResponse, SectionUnitDto, SectionZoneDto,
+    StructureHistoryDto, StructureRecordDto, anchored_kind, payload_links,
 };
 
 api_struct! {
@@ -321,6 +322,9 @@ api_struct! {
         pub interior: InteriorProfile,
         pub interior_samples: Vec<InteriorSampleDto>,
         pub provenance: ProvenanceDto,
+        /// Structural history of the column's cell (fold amplitude, fault throw, deformation
+        /// events) and the dip domains and intrusive contacts covering it.
+        pub structure: StructureHistoryDto,
     }
 }
 
@@ -642,10 +646,16 @@ pub fn type_docs() -> Vec<TypeDoc> {
         type_doc::<AnchoredResponse>(),
         type_doc::<SectionUnitDto>(),
         type_doc::<SectionColumnDto>(),
+        type_doc::<SectionZoneDto>(),
         type_doc::<SectionFeatureDto>(),
         type_doc::<SectionResponse>(),
         type_doc::<RockClassDto>(),
         type_doc::<RockAtDepthResponse>(),
+        type_doc::<CensusKindDto>(),
+        type_doc::<CensusPointDto>(),
+        type_doc::<CensusResponse>(),
+        type_doc::<StructureRecordDto>(),
+        type_doc::<StructureHistoryDto>(),
         type_doc::<FailureHeaderDto>(),
         type_doc::<FailureDto>(),
         type_doc::<FailuresResponse>(),
@@ -865,6 +875,12 @@ pub fn schema() -> ApiSchema {
                 )],
                 JSON,
                 RockAtDepthResponse::NAME,
+            ),
+            endpoint(
+                &format!("{epoch_path}/census"),
+                vec![],
+                JSON,
+                CensusResponse::NAME,
             ),
             endpoint(
                 "/api/v3/diff",
@@ -1509,6 +1525,7 @@ fn probe(
         interior: base.interior,
         interior_samples,
         provenance: provenance(&m, base.dir_unit, radius_m)?,
+        structure: geology::structure_history(&m, base.dir_unit, base.cell)?,
         column,
     })
 }
@@ -1941,6 +1958,10 @@ fn route(
         ["api", "v3", "runs", run, "epochs", epoch, "rock_at_depth"] => Ok(json_response(
             200,
             &geology::rock_at_depth(svc, run, parse_epoch(epoch)?, q)?,
+        )),
+        ["api", "v3", "runs", run, "epochs", epoch, "census"] => Ok(json_response(
+            200,
+            &geology::census(svc, run, parse_epoch(epoch)?, q)?,
         )),
         ["api", "v3", "diff"] => Ok(json_response(200, &diff(svc, q)?)),
         ["api", "v3", "editor"] => {

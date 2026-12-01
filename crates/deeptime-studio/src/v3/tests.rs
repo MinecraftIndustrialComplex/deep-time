@@ -29,6 +29,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod wave2;
+
 const RUN: &str = "two-age";
 const VARIANT: &str = "two-age-variant";
 const NON_COMPARABLE_FIELD: &str = "studio_test.label_rgb";

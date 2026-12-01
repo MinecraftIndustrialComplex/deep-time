@@ -11,7 +11,7 @@
 //
 // tectonics.speed_m_s (optional) grades each boundary cell into slow, moderate and fast thirds
 // relative to the fastest boundaries of the snapshot; faster boundaries glow wider and brighter.
-// The snapshot stores speed but no velocity direction, so motion direction is not drawn.
+// Motion direction comes from the velocity planes (PlateMotionOverlay below).
 
 import { cellDirs } from "./raster.js";
 import { faceXiEtaToDir, planeCell } from "./sphere.js";
@@ -165,4 +165,165 @@ export function plateGraph(boundary, n, speed = null) {
 function joined(nb, a, b) {
   for (let s = 0; s < 4; s++) if (nb[a * 8 + s] === b) return true;
   return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plate motion arrows
+// ---------------------------------------------------------------------------------------------
+//
+// tectonics.velocity_east_m_s and tectonics.velocity_north_m_s are the sheet velocity of every
+// cell in its local east and north directions. The arrows sample them on a sparse, spherically
+// regular latitude and longitude grid (longitude steps widen by 1 / cos(latitude), so arrows keep
+// their spacing towards the poles) whose spacing follows the zoom, so they stay about
+// ARROW_SPACING_PX apart on screen in every mode. Each arrow is drawn tangent to the sphere at its
+// sample point; its length is proportional to the speed in cm/yr (the legend states the scale).
+
+/** Seconds per Julian year and centimetres per metre: m/s to cm/yr. */
+export const M_S_TO_CM_YR = 100 * 3.15576e7;
+/** Target arrow spacing on screen (CSS px). */
+export const ARROW_SPACING_PX = 46;
+/** Grid spacings (degrees) the arrow grid snaps to, so it does not shimmer while zooming. */
+export const ARROW_STEPS_DEG = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 9, 10, 12, 15, 18, 20, 30];
+/** Reference speed of the scale arrow (cm/yr) and the share of the grid spacing it spans. */
+export const ARROW_REF_CM_YR = 5;
+const ARROW_REF_SHARE = 0.55;
+
+/** Grid spacing (degrees) for a view with `degPerUnit` and `px` overlay units per CSS px. */
+export function arrowSpacingDeg(degPerUnit, px) {
+  const want = ARROW_SPACING_PX * px * degPerUnit;
+  for (const s of ARROW_STEPS_DEG) if (s >= want) return s;
+  return ARROW_STEPS_DEG[ARROW_STEPS_DEG.length - 1];
+}
+
+/** Local unit east and north at unit direction d (north pole +Y; east falls back to +X at a pole). */
+export function eastNorth(d) {
+  let e = [d[2], 0, -d[0]];
+  const len = Math.hypot(e[0], e[2]);
+  e = len > 1e-12 ? [e[0] / len, 0, e[2] / len] : [1, 0, 0];
+  const n = [d[1] * e[2] - d[2] * e[1], d[2] * e[0] - d[0] * e[2], d[0] * e[1] - d[1] * e[0]];
+  return [e, n];
+}
+
+/**
+ * Velocity samples on the grid of `stepDeg`: [{ dir, cell, east, north, cmYr }] for every grid
+ * point whose cell holds finite components (east, north in m/s; cmYr the speed).
+ */
+export function velocitySamples(east, north, n, stepDeg) {
+  const out = [];
+  const rad = Math.PI / 180;
+  for (let lat = -90 + stepDeg / 2; lat < 90; lat += stepDeg) {
+    const c = Math.cos(lat * rad);
+    const m = Math.max(1, Math.round((360 * c) / stepDeg));
+    for (let k = 0; k < m; k++) {
+      const lon = -180 + ((k + 0.5) * 360) / m;
+      const dir = [c * Math.sin(lon * rad), Math.sin(lat * rad), c * Math.cos(lon * rad)];
+      const cell = planeCell(n, dir);
+      const ve = east[cell];
+      const vn = north[cell];
+      if (!Number.isFinite(ve) || !Number.isFinite(vn)) continue;
+      out.push({ dir, cell, east: ve, north: vn, cmYr: Math.hypot(ve, vn) * M_S_TO_CM_YR });
+    }
+  }
+  return out;
+}
+
+/**
+ * Overlay segment [x0, y0, x1, y1] of the arrow of velocity sample `s`: it starts at the
+ * sample, points along the projected tangent of the motion and is `perCm` overlay units long per
+ * cm/yr. Null when the sample is hidden (far side of the globe) or still.
+ */
+export function arrowSegment(s, view, perCm) {
+  if (!(s.cmYr > 0)) return null;
+  const p0 = view.project(s.dir);
+  if (!p0) return null;
+  const [e, n] = eastNorth(s.dir);
+  const speed = Math.hypot(s.east, s.north);
+  const t = [0, 1, 2].map((k) => (s.east * e[k] + s.north * n[k]) / speed);
+  let sign = 1;
+  let p1 = view.project([0, 1, 2].map((k) => s.dir[k] + 1e-3 * t[k]));
+  if (!p1 || Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 5 / view.degPerUnit) {
+    // Across a map seam or over the globe limb: aim from the other side.
+    p1 = view.project([0, 1, 2].map((k) => s.dir[k] - 1e-3 * t[k]));
+    sign = -1;
+  }
+  if (!p1) return null;
+  const dx = (p1[0] - p0[0]) * sign;
+  const dy = (p1[1] - p0[1]) * sign;
+  const len = Math.hypot(dx, dy);
+  if (!(len > 0)) return null;
+  const L = s.cmYr * perCm;
+  return [p0[0], p0[1], p0[0] + (dx / len) * L, p0[1] + (dy / len) * L];
+}
+
+/**
+ * Map overlay of plate motion arrows (Viewport.addOverlay). setData({ east, north, faceRes })
+ * with the two velocity planes, or null. `on` hides it without dropping the data.
+ */
+export class PlateMotionOverlay {
+  constructor() {
+    this.data = null;
+    this.on = false;
+    this.drawn = 0;
+    this.scale = null;
+  }
+
+  setData(d) {
+    const ok = d && d.east && d.north && d.faceRes && d.east.length === 6 * d.faceRes * d.faceRes &&
+      d.north.length === d.east.length;
+    this.data = ok ? d : null;
+  }
+
+  draw(ctx, view) {
+    this.drawn = 0;
+    this.scale = null;
+    if (!this.on || !this.data || !view.degPerUnit) return;
+    const { east, north, faceRes } = this.data;
+    const px = view.px;
+    const step = arrowSpacingDeg(view.degPerUnit, px);
+    const samples = velocitySamples(east, north, faceRes, step);
+    // Overlay units per cm/yr: the reference speed spans ARROW_REF_SHARE of the grid spacing.
+    const perCm = (ARROW_REF_SHARE * (step / view.degPerUnit)) / ARROW_REF_CM_YR;
+    this.scale = { stepDeg: step, refCmYr: ARROW_REF_CM_YR, refPx: (ARROW_REF_CM_YR * perCm) / px };
+    const shafts = [];
+    const heads = [];
+    for (const smp of samples) {
+      const seg = arrowSegment(smp, view, perCm);
+      if (!seg) continue;
+      const [x0, y0, x1, y1] = seg;
+      shafts.push(x0, y0, x1, y1);
+      const L = Math.hypot(x1 - x0, y1 - y0);
+      const dx = (x1 - x0) / L;
+      const dy = (y1 - y0) / L;
+      const hl = Math.min(6 * px, 0.45 * L);
+      const hw = 0.55 * hl;
+      heads.push(x1, y1, x1 - dx * hl - dy * hw, y1 - dy * hl + dx * hw, x1 - dx * hl + dy * hw, y1 - dy * hl - dx * hw);
+      this.drawn++;
+    }
+    if (!this.drawn) return;
+    ctx.save();
+    ctx.lineCap = "round";
+    for (const [w, colour] of [[3.2 * px, "rgba(8, 10, 16, 0.6)"], [1.3 * px, "rgba(246, 248, 252, 0.92)"]]) {
+      ctx.lineWidth = w;
+      ctx.strokeStyle = colour;
+      ctx.beginPath();
+      for (let k = 0; k < shafts.length; k += 4) {
+        ctx.moveTo(shafts[k], shafts[k + 1]);
+        ctx.lineTo(shafts[k + 2], shafts[k + 3]);
+      }
+      ctx.stroke();
+    }
+    ctx.fillStyle = "rgba(246, 248, 252, 0.95)";
+    ctx.strokeStyle = "rgba(8, 10, 16, 0.6)";
+    ctx.lineWidth = 0.8 * px;
+    ctx.beginPath();
+    for (let k = 0; k < heads.length; k += 6) {
+      ctx.moveTo(heads[k], heads[k + 1]);
+      ctx.lineTo(heads[k + 2], heads[k + 3]);
+      ctx.lineTo(heads[k + 4], heads[k + 5]);
+      ctx.closePath();
+    }
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
 }

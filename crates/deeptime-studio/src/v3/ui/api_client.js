@@ -215,6 +215,10 @@ export class ApiClient {
   rockAtDepth(runId, epoch, depthM) {
     return this.json("/api/v3/runs/{run_id}/epochs/{epoch}/rock_at_depth", { run_id: runId, epoch }, { depth_m: depthM });
   }
+  /** Per-type deposit census of the latest mineral.deposit_census event up to the epoch. */
+  census(runId, epoch) {
+    return this.json("/api/v3/runs/{run_id}/epochs/{epoch}/census", { run_id: runId, epoch });
+  }
   diff(q) {
     return this.json("/api/v3/diff", {}, q);
   }

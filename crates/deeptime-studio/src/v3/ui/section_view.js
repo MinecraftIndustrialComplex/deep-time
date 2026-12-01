@@ -8,6 +8,17 @@
 // is stated, not hidden (v1: "stretched N x vertically"). Hover reads the unit, its age, its
 // peak metamorphic pressure and temperature and its thermal maturity.
 //
+// 3D bodies (gap 2.2): the server cuts every Wave 1B mineral body (an ellipsoid with strike,
+// dip and zones) and every intrusive contact (pluton and thermal aureole) by the section's
+// vertical plane and returns closed outlines in true metres. They are drawn zone by zone: the
+// dense core in its commodity's colour, alteration halos, gossan and leached caps, supergene
+// blankets; plutons in their rock colour over a translucent aureole. Bodies are often much
+// smaller than a pixel of a long section, so a body narrower than 14 px is widened about its
+// centre, and one shorter than 10 px heightened about its top, until it is visible; the meta
+// line states the largest factors used (v1 drew bodies at a stated drawn_scale too). A body
+// tall enough to see keeps its true depths. Dip domains draw a bedding
+// tick at their apparent dip in the section plane, steepened by the stated vertical stretch.
+//
 // Data: GET /api/v3/runs/{run}/epochs/{epoch}/section (SectionResponse), in true metres.
 
 import { el, setChildren } from "./dom.js";
@@ -27,6 +38,66 @@ const LITH_MANTLE = [138, 74, 58];
 const ASTHENOSPHERE = hexRgb(INTERIOR[0xfffa][1]);
 const OUTER_CORE = hexRgb(INTERIOR[0xfff9][1]);
 const INNER_CORE = hexRgb(INTERIOR[0xfff8][1]);
+
+/** Smallest drawn body size (CSS px) before a body is enlarged. */
+const MIN_BODY_W = 14;
+const MIN_BODY_H = 10;
+
+/** Commodity colours of zones and bodies (catalog commodity key without the namespace). */
+export const COMMODITY_RGB = {
+  copper: [217, 130, 43], gold: [242, 193, 78], silver: [201, 206, 214], iron: [181, 85, 58],
+  zinc: [143, 163, 184], lead: [109, 122, 140], nickel: [122, 154, 58], platinum: [223, 227, 234],
+  molybdenum: [111, 127, 168], uranium: [182, 227, 75], diamond: [191, 232, 255], coal: [42, 46, 55],
+  crude_oil: [91, 63, 140], oil: [91, 63, 140], travertine: [233, 220, 184], tin: [167, 176, 184],
+  phosphate: [143, 174, 106],
+};
+
+/** Colour of one section zone (SectionZoneDto): alteration and weathering zones by name, else
+ * its commodity, else its rock. */
+export function zoneRgb(z) {
+  const n = String(z.name || "").toLowerCase();
+  const bare = (k) => String(k || "").replace(/^.*:/, "");
+  if (n.includes("gossan")) return [160, 82, 45];
+  if (n.includes("leached")) return [230, 211, 179];
+  if (n.includes("supergene") || n.includes("enrichment") || n.includes("blanket")) return [47, 158, 143];
+  if (n.includes("oxide")) return [95, 179, 122];
+  if (n.includes("propylitic")) return [111, 158, 90];
+  if (n.includes("phyllic") || n.includes("sericite")) return [217, 207, 122];
+  if (n.includes("argillic")) return [232, 226, 208];
+  if (z.position === "aureole") return [255, 176, 112];
+  if (z.position === "pluton") return materialRgb({ key: z.rock_key || "", family: "intrusive_igneous" });
+  const c = COMMODITY_RGB[bare(z.commodity)];
+  if (c && (n.includes("halo") || n.includes("margin") || n.includes("fringe") || n.includes("distal"))) {
+    return c.map((v) => Math.round(0.55 * v + 0.45 * 150));
+  }
+  if (c) return c;
+  if (z.rock_key) return materialRgb({ key: z.rock_key, family: "" });
+  return [255, 210, 63];
+}
+
+/** Distinct zone legend entries [label, rgb] of a section's body cuts, in first-seen order. */
+export function zoneKeys(d) {
+  const seen = new Map();
+  for (const ft of d.features) {
+    for (const z of ft.zones || []) {
+      if (!z.outline.length) continue;
+      const label = String(z.name).replace(/_/g, " ");
+      if (!seen.has(label)) seen.set(label, zoneRgb(z));
+    }
+  }
+  return [...seen.entries()];
+}
+
+/** Even-odd point-in-polygon test of (x, y) in pts ([[x, y], ...]). */
+export function inPolygon(pts, x, y) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i];
+    const [xj, yj] = pts[j];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
 
 function hexRgb(h) {
   return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
@@ -210,7 +281,8 @@ export class SectionView {
         }, swatch(materialRgb(m)), materialName(m ? m.key : `#${id}`));
       }),
       [["crystalline basement", BASEMENT], ["lithospheric mantle", LITH_MANTLE], ["asthenosphere", ASTHENOSPHERE], ["sea", SEA], ["ice", ICE]]
-        .map(([n, rgb]) => el("span", { class: "mat dim" }, swatch(rgb), n)));
+        .map(([n, rgb]) => el("span", { class: "mat dim" }, swatch(rgb), n)),
+      zoneKeys(d).map(([n, rgb]) => el("span", { class: "mat zone", title: "zone of a 3D body cut by the section" }, swatch(rgb), n)));
   }
 
   /** View geometry: { top, bottom } metres relative to sea level. */
@@ -294,14 +366,38 @@ export class SectionView {
       ctx.fillStyle = `rgb(${p.rgb[0]},${p.rgb[1]},${p.rgb[2]})`;
       ctx.fillRect((i / n) * W, 0, Math.max(dpr, W / n), 5 * dpr);
     });
+    const mPerPxH = d.length_m / W;
+    const mPerPxV = (f.top - f.bottom) / H;
     // Features near the line.
+    this.drawnZones = [];
+    this.bodyScaleX = 1;
+    this.bodyScaleY = 1;
     if (this.showFeatures) {
       for (const ft of d.features) {
         const x = (ft.distance_m / d.length_m) * W;
         const col = d.columns[Math.min(n - 1, Math.max(0, Math.round((ft.distance_m / d.length_m) * (n - 1))))];
         const s = symbolOf(ft.kind === "mineral_body" ? "ore_deposit" : ft.kind);
         ctx.globalAlpha = ft.status === "alive" ? 1 : 0.45;
-        if (ft.top_depth_m !== null) {
+        const zones = (ft.zones || []).filter((z) => z.outline.length);
+        if (zones.length) {
+          this.drawBody(ctx, ft, zones, (col.elevation_m ?? 0), yOf, W, d.length_m, dpr);
+        } else if (ft.apparent_dip_deg !== null && ft.apparent_dip_deg !== undefined) {
+          // Bedding tick at the apparent dip, steepened by the vertical stretch.
+          const y = yOf(col.elevation_m ?? 0) + 9 * dpr;
+          const a = Math.atan(Math.tan((ft.apparent_dip_deg * Math.PI) / 180) * (mPerPxH / mPerPxV));
+          const L = 11 * dpr;
+          ctx.strokeStyle = s.colour;
+          ctx.lineWidth = 2 * dpr;
+          for (const dy of [-4 * dpr, 0, 4 * dpr]) {
+            ctx.beginPath();
+            ctx.moveTo(x - L * Math.cos(a), y + dy - L * Math.sin(a));
+            ctx.lineTo(x + L * Math.cos(a), y + dy + L * Math.sin(a));
+            ctx.stroke();
+          }
+          ctx.fillStyle = "#ffffff";
+          ctx.font = `${9 * dpr}px ui-monospace, monospace`;
+          ctx.fillText(`${Math.abs(ft.apparent_dip_deg).toFixed(0)} deg`, x + L + 2 * dpr, y + 3 * dpr);
+        } else if (ft.top_depth_m !== null) {
           const surf = col.elevation_m ?? 0;
           const y0 = yOf(surf - ft.top_depth_m);
           const y1 = Math.max(y0 + 2 * dpr, yOf(surf - ft.bottom_depth_m));
@@ -327,10 +423,65 @@ export class SectionView {
     ctx.font = `${11 * dpr}px ui-monospace, monospace`;
     ctx.fillText("A", 4 * dpr, 16 * dpr);
     ctx.fillText("B", W - 12 * dpr, 16 * dpr);
-    const mPerPxH = d.length_m / W;
-    const mPerPxV = (f.top - f.bottom) / H;
     this.meta.textContent = `${fmt(d.length_m / 1000)} km long, ${fmt(f.top)} m to ${fmt(f.bottom)} m; ` +
-      `stretched ${fmt(mPerPxH / mPerPxV)} x vertically; white line Moho, orange line lithosphere base`;
+      `stretched ${fmt(mPerPxH / mPerPxV)} x vertically; white line Moho, orange line lithosphere base` +
+      (this.drawnZones.length ? `; 3D bodies cut by the section plane${this.bodyScaleX > 1 ? `, small bodies widened up to ${fmt(this.bodyScaleX)} x` : ""}` +
+        `${this.bodyScaleY > 1 ? ` and heightened up to ${fmt(this.bodyScaleY)} x` : ""}` : "");
+  }
+
+  /**
+   * Draws one record's zone outlines ([distance_m, depth_m] below the solid surface `surf` of
+   * its column), widened about the body's centre when narrower than MIN_BODY_W CSS px and
+   * heightened about its top when shorter than MIN_BODY_H CSS px.
+   */
+  drawBody(ctx, ft, zones, surf, yOf, W, lengthM, dpr) {
+    const toPx = (v) => [(v[0] / lengthM) * W, yOf(surf - v[1])];
+    const raw = zones.map((z) => ({ z, outer: z.outline.map(toPx), inner: (z.inner || []).map(toPx) }));
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    let y0 = Infinity;
+    let y1 = -Infinity;
+    for (const r of raw) {
+      for (const [x, y] of r.outer) {
+        x0 = Math.min(x0, x);
+        x1 = Math.max(x1, x);
+        y0 = Math.min(y0, y);
+        y1 = Math.max(y1, y);
+      }
+    }
+    const kx = Math.max(1, (MIN_BODY_W * dpr) / Math.max(1e-9, x1 - x0));
+    const ky = Math.max(1, (MIN_BODY_H * dpr) / Math.max(1e-9, y1 - y0));
+    this.bodyScaleX = Math.max(this.bodyScaleX, kx);
+    this.bodyScaleY = Math.max(this.bodyScaleY, ky);
+    const cx = 0.5 * (x0 + x1);
+    const grow = ([x, y]) => [cx + (x - cx) * kx, y0 + (y - y0) * ky];
+    const path = (pts) => {
+      pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.closePath();
+    };
+    for (const r of raw) {
+      const outer = r.outer.map(grow);
+      const inner = r.inner.map(grow);
+      const rgb = zoneRgb(r.z);
+      ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${r.z.position === "aureole" ? 0.45 : 0.92})`;
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.7)";
+      ctx.lineWidth = 0.8 * dpr;
+      ctx.beginPath();
+      path(outer);
+      if (inner.length) path(inner);
+      ctx.fill("evenodd");
+      ctx.stroke();
+      this.drawnZones.push({ ft, zone: r.z, outer, inner });
+    }
+  }
+
+  /** Innermost drawn zone under device pixel (x, y), or null. */
+  zoneAt(x, y) {
+    for (let i = (this.drawnZones || []).length - 1; i >= 0; i--) {
+      const dz = this.drawnZones[i];
+      if (inPolygon(dz.outer, x, y) && !(dz.inner.length && inPolygon(dz.inner, x, y))) return dz;
+    }
+    return null;
   }
 
   hover(ev) {
@@ -345,7 +496,17 @@ export class SectionView {
     const z = f.top - fy * (f.top - f.bottom);
     const at = materialAt(col, z, d.radius_m);
     let what = at.what;
-    if (at.unit) {
+    const dpr = rect.width ? this.canvas.width / rect.width : 1;
+    const hit = this.zoneAt((ev.clientX - rect.left) * dpr, (ev.clientY - rect.top) * dpr);
+    if (hit) {
+      const zn = hit.zone;
+      const label = hit.ft.kind.replace(/_/g, " ");
+      what = `${label} ${hit.ft.stable_id}: ${String(zn.name).replace(/_/g, " ")} (${zn.position})` +
+        (zn.commodity ? `  ${String(zn.commodity).replace(/^.*:/, "").replace(/_/g, " ")}` : "") +
+        (zn.rock_key ? `  in ${materialName(zn.rock_key)}` : "") +
+        (hit.ft.top_depth_m !== null ? `  body ${fmt(hit.ft.top_depth_m)}..${fmt(hit.ft.bottom_depth_m)} m deep` : "") +
+        `  ${fmt(hit.ft.off_line_m / 1000)} km off the line`;
+    } else if (at.unit) {
       const m = this.mats.get(at.unit.material_id);
       const u = at.unit;
       const ago = (d.sim_time_s - u.birth_time_s) / SECONDS_PER_MYR;

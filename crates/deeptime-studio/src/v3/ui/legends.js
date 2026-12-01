@@ -8,8 +8,11 @@
 // paletteFor(field) restores the named palettes for the stored v2 categorical planes:
 //
 //   climate.koppen_class      Koppen-Geiger code (deeptime-core export KOPPEN_ALL order)
+//   climate.land_cover_class  v1's 18 satellite land-cover classes (deeptime-climate
+//                             LandCoverClass code order, names and legend colours)
 //   structure.province_class  structural province code (deeptime-core province_code)
 //   tectonics.boundary_class  plate boundary code (plates.js PLATE_CLASSES)
+//   tectonics.plate_id        persistent plate label: one crisp colour per plate, "Plate #N"
 //   surface.rock_id           catalog material id (labels from the snapshot's material list)
 //   rock at depth             material ids plus reserved interior codes (DTVA wire codes)
 //
@@ -31,6 +34,59 @@ export const KOPPEN = [
   ["Dfb", "#37c8ff"], ["Dfc", "#007d7d"], ["Dfd", "#00465f"], ["ET", "#b2b2b2"], ["EF", "#666666"],
   ["Ocean", "#0b1d3a"],
 ];
+
+/**
+ * Land-cover classes in deeptime-climate LandCoverClass code order: [name, v1 legend colour,
+ * group]. v1's satellite ramp named these 18 classes in three groups and its hover said "looks
+ * like Boreal forest".
+ */
+export const LAND_COVER = [
+  ["Tropical rainforest", "#24461b", "Land"], ["Temperate forest", "#3a5a2a", "Land"],
+  ["Boreal forest", "#2a3f26", "Land"], ["Savanna and shrubland", "#7a7845", "Land"],
+  ["Grassland and steppe", "#9c9460", "Land"], ["Hot desert", "#d4b483", "Land"],
+  ["Cold desert", "#a89a7c", "Land"], ["Tundra", "#6f6a50", "Land"],
+  ["Bare rock and high mountains", "#8a8070", "Land"], ["Volcanic rock", "#57514b", "Land"],
+  ["Salt flat", "#e3ddd0", "Land"], ["Snow", "#dfe5ec", "Snow and ice"],
+  ["Glacier ice", "#f4f7fb", "Snow and ice"], ["Sea ice", "#e2eaf2", "Snow and ice"],
+  ["Shallow sea", "#3fa5b5", "Sea"], ["Continental shelf", "#25649a", "Sea"],
+  ["Ocean", "#113a78", "Sea"], ["Deep ocean", "#071a42", "Sea"],
+];
+
+/** Land-cover class name of a stored code, or null. */
+export function landCoverName(code) {
+  if (!Number.isFinite(code)) return null;
+  const row = LAND_COVER[Math.round(code)];
+  return row ? row[0] : null;
+}
+
+/** sRGB of an HSL colour (h degrees, s and l in 0..1). */
+function hslRgb(h, s, l) {
+  const k = (n) => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return [Math.round(255 * f(0)), Math.round(255 * f(8)), Math.round(255 * f(4))];
+}
+
+/**
+ * Colour of a persistent plate label: hues step by the golden angle, so consecutive labels
+ * (plates born together, usually neighbours) are far apart on the colour wheel, at one soft
+ * saturation with two alternating lightness levels so the map reads as a calm political map.
+ */
+export function plateRgb(label) {
+  const id = Math.round(label);
+  const hue = (id * 137.50776405 + 28) % 360;
+  return id % 2 ? hslRgb(hue, 0.46, 0.7) : hslRgb(hue, 0.55, 0.58);
+}
+
+/** Palette of tectonics.plate_id: one colour per plate label, named "Plate #N". */
+export function platePalette() {
+  return {
+    name: "plate identity",
+    rgb: (v) => (Number.isFinite(v) && v >= 0 ? plateRgb(v) : null),
+    label: (v) => (Number.isFinite(v) && v >= 0 ? `Plate #${Math.round(v)}` : null),
+    codes: [],
+  };
+}
 
 /** Structural provinces by deeptime-core province_code (v1 "provinces" colours where shared). */
 export const PROVINCES = {
@@ -160,6 +216,10 @@ export function paletteFor(field, materials) {
       ]);
     case "surface.rock_id":
       return { ...rockPalette(materials), name: "lithology (v1 rock palette)" };
+    case "tectonics.plate_id":
+      return platePalette();
+    case "climate.land_cover_class":
+      return fromTable("land cover (v1 satellite classes)", LAND_COVER.map(([label, colour], i) => [i, [label, colour]]));
     default:
       return null;
   }
