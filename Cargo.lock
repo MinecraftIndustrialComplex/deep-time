@@ -88,9 +88,11 @@ dependencies = [
  "deeptime-kernel",
  "deeptime-live",
  "deeptime-model",
+ "deeptime-physics",
  "deeptime-runtime",
  "deeptime-studio",
  "deeptime-synth",
+ "serde",
  "serde_json",
 ]
 
@@ -110,7 +112,12 @@ name = "deeptime-core"
 version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-format",
+ "deeptime-kernel",
+ "deeptime-live",
+ "deeptime-model",
  "deeptime-noddy",
+ "deeptime-physics",
+ "deeptime-runtime",
  "rayon",
  "serde",
  "serde_json",
@@ -155,6 +162,7 @@ name = "deeptime-kernel"
 version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-model",
+ "deeptime-runtime",
  "rayon",
  "serde",
  "serde_json",

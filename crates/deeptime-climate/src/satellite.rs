@@ -58,7 +58,7 @@ impl ReflectanceTable {
 
     /// Earth-like preset.
     pub fn earthlike() -> DeepTimeResult<Self> {
-        Self::from_json(include_str!("reflectance_earthlike.json"))
+        Self::from_json(include_str!("../../../data/earthlike/reflectance.json"))
     }
 }
 

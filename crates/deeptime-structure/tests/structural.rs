@@ -8,8 +8,15 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 fn cat() -> MaterialCatalog {
     let mut c = MaterialCatalog::earthlike_default().unwrap();
-    let id = c.resolve("limestone").unwrap();
-    c.materials[usize::from(id.0)].competence = 48.;
+    let limestone = c.resolve("limestone").unwrap();
+    let shale = c.resolve("shale").unwrap();
+    // Verify the stock Earth catalog already carries real competence contrast (D-06).
+    assert!(
+        c.materials[usize::from(limestone.0)].competence
+            > c.materials[usize::from(shale.0)].competence
+    );
+    c.materials[usize::from(limestone.0)].competence = 48.;
+    c.materials[usize::from(shale.0)].competence = 1.;
     c.rebuild_index().unwrap();
     c
 }

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 deeptime-model.workspace = true
+deeptime-runtime.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
