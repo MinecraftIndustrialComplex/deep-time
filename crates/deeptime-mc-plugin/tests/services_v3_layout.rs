@@ -4,8 +4,8 @@
 //! field width drift between the header and the published mic-native tables fails.
 
 use deeptime_mc_plugin::v3::services::{
-    Address, DynamicsService, Interior, InteriorService, Pin, PlanetService, ProjectionService,
-    Province, ProvincesService, Site, SitesService,
+    Address, Climate, ClimateService, DynamicsService, Interior, InteriorService, Pin,
+    PlanetService, ProjectionService, Province, ProvincesService, Site, SiteInfo, SitesService,
 };
 use std::fmt::Write as _;
 use std::fs;
@@ -47,7 +47,13 @@ fn services_header_matches_rust_tables() {
     });
     layout!(src, DynamicsService => DtMcDynamicsV3 { advance, command_json });
     layout!(src, Site => DtMcSite { id, dir, radius_m });
-    layout!(src, SitesService => DtMcSitesV3 { count, get });
+    layout!(src, SiteInfo => DtMcSiteInfo {
+        id, dir, radius_m, birth_time_s, tonnage_kg, forming_event, kind_id, commodity,
+        category, grade, top_depth_m, bottom_depth_m, reserved,
+    });
+    layout!(src, SitesService => DtMcSitesV3 {
+        count, get, count_filtered, get_info, get_json,
+    });
     layout!(src, ProjectionService => DtMcProjectionV3 { block_to_sphere, surface_bounds });
     layout!(src, Province => DtMcProvince { id, centroid, area_m2, arable });
     layout!(src, ProvincesService => DtMcProvincesV3 { count, get });
@@ -55,6 +61,12 @@ fn services_header_matches_rust_tables() {
         layer, temperature_k, pressure_pa, gravity_m_s2, melt_fraction,
     });
     layout!(src, InteriorService => DtMcInteriorV3 { sample });
+    layout!(src, Climate => DtMcClimate {
+        latitude_rad, longitude_rad, surface_elevation_m, altitude_m, temp_k, surface_temp_k,
+        seasonal_amplitude_k, precip_mm_yr, aridity_index, koppen, flags, monthly_temp_k,
+        monthly_precip_mm,
+    });
+    layout!(src, ClimateService => DtMcClimateV3 { sample });
     writeln!(
         src,
         "_Static_assert(sizeof(DtMcLease) == {}, \"DtMcLease\");",

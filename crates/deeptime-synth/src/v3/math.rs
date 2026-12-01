@@ -392,6 +392,171 @@ pub fn floor_div(a: i64, b: i64) -> i64 {
     a.div_euclid(b)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Logarithm, exponential and power (fdlibm `e_log.c` / `e_exp.c`, public domain, Sun 1993)
+// ---------------------------------------------------------------------------------------------
+
+const LN2_HI: f64 = 6.931_471_803_691_238_164_90e-1;
+const LN2_LO: f64 = 1.908_214_929_270_587_700_02e-10;
+const INV_LN2: f64 = std::f64::consts::LOG2_E;
+const LG1: f64 = 6.666_666_666_666_735_130e-1;
+const LG2: f64 = 3.999_999_999_940_941_908e-1;
+const LG3: f64 = 2.857_142_874_366_239_149e-1;
+const LG4: f64 = 2.222_219_843_214_978_396e-1;
+const LG5: f64 = 1.818_357_216_161_805_012e-1;
+const LG6: f64 = 1.531_383_769_920_937_332e-1;
+const LG7: f64 = 1.479_819_860_511_658_591e-1;
+const EP1: f64 = 1.666_666_666_666_660_190_37e-1;
+const EP2: f64 = -2.777_777_777_701_559_338_42e-3;
+const EP3: f64 = 6.613_756_321_437_934_361_17e-5;
+const EP4: f64 = -1.653_390_220_546_525_153_90e-6;
+const EP5: f64 = 4.138_136_797_057_238_460_39e-8;
+
+/// Natural logarithm built only from correctly rounded IEEE operations (fdlibm `__ieee754_log`).
+/// `ln(0) = -inf`, negative arguments and NaN give NaN, `ln(inf) = inf`.
+pub fn ln(x: f64) -> f64 {
+    let mut bits = x.to_bits();
+    let mut hx = (bits >> 32) as u32;
+    let mut k: i32 = 0;
+    let mut x = x;
+    if hx < 0x0010_0000 || hx >> 31 != 0 {
+        if bits << 1 == 0 {
+            return f64::NEG_INFINITY;
+        }
+        if hx >> 31 != 0 {
+            return f64::NAN;
+        }
+        // Subnormal: scale up by 2^54.
+        k -= 54;
+        x *= 18_014_398_509_481_984.0;
+        bits = x.to_bits();
+        hx = (bits >> 32) as u32;
+    } else if hx >= 0x7ff0_0000 {
+        return x;
+    } else if hx == 0x3ff0_0000 && bits << 32 == 0 {
+        return 0.0;
+    }
+    // Reduce x into [sqrt(2)/2, sqrt(2)].
+    hx = hx.wrapping_add(0x3ff0_0000 - 0x3fe6_a09e);
+    k += (hx >> 20) as i32 - 0x3ff;
+    hx = (hx & 0x000f_ffff) + 0x3fe6_a09e;
+    let x = f64::from_bits((u64::from(hx) << 32) | (bits & 0xffff_ffff));
+    let f = x - 1.0;
+    let hfsq = 0.5 * f * f;
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let t1 = w * (LG2 + w * (LG4 + w * LG6));
+    let t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)));
+    let r = t2 + t1;
+    let dk = f64::from(k);
+    s * (hfsq + r) + dk * LN2_LO - hfsq + f + dk * LN2_HI
+}
+
+/// `y * 2^k` by exact power-of-two multiplications.
+fn scalbn(mut y: f64, mut k: i32) -> f64 {
+    let pow2 = |e: i32| f64::from_bits(((0x3ff + e) as u64) << 52);
+    while k > 1023 {
+        y *= pow2(1023);
+        k -= 1023;
+    }
+    while k < -1022 {
+        // Two steps keep intermediate results normal as long as possible.
+        y *= pow2(-1022);
+        k += 1022;
+    }
+    y * pow2(k)
+}
+
+/// Exponential built only from correctly rounded IEEE operations (fdlibm `__ieee754_exp`).
+pub fn exp(x: f64) -> f64 {
+    let hx_full = (x.to_bits() >> 32) as u32;
+    let sign = (hx_full >> 31) as i32;
+    let hx = hx_full & 0x7fff_ffff;
+    if hx >= 0x4086_232b {
+        if x.is_nan() {
+            return x;
+        }
+        if x > 709.782_712_893_383_973_096 {
+            return f64::INFINITY;
+        }
+        if x < -745.133_219_101_941_108_42 {
+            return 0.0;
+        }
+    }
+    let (hi, lo, k);
+    let mut x = x;
+    if hx > 0x3fd6_2e42 {
+        k = if hx >= 0x3ff0_a2b2 {
+            (INV_LN2 * x + if sign == 0 { 0.5 } else { -0.5 }) as i32
+        } else {
+            1 - sign - sign
+        };
+        hi = x - f64::from(k) * LN2_HI;
+        lo = f64::from(k) * LN2_LO;
+        x = hi - lo;
+    } else if hx > 0x3e30_0000 {
+        k = 0;
+        hi = x;
+        lo = 0.0;
+    } else {
+        return 1.0 + x;
+    }
+    let xx = x * x;
+    let c = x - xx * (EP1 + xx * (EP2 + xx * (EP3 + xx * (EP4 + xx * EP5))));
+    let y = 1.0 + (x * c / (2.0 - c) - lo + hi);
+    if k == 0 { y } else { scalbn(y, k) }
+}
+
+/// `x^y` for `x > 0` as `exp(y ln x)`; `0^y = 0` for `y > 0`. Negative `x` gives NaN.
+pub fn powf(x: f64, y: f64) -> f64 {
+    if x == 0.0 && y > 0.0 {
+        return 0.0;
+    }
+    exp(y * ln(x))
+}
+
+/// Base-10 logarithm (`ln(x) / ln(10)`).
+pub fn log10(x: f64) -> f64 {
+    ln(x) * std::f64::consts::LOG10_E
+}
+
+/// Hermite smoothstep from `e0` to `e1` (rising or falling), clamped to `[0, 1]`.
+#[inline]
+pub fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Ridged multifractal of [`value_noise3`] octaves in `[0, 1]` (Musgrave 1994): each octave's
+/// ridge `(1 - |n|)^2` is weighted by the previous octave's ridge, so ridgelines stay sharp and
+/// valleys stay smooth. `sharpness >= 1` raises each ridge to a higher power (glacial horns).
+pub fn ridged3(seed: u64, p: [f64; 3], octaves: u32, sharpness: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut norm = 0.0;
+    let mut amp = 1.0;
+    let mut freq = 1.0;
+    let mut weight = 1.0;
+    for o in 0..octaves.max(1) {
+        let s = splitmix64(seed.wrapping_add(0x51D6_E000 + o as u64));
+        let n = value_noise3(s, scale3(p, freq));
+        let r = 1.0 - n.abs();
+        let mut ridge = r * r;
+        if sharpness > 1.0 {
+            // Blend toward the fourth power for knife-edge aretes.
+            let t = (sharpness - 1.0).min(1.0);
+            ridge += (ridge * ridge - ridge) * t;
+        }
+        let v = ridge * weight;
+        sum += amp * v;
+        norm += amp;
+        weight = (ridge * 1.6).clamp(0.0, 1.0);
+        amp *= 0.5;
+        freq *= 2.0;
+    }
+    (sum / norm).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,6 +645,43 @@ mod tests {
             value_noise3(1, [0.5, 0.5, 0.5]),
             value_noise3(2, [0.5, 0.5, 0.5])
         );
+    }
+
+    #[test]
+    fn ln_exp_pow_match_the_platform_reference() {
+        let mut s = 0xA11CE_u64;
+        for _ in 0..20_000 {
+            s = splitmix64(s);
+            let u = (s >> 11) as f64 / (1u64 << 53) as f64;
+            // Logarithmically spread positive arguments from 1e-300 to 1e300.
+            let x = 10f64.powf(-300.0 + 600.0 * u);
+            let l = ln(x);
+            // Reference comparison only (tests may use the platform libm).
+            assert!(
+                (l - x.ln()).abs() <= 4.5e-16 * x.ln().abs().max(1.0),
+                "ln {x}"
+            );
+            let y = (u - 0.5) * 1_400.0;
+            let e = exp(y);
+            let r = y.exp();
+            assert!((e - r).abs() <= 4e-16 * r + 1e-321, "exp {y}: {e} vs {r}");
+            let b = 0.5 + 9.5 * u;
+            assert!((powf(b, 0.4) - b.powf(0.4)).abs() <= 1e-15 * b.powf(0.4));
+        }
+        assert_eq!(ln(1.0), 0.0);
+        assert_eq!(exp(0.0), 1.0);
+        assert!(ln(-1.0).is_nan());
+        assert_eq!(ln(0.0), f64::NEG_INFINITY);
+        assert_eq!(exp(1_000.0), f64::INFINITY);
+        assert_eq!(exp(-1_000.0), 0.0);
+        assert_eq!(powf(0.0, 0.3), 0.0);
+        assert!((log10(1_000.0) - 3.0).abs() < 1e-15);
+        assert!((ln(5e-324) - 5e-324f64.ln()).abs() < 1e-12);
+        for p in [[0.3, 1.7, -2.2], [10.5, -3.25, 0.125]] {
+            let r = ridged3(5, p, 4, 1.5);
+            assert!((0.0..=1.0).contains(&r));
+            assert_eq!(r.to_bits(), ridged3(5, p, 4, 1.5).to_bits());
+        }
     }
 
     #[test]

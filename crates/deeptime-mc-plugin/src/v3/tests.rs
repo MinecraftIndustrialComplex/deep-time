@@ -213,6 +213,8 @@ fn mappings() -> (RegistryTable, RegistryTable, PaletteBindings) {
             inner_core_solid: "inner_core".into(),
             biome: "test:biome".into(),
             ore_block: None,
+            ore_blocks: BTreeMap::new(),
+            biomes: BTreeMap::new(),
             surface_grass: None,
             surface_dirt: None,
             surface_sand: None,
@@ -681,4 +683,148 @@ fn maximal_budget_admits_and_advances_a_generation() {
     setup(&r, &k, 1, Realization::cylindrical_dev(65_536)).unwrap();
     // A cap of usize::MAX still has to account every pinned byte exactly.
     assert_eq!(r.step_overlay(&k, 1).unwrap(), 1);
+}
+
+/// The 3.1 site queries and the climate table over a lease of the process specimen: deposits
+/// of both kinds, landforms, rich metadata, JSON with an explicit short-buffer contract, and
+/// climate at a block.
+#[test]
+fn sites_and_climate_tables_cover_bodies_landforms_and_blocks() {
+    use services::{
+        CLIMATE, CLIMATE_KOPPEN_KNOWN, Climate, PLANET, SITE_DEPOSITS, SITE_LANDFORMS, SITES, Site,
+        SiteInfo,
+    };
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    const OK: u32 = ErrorCode::Ok as u32;
+    const INVALID: u32 = ErrorCode::InvalidConfig as u32;
+    const SHORT: u32 = ErrorCode::ResourceBudgetExceeded as u32;
+
+    let mut id = 0u64;
+    unsafe {
+        assert_eq!((PLANET.create_registry)(64 << 20, &mut id), OK);
+    }
+    let a = services::Address {
+        registry: id,
+        save: c"w1c".as_ptr(),
+        dimension: c"process".as_ptr(),
+        generation: 1,
+    };
+    let key = PlanetGenerationKey::new("w1c", "process", 1);
+    let model = Arc::new(deeptime_synth::v3::process_specimen().unwrap());
+    let mut realization = Realization::orbis_mega(2_097_152);
+    realization.vertical = VerticalBudget::orbis_radial_191();
+    let projection = WorldProjection::new(realization, model.body_params.radius_m).unwrap();
+    let baseline = LiveBaseline::idealized_earthlike(
+        LiveGridSpec::new(32).unwrap(),
+        model.compute_planet_id(),
+    )
+    .unwrap();
+    let engine = LiveDynamicsEngine::new(baseline, vec![TracerSpec::fallout_cs137()]).unwrap();
+    host::get(id)
+        .unwrap()
+        .register_planet(key, model.clone(), projection.clone(), engine)
+        .unwrap();
+
+    let mut lease: *const c_void = null();
+    unsafe {
+        assert_eq!((PLANET.acquire)(a, &mut lease), OK);
+        let mut count = 0usize;
+        assert_eq!((SITES.count)(lease, &mut count), OK);
+        // One legacy anchored ore record plus four engine mineral bodies.
+        assert_eq!(count, 5);
+        let mut site: Site = std::mem::zeroed();
+        assert_eq!((SITES.get)(lease, count - 1, &mut site), OK);
+        assert_eq!((SITES.get)(lease, count, &mut site), INVALID);
+        let mut landforms = 0usize;
+        assert_eq!(
+            (SITES.count_filtered)(lease, SITE_LANDFORMS, &mut landforms),
+            OK
+        );
+        assert_eq!(landforms, 5);
+        let mut all = 0usize;
+        assert_eq!(
+            (SITES.count_filtered)(lease, SITE_DEPOSITS | SITE_LANDFORMS, &mut all),
+            OK
+        );
+        assert_eq!(all, count + landforms);
+        assert_eq!((SITES.count_filtered)(lease, 0, &mut all), INVALID);
+        assert_eq!((SITES.count_filtered)(lease, 4, &mut all), INVALID);
+
+        let mut commodities = std::collections::BTreeSet::new();
+        for i in 0..count {
+            let mut info: SiteInfo = std::mem::zeroed();
+            assert_eq!((SITES.get_info)(lease, SITE_DEPOSITS, i, &mut info), OK);
+            assert_eq!(info.category, SITE_DEPOSITS as u16);
+            if info.kind_id == 0x0005_0001 {
+                assert!(info.grade > 0.0 && info.commodity != 0);
+                commodities.insert(info.commodity);
+            }
+        }
+        for name in ["copper", "iron", "gold", "coal"] {
+            let c = deeptime_synth::v3::OreCommodity::from_name(name).unwrap();
+            assert!(commodities.contains(&c.code()), "{name} site");
+        }
+        let mut info: SiteInfo = std::mem::zeroed();
+        assert_eq!(
+            (SITES.get_info)(lease, SITE_DEPOSITS | SITE_LANDFORMS, count, &mut info),
+            OK
+        );
+        assert_eq!(info.category, SITE_LANDFORMS as u16);
+
+        // JSON: a short buffer reports the needed length and writes nothing else.
+        let mut len = 0usize;
+        let mut tiny = [0x55 as std::ffi::c_char; 4];
+        assert_eq!(
+            (SITES.get_json)(
+                lease,
+                SITE_DEPOSITS,
+                1,
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &mut len
+            ),
+            SHORT
+        );
+        assert!(len > 4);
+        assert!(tiny.iter().all(|&c| c == 0x55));
+        let mut buf = vec![0 as std::ffi::c_char; len + 1];
+        let mut len2 = 0usize;
+        assert_eq!(
+            (SITES.get_json)(
+                lease,
+                SITE_DEPOSITS,
+                1,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len2
+            ),
+            OK
+        );
+        assert_eq!(len, len2);
+        let text = std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
+        let json: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(json["category"], "deposit");
+        assert!(json["products"].is_array());
+        assert_eq!(
+            (SITES.get_json)(lease, SITE_DEPOSITS, 1, null_mut(), 0, null_mut()),
+            INVALID
+        );
+
+        // Climate at a land block above the porphyry body, and the budget check.
+        let (bx, bz) = projection.dir_to_block(deeptime_synth::v3::math::unit3(
+            deeptime_synth::v3::fixtures::PROCESS_PORPHYRY_DIR,
+        ));
+        let mut c: Climate = std::mem::zeroed();
+        assert_eq!((CLIMATE.sample)(lease, bx, 300, bz, &mut c), OK);
+        assert!(c.temp_k.is_finite() && c.surface_temp_k >= c.temp_k);
+        assert!(c.flags & CLIMATE_KOPPEN_KNOWN != 0);
+        assert!(c.precip_mm_yr > 0.0);
+        let total: f32 = c.monthly_precip_mm.iter().sum();
+        assert!((total - c.precip_mm_yr).abs() < 1e-2 * c.precip_mm_yr);
+        assert_eq!((CLIMATE.sample)(lease, bx, 5_000, bz, &mut c), INVALID);
+        assert_eq!((CLIMATE.sample)(lease, bx, 300, bz, null_mut()), INVALID);
+        assert_eq!((PLANET.release)(lease), OK);
+        assert_eq!((PLANET.close_registry)(id), OK);
+    }
 }

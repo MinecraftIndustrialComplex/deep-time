@@ -90,7 +90,14 @@ struct CaveMask {
 }
 
 impl CaveMask {
-    fn compile(eval: &MaterialEvaluator, base: &BaseColumnSample, crust: Range<i64>) -> Self {
+    /// `runs` are the column's host runs from `crust.start`; the cave decision reads the run's
+    /// host material exactly as the reference reads `crust_host` at the voxel.
+    fn compile(
+        eval: &MaterialEvaluator,
+        base: &BaseColumnSample,
+        crust: Range<i64>,
+        runs: &[HostRun],
+    ) -> Self {
         let mut mask = Self {
             start: crust.start,
             bits: 0,
@@ -103,8 +110,13 @@ impl CaveMask {
             });
             let end = first_true(mask.start, crust.end, |y| below(y) < CAVE_MIN_DEPTH_BLOCKS);
             debug_assert!(end - mask.start <= 128, "cave window exceeds 128 voxels");
+            let mut run = runs.partition_point(|r| r.end <= mask.start);
             for y in mask.start..end {
-                if eval.cave_at_depth(base.dir_unit, y as f64 + 0.5) {
+                while runs.get(run).is_some_and(|r| r.end <= y) {
+                    run += 1;
+                }
+                let material = runs.get(run).and_then(|r| r.host.material());
+                if eval.cave_at(base, y as f64 + 0.5, material) {
                     mask.bits |= 1 << (y - mask.start);
                 }
             }
@@ -165,9 +177,10 @@ impl ColumnProgram {
         }
 
         // `start..rock_end` is the crust. Cut it wherever a `crust_host` comparison flips,
-        // using the same predicate on the same depth: the contact top (`depth >= top`), the
-        // ore interval (`top <= depth <= bottom`), and each strata boundary
-        // (`depth - dip < sum`, summed in `stratum`'s order). Adjacent equal hosts merge.
+        // using the same predicate on the same depth: the cap base (`depth < cap`), then on the
+        // shifted depth `s = depth - strata_shift` the contact top (`s >= top`), the ore
+        // interval or every ore zone (`top <= s <= bottom`), and each strata boundary
+        // (`s - dip < sum`, summed in `stratum`'s order). Adjacent equal hosts merge.
         let mut host_runs: Vec<HostRun> = Vec::new();
         if start < rock_end {
             let mut cuts = Vec::new();
@@ -177,12 +190,28 @@ impl ColumnProgram {
                     cuts.push(y);
                 }
             };
+            let shift = base.strata_shift_m;
+            if let Some(cap) = base.cap {
+                cut(&|d| d < cap.thickness_m);
+            }
             if let Some(contact) = base.contact {
-                cut(&|d| d < contact.top_depth_m);
+                cut(&|d| d - shift < contact.top_depth_m);
             }
             if let Some(ore) = base.ore {
-                cut(&|d| d <= ore.bottom_depth_m);
-                cut(&|d| d < ore.top_depth_m);
+                match ore.zones {
+                    None => {
+                        cut(&|d| d - shift <= ore.bottom_depth_m);
+                        cut(&|d| d - shift < ore.top_depth_m);
+                    }
+                    Some(zones) => {
+                        for (top, bottom) in zones.intervals() {
+                            if top <= bottom {
+                                cut(&|d| d - shift <= bottom);
+                                cut(&|d| d - shift < top);
+                            }
+                        }
+                    }
+                }
             }
             let stack = &eval.model().strata[base.cell as usize];
             let mut boundary = 0.0;
@@ -192,7 +221,7 @@ impl ColumnProgram {
                     continue;
                 }
                 boundary += thickness;
-                cut(&|d| d - base.dip_offset_m < boundary);
+                cut(&|d| (d - shift) - base.dip_offset_m < boundary);
             }
             cuts.sort_unstable();
             cuts.dedup();
@@ -238,8 +267,8 @@ impl ColumnProgram {
             },
             sample,
             crust_start: start,
+            caves: CaveMask::compile(eval, &base, start..rock_end, &host_runs),
             host_runs,
-            caves: CaveMask::compile(eval, &base, start..rock_end),
             canonical_xz,
             modifiers,
         }
@@ -267,7 +296,7 @@ impl ColumnProgram {
         let y1 = y0 + 15;
         let run = self.host_run(y0)?;
         let caves = self.caves.section_bits(y0);
-        if run.end <= i64::from(y1) || (caves != 0 && caves != u16::MAX) {
+        if run.end <= i64::from(y1) || (caves != 0 && caves != u16::MAX) || run.host.is_dithered() {
             return None;
         }
         // One host and one cave state over the section, inside the crust: every voxel has the
@@ -349,11 +378,11 @@ impl CoverSpans {
         let mut fallout_sections = vec![false; vb.section_count()];
         for col in cols {
             let floor_end = i64::from(col.base.ocean_floor_y) + 1;
-            let fluid_end = i64::from(col.base.surface_y) + 1;
-            let water_end = if col.base.fluid == Some(VoxelKind::Water) {
-                fluid_end - i64::from(col.sea_ice_voxels)
-            } else {
-                floor_end
+            let fluid_end = i64::from(col.base.fill_top_y.max(col.base.ocean_floor_y)) + 1;
+            let water_end = match col.base.fluid {
+                Some(VoxelKind::Water) => fluid_end - i64::from(col.sea_ice_voxels),
+                Some(_) => floor_end,
+                None => fluid_end - i64::from(col.base.fill_ice_voxels),
             };
             let snow_end = i64::from(col.surface_y) + 1;
             let runs = [
@@ -420,6 +449,8 @@ pub struct ChunkGeologyProgram<'eval> {
     uniform_rock: Vec<Option<UniformSection>>,
     sdf: Vec<(SdfModifier, Option<VoxelKind>)>,
     sdf_sections: Vec<bool>,
+    /// Sections a landform void may carve: always evaluated voxel by voxel.
+    void_sections: Vec<bool>,
 }
 
 impl<'eval> ChunkGeologyProgram<'eval> {
@@ -524,6 +555,23 @@ impl<'eval> ChunkGeologyProgram<'eval> {
         }
 
         let uniform_rock = Self::compile_uniform_rock(evaluator, &columns, interior_sections);
+        let mut void_sections = vec![false; vb.section_count()];
+        for column in &columns {
+            let [x, z] = column.sample.base.canonical_xz;
+            for m in evaluator.landform_sdf() {
+                let b = m.bounds();
+                let y_range = [f64::from(vb.min_y) + 0.5, f64::from(vb.max_y) + 0.5];
+                if b.intersects_column(x, z, y_range) {
+                    let lo = ((b.min()[1] - 0.5).ceil() as i64).max(i64::from(vb.min_y));
+                    let hi = ((b.max()[1] - 0.5).floor() as i64).min(i64::from(vb.max_y));
+                    if lo <= hi {
+                        let first = ((lo - i64::from(vb.min_y)) / 16) as usize;
+                        let last = ((hi - i64::from(vb.min_y)) / 16) as usize;
+                        void_sections[first..=last].fill(true);
+                    }
+                }
+            }
+        }
         Ok(Self {
             evaluator,
             cx,
@@ -532,6 +580,7 @@ impl<'eval> ChunkGeologyProgram<'eval> {
             uniform_rock,
             sdf,
             sdf_sections,
+            void_sections,
         })
     }
 
@@ -566,7 +615,7 @@ impl<'eval> ChunkGeologyProgram<'eval> {
             let (mut content, mut temperature_range_k) = if y_base > max_top {
                 (SectionContent::EmptyAir, None)
             } else {
-                let certified = if cover.fallout_sections[index] {
+                let certified = if cover.fallout_sections[index] || self.void_sections[index] {
                     None
                 } else {
                     self.uniform_rock[index]
@@ -933,6 +982,7 @@ mod tests {
                 uniform_rock,
                 sdf: Vec::new(),
                 sdf_sections: vec![false; vb.section_count()],
+                void_sections: vec![false; vb.section_count()],
             };
             let fast = program.execute(None).unwrap();
             assert_eq!(fast.sections.len(), 191);

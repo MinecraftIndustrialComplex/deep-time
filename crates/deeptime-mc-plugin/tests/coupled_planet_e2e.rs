@@ -20,7 +20,10 @@ use deeptime_model::{
     ContentHash, ErrorCode, FieldId, NoopObserver, ReadModel, Realization, VerticalBudget,
 };
 use deeptime_runtime::RayonExecutor;
-use deeptime_synth::v3::{CompiledChunk, MaterialEvaluator, SectionContent, WorldProjection};
+use deeptime_synth::v3::{
+    CompiledChunk, MaterialEvaluator, SectionContent, SynthesisConfig, WorldProjection,
+    synthesis_field_names,
+};
 use mic_native_bridge::{
     DecodedSection, KIND_BIOME, KIND_BLOCK_STATE, RegistryTable, decode_chunk_column,
 };
@@ -121,21 +124,9 @@ fn find_mic_native_neoforge_src() -> PathBuf {
     );
 }
 
+/// Every plane the reference evaluator reads, so the slim client synthesizes the same world.
 fn synth_fields_for(model: &ReadModel) -> Vec<FieldId> {
-    let mut names = vec!["surface.elevation_m".to_string()];
-    for opt in ["surface.rock_id", "climate.mean_temp_k"] {
-        if let Ok(desc) = model.field_catalog.get_by_name(opt)
-            && model.fields.contains_key(&desc.id)
-        {
-            names.push(opt.to_string());
-        }
-    }
-    for ch in &model.spec.extension_channels {
-        if !names.contains(&ch.field_name) {
-            names.push(ch.field_name.clone());
-        }
-    }
-    names
+    synthesis_field_names(model)
         .iter()
         .map(|name| model.field_catalog.get_by_name(name).unwrap().id)
         .collect()
@@ -274,6 +265,8 @@ fn build_palette(model: &ReadModel) -> (RegistryTable, RegistryTable, PaletteBin
         inner_core_solid: "deeptime:inner_core".into(),
         biome: "deeptime:coupled_biome".into(),
         ore_block: None,
+        ore_blocks: BTreeMap::new(),
+        biomes: BTreeMap::new(),
         surface_grass: None,
         surface_dirt: None,
         surface_sand: None,
@@ -353,7 +346,13 @@ fn coupled_earthlike_e2e_store_relocate_pack_gate6_and_java_mnc1() {
     // 3. Export slim PlanetClient bundle, check size reduction, relocate & cold reopen
     // -----------------------------------------------------------------------------------------
     let synth_ids = synth_fields_for(&reloaded);
-    assert_eq!(synth_ids.len(), 3, "Earthlike synth fields");
+    // Elevation, rock and temperature, plus the process planes the conditioned terms read.
+    assert_eq!(synth_ids.len(), 11, "Earthlike synth fields");
+    assert_eq!(
+        SynthesisConfig::for_model(&reloaded),
+        SynthesisConfig::FULL,
+        "a coupled Earthlike run publishes the process planes"
+    );
     let client_dir = scratch.0.join("client-pack");
     let client_id = ContainerStore::create(&client_dir)
         .expect("create client container")
