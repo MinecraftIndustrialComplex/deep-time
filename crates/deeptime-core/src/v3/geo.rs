@@ -672,6 +672,7 @@ pub fn mantle_stage<E: Executor>(
     mantle: &mut MantleCarried,
     carriers: &CarrierStore,
     slab: &SlabState,
+    plate_speed_m_s: f64,
     ext_values: &[f64],
     t_surface_k: f64,
     body: &PlanetBodyParams,
@@ -748,6 +749,7 @@ pub fn mantle_stage<E: Executor>(
                 h_felsic_m: &h_felsic,
                 slab_state: &presence,
                 plume_swell_k: Some(&swell),
+                convective_overturn_time_s: diag.overturn_time_with_plates_s(plate_speed_m_s),
             },
         )
         .map_err(|e| e.with_context("mantle.shell", log.epoch))?;
@@ -791,7 +793,28 @@ pub fn mantle_stage<E: Executor>(
 // Tectonics.
 // ---------------------------------------------------------------------------------------------
 
+/// Fewest continental stencil neighbours (of 8) at which an empty cell is a stretched part of
+/// the continent rather than a new ridge segment.
+pub const CONTINENTAL_STRETCH_MIN_NEIGHBOURS: usize = 5;
+/// Share of the rock stacked at a shortening convergent cell that stays in the cell (the
+/// rest thickens its same-type stencil neighbours).
+pub const COLLISION_CORE_FRACTION: f64 = 0.5;
+
+/// Sub-steps of the pre-epoch-0 tectonic spin-up.
+pub const TECTONIC_SPINUP_STEPS: usize = 4;
+/// Length of one spin-up sub-step (s).
+pub const TECTONIC_SPINUP_STEP_S: f64 = 5.0 * MYR_S;
+
 /// Epoch-0 sheet solve, classification and segment identities.
+///
+/// The epoch-0 crust is the product of a long tectonic history, so its lid carries the slabs
+/// and weak zones that history built. A fixed-geometry spin-up of [`TECTONIC_SPINUP_STEPS`]
+/// sub-steps evolves slab forcing, crack-band damage, the slab state `S(x)`, the warm-started
+/// sheet solve and the boundary classification on the epoch-0 crust and mantle (carriers do
+/// not move), so a lid whose stresses exceed its yield starts at its mature plate speed while a
+/// stagnant or episodic lid stays slow. Segment identities and the trench ledger start fresh at
+/// epoch 0.
+#[allow(clippy::too_many_arguments)]
 pub fn init_tectonics<E: Executor>(
     ctx: &EngineContext,
     carriers: &CarrierStore,
@@ -811,9 +834,10 @@ pub fn init_tectonics<E: Executor>(
     let cols = sheet_columns(carriers, shell)?;
     let sea = sheet_sea_level(ctx, sea_level_m, airy);
     let fields = ColumnFields::evaluate(&ctx.sheet_column, &cols, sea)?;
-    let slab = SlabState::new(n);
-    let damage = inherited_damage;
-    let sol = solve_sheet_with_executor(
+    let mut slab = SlabState::new(n);
+    let mut damage = inherited_damage;
+    let p = &ctx.params;
+    let mut sol = solve_sheet_with_executor(
         &ctx.mesh,
         &ctx.grad,
         &ctx.params.sheet,
@@ -833,6 +857,47 @@ pub fn init_tectonics<E: Executor>(
         &slab,
         &ctx.params.boundary,
     )?;
+    for _ in 0..TECTONIC_SPINUP_STEPS {
+        cancel.check()?;
+        let forcing = slab_forcing(
+            &ctx.mesh,
+            &ctx.grad,
+            &boundaries,
+            &fields,
+            &sol.compressive_stress_n_m,
+            &sol.intact_yield_n_m,
+            &slab,
+            p.sheet.slab.nucleation_contrast_scale_kg_m2,
+        )?;
+        damage_step(
+            &ctx.mesh,
+            &mut damage,
+            &sol.plastic_strain_rate_s,
+            &p.sheet.damage,
+            TECTONIC_SPINUP_STEP_S,
+        )?;
+        slab.step(&ctx.mesh, &p.sheet.slab, &forcing, TECTONIC_SPINUP_STEP_S)?;
+        sol = solve_sheet_with_executor(
+            &ctx.mesh,
+            &ctx.grad,
+            &p.sheet,
+            &fields,
+            &damage,
+            &slab,
+            Some(&sol.v),
+            exec,
+            cancel,
+        )?;
+        boundaries = classify_boundaries(
+            &ctx.mesh,
+            &ctx.grad,
+            &sol.v,
+            &sol.strain,
+            &fields.felsic_thickness_m,
+            &slab,
+            &p.boundary,
+        )?;
+    }
     let mut tracker = SegmentTracker::new(ctx.params.seed());
     let events = tracker.assign(&mut boundaries, &SimEra::DeepTime, 0, 0.0);
     let outputs = slab.outputs(&ctx.mesh, &ctx.params.sheet.slab)?;
@@ -1002,6 +1067,10 @@ pub struct Reconciliation {
     pub merged: BTreeMap<StableId, StableId>,
     pub accreted_cells: Vec<u32>,
     pub collision_cells: Vec<u32>,
+    /// Empty cells filled by stretching the surrounding continent.
+    pub stretched_cells: Vec<u32>,
+    /// Enclosed one-cell oceanic remnants overridden by the surrounding continent.
+    pub closed_basin_cells: Vec<u32>,
 }
 
 /// Advects carriers and anchored records through the single motion kernel, then reconciles the
@@ -1080,6 +1149,23 @@ pub fn carrier_stage(
     // records (snapped to the cell centre so the store stays cell-ordered). A divergent gap
     // takes only a spare continental carrier (a continent that slid across the cell edge);
     // otherwise it accretes new ridge crust.
+    let cont_neighbours = |in_cell: &[Vec<usize>], c: usize| -> (usize, usize) {
+        let (mut cont, mut ocean) = (0, 0);
+        for &j in &mesh.stencil_of(c)[1..] {
+            if let Some(sv) = survivor_of(&in_cell[j as usize]) {
+                if felsic_of(sv) >= thr {
+                    cont += 1;
+                } else {
+                    ocean += 1;
+                }
+            }
+        }
+        (cont, ocean)
+    };
+    let inside_continent = |in_cell: &[Vec<usize>], c: usize| {
+        let (cont, ocean) = cont_neighbours(in_cell, c);
+        cont >= CONTINENTAL_STRETCH_MIN_NEIGHBOURS && cont > ocean
+    };
     let max_speed = (0..n)
         .map(|c| tect.v[2 * c].hypot(tect.v[2 * c + 1]))
         .fold(0.0, f64::max);
@@ -1089,11 +1175,15 @@ pub fn carrier_stage(
         if !in_cell[c].is_empty() {
             continue;
         }
-        let divergent = tect.div_v_s[c] > 0.0
+        // A divergent gap, or a gap inside a continent, takes only a spare continental carrier
+        // (a continent that slid across the cell edge): an oceanic spare would leave an oceanic
+        // pinhole inside the continent.
+        let divergent = (tect.div_v_s[c] > 0.0
             && matches!(
                 tect.boundaries.class[c],
                 BoundaryClass::Ridge | BoundaryClass::Rift
-            );
+            ))
+            || inside_continent(&in_cell, c);
         let radius = reach + mesh.cell_spacing_m(c) / mesh.radius_m();
         let mut best: Option<(f64, StableId, usize, usize)> = None;
         for s in cells_within(mesh, c, radius) {
@@ -1119,12 +1209,20 @@ pub fn carrier_stage(
         }
     }
 
-    // Continental overflow. Two continental carriers in one cell away from a collision
+    // Continental overflow. Two continental carriers in one cell away from a convergent
     // boundary are one plate sampled twice: the spare one moves into the nearest stencil cell
     // that holds no continental carrier (overriding its ocean floor) instead of stacking, so
-    // continents keep their area as they move. Only a collision orogen stacks continents.
+    // continents keep their area as they move. At a shortening convergent boundary (collision
+    // orogen or trench) the continents stack and thicken instead.
+    let shortening_boundary = |c: usize| {
+        tect.div_v_s[c] < 0.0
+            && matches!(
+                tect.boundaries.class[c],
+                BoundaryClass::Trench | BoundaryClass::CollisionOrogen
+            )
+    };
     for c in 0..n {
-        if in_cell[c].len() < 2 || tect.boundaries.class[c] == BoundaryClass::CollisionOrogen {
+        if in_cell[c].len() < 2 || shortening_boundary(c) {
             continue;
         }
         let Some(sv) = survivor_of(&in_cell[c]) else {
@@ -1156,17 +1254,108 @@ pub fn carrier_stage(
         }
     }
 
+    // Continental sampling gaps. New surface is `dt * integral(max(div v, 0)) dA`: a gap inside
+    // a continent where the continuum opened less than one cell of new area over the epoch
+    // (summed over the cell's stencil) is a sampling artifact: the continent's carriers spread
+    // unevenly, so one continental carrier now sits beyond the continent's former edge. The gap
+    // moves to the nearest continental margin: the continental carriers on the shortest stencil
+    // path from that margin cell to the gap shift one cell along it (snapped to the cell
+    // centres), so the margin retreats by one cell while the continent keeps its area and
+    // thickness. A gap where the continent opened a cell or more of new area is real
+    // continental stretching (filled below).
+    let opened_area = |c: usize| {
+        dt * mesh
+            .stencil_of(c)
+            .iter()
+            .map(|&j| mesh.area_m2[j as usize] * tect.div_v_s[j as usize].max(0.0))
+            .sum::<f64>()
+    };
+    let is_cont_cell = |in_cell: &[Vec<usize>], j: usize| {
+        survivor_of(&in_cell[j]).is_some_and(|sv| felsic_of(sv) >= thr)
+    };
+    let mut vacated = vec![false; n];
+    for c in 0..n {
+        if !in_cell[c].is_empty()
+            || opened_area(c) >= mesh.area_m2[c]
+            || !inside_continent(&in_cell, c)
+        {
+            continue;
+        }
+        // Breadth-first search through continental cells (ascending ids per level) for the
+        // nearest one that borders oceanic crust.
+        let mut parent = BTreeMap::from([(c, c)]);
+        let mut level = vec![c];
+        let mut margin: Option<usize> = None;
+        while margin.is_none() && !level.is_empty() {
+            let mut next = BTreeSet::new();
+            for &k in &level {
+                for &j in &mesh.stencil_of(k)[1..] {
+                    let j = j as usize;
+                    if parent.contains_key(&j) || !is_cont_cell(&in_cell, j) {
+                        continue;
+                    }
+                    parent.insert(j, k);
+                    next.insert(j);
+                }
+            }
+            margin = next.iter().copied().find(|&j| {
+                mesh.stencil_of(j)[1..].iter().any(|&q| {
+                    let q = q as usize;
+                    !in_cell[q].is_empty() && !is_cont_cell(&in_cell, q)
+                })
+            });
+            level = next.into_iter().collect();
+        }
+        let Some(mut k) = margin else {
+            continue;
+        };
+        while k != c {
+            let to = parent[&k];
+            let i = survivor_of(&in_cell[k]).expect("continental cell");
+            in_cell[k].retain(|&j| j != i);
+            in_cell[to].push(i);
+            snapped[to] = true;
+            k = to;
+        }
+        vacated[margin.expect("margin")] = true;
+    }
+
     let mut rec = Reconciliation::default();
     let mut out = CarrierStore::default();
     let mut out_age = Vec::with_capacity(n);
     let mut accreted = 0.0;
     let mut subducted = 0.0;
     // Merged (absorbed) rock volume `[sed, felsic, mafic]` per cell, spread regionally below.
-    let mut absorbed: Vec<(usize, [f64; 3])> = Vec::new();
+    let mut absorbed: Vec<(usize, [f64; 3], bool)> = Vec::new();
     let mut filled_gaps = 0usize;
+    // Empty cells inside a continent: continental stretching (filled below from the neighbours).
+    let mut stretched: Vec<(usize, Vec<usize>)> = Vec::new();
+    // Accretionary wedges: offscraped trench sediment per overriding continental cell.
+    let mut scraped_m3 = 0.0;
     for (c, members) in in_cell.iter().enumerate() {
         if members.is_empty() {
             let id = StableId::derive_u64("core.v3.carrier", ctx.params.seed(), epoch, c as u64);
+            if !vacated[c] && inside_continent(&in_cell, c) {
+                // A continent that extends without a spare carrier in reach stretches and thins
+                // over the gap: the cell takes a share of its continental neighbours' crust
+                // (below), so no oceanic pinhole opens inside the continent.
+                out.stable_id.push(id);
+                out.pos_unit.push(mesh.pos[c]);
+                out.tangent_east.push(mesh.east[c]);
+                out.area_m2.push(mesh.area_m2[c]);
+                out.vol_sed_m3.push(0.0);
+                out.vol_felsic_m3.push(0.0);
+                out.vol_mafic_m3.push(0.0);
+                out.strata.push(StrataStack::default());
+                out_age.push(0.0);
+                let donors = mesh.stencil_of(c)[1..]
+                    .iter()
+                    .map(|&j| j as usize)
+                    .filter(|&j| is_cont_cell(&in_cell, j))
+                    .collect();
+                stretched.push((c, donors));
+                continue;
+            }
             let a = mesh.area_m2[c];
             let maf = ctx.params.crust.oceanic_mafic_m;
             // Ridge crust accretes continuously through the epoch: its mean age at `t1` is
@@ -1210,7 +1399,17 @@ pub fn carrier_stage(
             let o_vol =
                 carriers.vol_sed_m3[o] + carriers.vol_felsic_m3[o] + carriers.vol_mafic_m3[o];
             if convergent && o_felsic < thr {
-                subducted += o_vol;
+                // An oceanic plate subducting under a continent leaves the offscraped share of
+                // its trench sediment on the overriding margin as an accretionary wedge.
+                let wedge = if felsic_of(survivor) >= thr {
+                    (1.0 - ctx.params.trench.accretionary_subduction_fraction)
+                        * carriers.vol_sed_m3[o]
+                } else {
+                    0.0
+                };
+                vol[0] += wedge;
+                scraped_m3 += wedge;
+                subducted += o_vol - wedge;
                 rec.subducted.insert(oid);
                 structure.remove(&oid);
             } else {
@@ -1265,7 +1464,7 @@ pub fn carrier_stage(
                 rec.collision_cells.push(c as u32);
                 add_collision_structure(ctx, structure, sid, &stack, epoch, t1)?;
             }
-            absorbed.push((c, merged_vol));
+            absorbed.push((c, merged_vol, convergent));
         }
         out.stable_id.push(sid);
         if snapped[c] {
@@ -1283,38 +1482,33 @@ pub fn carrier_stage(
         out.strata.push(stack);
         out_age.push(age_area / area);
     }
-    let mut cols = carriers.columns.clone();
-    let desc = cols
-        .get(&FIELD_CARRIER_AGE)
-        .map(|c| c.descriptor.clone())
-        .ok_or_else(|| DeepTimeError::invalid_config("carrier.age_s column missing"))?;
-    cols.insert(
-        FIELD_CARRIER_AGE,
-        RegisteredColumn {
-            descriptor: desc,
-            values: ColumnValues::F64(out_age),
-        },
-    );
-    out.columns = cols;
 
-    // Regional thickening: the rock a cell absorbed (collisional stacking, or two carriers of
-    // one plate in a cell) is shared area-weighted with the cell and its stencil neighbours of
-    // the same crust type (continental or oceanic), so a collision builds a mountain belt
-    // instead of a single-cell spike. Pure transfer between carriers: the rock volume is
-    // unchanged.
     let is_cont = |out: &CarrierStore, j: usize| out.vol_felsic_m3[j] / out.area_m2[j] >= thr;
-    for &(c, vol) in &absorbed {
+    // Regional thickening: the rock a cell absorbed is shared with its stencil neighbours of
+    // the same crust type (continental or oceanic). Two carriers of one plate in a cell (a
+    // sampling duplicate) are spread area-weighted over the cell and its neighbours; at a
+    // shortening convergent cell the core keeps `COLLISION_CORE_FRACTION` of the stacked rock
+    // and the rest thickens the neighbours, so a collision builds a mountain belt whose crest
+    // follows the suture, not a single-cell spike. Pure transfer between carriers: the rock
+    // volume is unchanged.
+    for &(c, vol, convergent) in &absorbed {
         let cont_c = is_cont(&out, c);
-        let mut cells = vec![c];
-        cells.extend(
-            mesh.stencil_of(c)[1..]
-                .iter()
-                .map(|&j| j as usize)
-                .filter(|&j| is_cont(&out, j) == cont_c),
-        );
-        let total_a: f64 = cells.iter().map(|&j| out.area_m2[j]).sum();
-        for &j in &cells[1..] {
-            let w = out.area_m2[j] / total_a;
+        let nbrs: Vec<usize> = mesh.stencil_of(c)[1..]
+            .iter()
+            .map(|&j| j as usize)
+            .filter(|&j| is_cont(&out, j) == cont_c)
+            .collect();
+        let nbr_a: f64 = nbrs.iter().map(|&j| out.area_m2[j]).sum();
+        if nbr_a <= 0.0 {
+            continue;
+        }
+        let spread = if convergent {
+            1.0 - COLLISION_CORE_FRACTION
+        } else {
+            nbr_a / (nbr_a + out.area_m2[c])
+        };
+        for &j in &nbrs {
+            let w = spread * out.area_m2[j] / nbr_a;
             for (field, v) in [
                 &mut out.vol_sed_m3,
                 &mut out.vol_felsic_m3,
@@ -1329,6 +1523,68 @@ pub fn carrier_stage(
         }
     }
 
+    // Continental stretching: each stretched cell takes the area-weighted share
+    // `A_c / (A_c + sum A_j)` of the crust of its continental stencil neighbours, so the
+    // continent thins uniformly over the widened area. Pure transfer between carriers.
+    for (c, donors) in &stretched {
+        let c = *c;
+        let a_c = out.area_m2[c];
+        let total_a = a_c + donors.iter().map(|&j| out.area_m2[j]).sum::<f64>();
+        let share = a_c / total_a;
+        let (mut take, mut age_vol, mut vol_sum) = ([0.0; 3], 0.0, 0.0);
+        for &j in donors {
+            let dv = [
+                out.vol_sed_m3[j] * share,
+                out.vol_felsic_m3[j] * share,
+                out.vol_mafic_m3[j] * share,
+            ];
+            out.vol_sed_m3[j] -= dv[0];
+            out.vol_felsic_m3[j] -= dv[1];
+            out.vol_mafic_m3[j] -= dv[2];
+            let v = dv[0] + dv[1] + dv[2];
+            for k in 0..3 {
+                take[k] += dv[k];
+            }
+            age_vol += out_age[j] * v;
+            vol_sum += v;
+        }
+        // Stretched cells hold no rock of their own; the regional thickening above may already
+        // have shared oceanic rock into one, which stays.
+        let own = out.vol_sed_m3[c] + out.vol_felsic_m3[c] + out.vol_mafic_m3[c];
+        out.vol_sed_m3[c] += take[0];
+        out.vol_felsic_m3[c] += take[1];
+        out.vol_mafic_m3[c] += take[2];
+        let age = (age_vol + 0.5 * dt * own) / (vol_sum + own);
+        out_age[c] = age;
+        let (stack, srec) = initial_column_record(
+            ctx,
+            out.stable_id[c],
+            true,
+            take[0] / a_c,
+            take[1] / a_c,
+            take[2] / a_c,
+            age,
+            t1,
+        )?;
+        out.strata[c] = stack;
+        structure.insert(out.stable_id[c], srec);
+        rec.stretched_cells.push(c as u32);
+    }
+
+    let mut cols = carriers.columns.clone();
+    let desc = cols
+        .get(&FIELD_CARRIER_AGE)
+        .map(|c| c.descriptor.clone())
+        .ok_or_else(|| DeepTimeError::invalid_config("carrier.age_s column missing"))?;
+    cols.insert(
+        FIELD_CARRIER_AGE,
+        RegisteredColumn {
+            descriptor: desc,
+            values: ColumnValues::F64(out_age),
+        },
+    );
+    out.columns = cols;
+
     // Arc magmatism from the trench ledger: added as felsic crust along the arc line.
     let arc_m3 = tect.last_arc_m3_s * dt;
     let line_sum: f64 = tect.arc_volcanic_line.iter().sum();
@@ -1341,6 +1597,60 @@ pub fn carrier_stage(
                 arc_added += arc_m3 * w;
             }
         }
+    }
+
+    // Remnant basins. A non-continental column whose whole stencil is continental is an
+    // ocean narrower than one cell on every side, which the grid cannot carry as an ocean
+    // basin: the enclosing continental margins override it, each sharing the area-weighted
+    // fraction `A_c / (A_c + sum A_j)` of its crust with the cell (as in continental
+    // stretching), while the trapped column keeps its own rock beneath. Pure transfer between
+    // carriers: the rock volume is unchanged.
+    let mut out_age = match out
+        .columns
+        .get_mut(&FIELD_CARRIER_AGE)
+        .map(|c| &mut c.values)
+    {
+        Some(ColumnValues::F64(v)) => std::mem::take(v),
+        _ => {
+            return Err(DeepTimeError::invalid_config(
+                "carrier.age_s column missing",
+            ));
+        }
+    };
+    for c in 0..n {
+        let nbrs: Vec<usize> = mesh.stencil_of(c)[1..]
+            .iter()
+            .map(|&j| j as usize)
+            .collect();
+        if is_cont(&out, c) || !nbrs.iter().all(|&j| is_cont(&out, j)) {
+            continue;
+        }
+        let a_c = out.area_m2[c];
+        let share = a_c / (a_c + nbrs.iter().map(|&j| out.area_m2[j]).sum::<f64>());
+        let own = out.vol_sed_m3[c] + out.vol_felsic_m3[c] + out.vol_mafic_m3[c];
+        let mut age_vol = out_age[c] * own;
+        let mut vol_sum = own;
+        for &j in &nbrs {
+            let dv = [
+                out.vol_sed_m3[j] * share,
+                out.vol_felsic_m3[j] * share,
+                out.vol_mafic_m3[j] * share,
+            ];
+            out.vol_sed_m3[j] -= dv[0];
+            out.vol_felsic_m3[j] -= dv[1];
+            out.vol_mafic_m3[j] -= dv[2];
+            out.vol_sed_m3[c] += dv[0];
+            out.vol_felsic_m3[c] += dv[1];
+            out.vol_mafic_m3[c] += dv[2];
+            let v = dv[0] + dv[1] + dv[2];
+            age_vol += out_age[j] * v;
+            vol_sum += v;
+        }
+        out_age[c] = age_vol / vol_sum;
+        rec.closed_basin_cells.push(c as u32);
+    }
+    if let Some(col) = out.columns.get_mut(&FIELD_CARRIER_AGE) {
+        col.values = ColumnValues::F64(out_age);
     }
 
     // Anchored records: subducted hosts die, absorbed hosts are re-hosted.
@@ -1364,6 +1674,7 @@ pub fn carrier_stage(
     rock.accreted_m3 += accreted;
     rock.subducted_m3 += subducted;
     rock.arc_m3 += arc_added;
+    rock.accretionary_wedge_m3 += scraped_m3;
     log.budget(
         "carriers.reconcile",
         "rock_volume_m3",
@@ -1380,6 +1691,18 @@ pub fn carrier_stage(
     );
     log.metric("carriers", "merged_carriers", rec.merged.len() as f64, "1");
     log.metric("carriers", "filled_gaps", filled_gaps as f64, "1");
+    log.metric(
+        "carriers",
+        "stretched_cells",
+        rec.stretched_cells.len() as f64,
+        "1",
+    );
+    log.metric(
+        "carriers",
+        "closed_basin_cells",
+        rec.closed_basin_cells.len() as f64,
+        "1",
+    );
     log.metric(
         "carriers",
         "accreted_cells",

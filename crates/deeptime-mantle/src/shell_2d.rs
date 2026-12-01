@@ -11,7 +11,10 @@
 //!                                                       + swell(x) / tau ]
 //! ```
 //!
-//! where `tau = D_eff^2 / (pi^2 kappa)` is the thermal relaxation time of the shell, `psi` is
+//! where `1 / tau = pi^2 kappa / D_eff^2 + 1 / tau_ov` is the relaxation rate of a lateral
+//! anomaly: conduction across the shell plus convective overturn, which mixes a buoyancy
+//! anomaly back into the ambient mantle on the overturn time `tau_ov = D_m^2 / (kappa Nu^2)` of
+//! the convecting mantle (supplied each step by the 1D thermal model), `psi` is
 //! the continental insulation fraction (thermal blanketing, which warms sub-continental mantle
 //! over 50 to 150 Myr and drives supercontinent breakup), `S(x)` is the dimensionless slab
 //! occupancy written by tectonics, and `swell` is the optional plume swell target. The diffusion
@@ -155,10 +158,16 @@ impl ShellParams {
         Ok(())
     }
 
-    /// Thermal relaxation time `D^2 / (pi^2 kappa)` of an anomaly across the shell (s).
+    /// Conductive relaxation time `D^2 / (pi^2 kappa)` of an anomaly across the shell (s).
     pub fn relaxation_time_s(&self) -> f64 {
         self.shell_depth_m * self.shell_depth_m
             / (std::f64::consts::PI.powi(2) * self.thermal_diffusivity_m2_s)
+    }
+
+    /// Effective relaxation time of a lateral anomaly (s): conduction across the shell and
+    /// convective overturn `tau_ov` act in parallel, `1 / tau = 1 / tau_cond + 1 / tau_ov`.
+    pub fn effective_relaxation_time_s(&self, overturn_time_s: f64) -> f64 {
+        1.0 / (1.0 / self.relaxation_time_s() + 1.0 / overturn_time_s)
     }
 
     /// Dynamic topography per kelvin of shell anomaly (m/K).
@@ -184,6 +193,9 @@ pub struct ShellForcing<'a> {
     pub slab_state: &'a [f64],
     /// Optional plume swell target temperature anomaly (K).
     pub plume_swell_k: Option<&'a [f64]>,
+    /// Convective overturn time of the mantle (s), e.g. the 1D model's
+    /// `convective_overturn_time_s`. Infinite for a non-convecting mantle.
+    pub convective_overturn_time_s: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -306,13 +318,13 @@ impl MantleShell {
         Ok(shell)
     }
 
-    fn operator(&self, mesh: &CubedSphere, dt_s: f64) -> DeepTimeResult<SpdMatrix> {
+    fn operator(&self, mesh: &CubedSphere, dt_s: f64, tau_s: f64) -> DeepTimeResult<SpdMatrix> {
         let n = mesh.cell_count();
         let lap = assemble_scalar_laplacian(mesh, &vec![self.params.eddy_diffusivity_m2_s; n])?;
         let area_ref = mesh.area_m2.iter().sum::<f64>() / n as f64;
         let mut a = lap.csr().clone();
         a.vals.iter_mut().for_each(|v| *v *= dt_s / area_ref);
-        let relax = 1.0 + dt_s / self.params.relaxation_time_s();
+        let relax = 1.0 + dt_s / tau_s;
         for (i, area) in mesh.area_m2.iter().enumerate() {
             a.add(i, i as u32, area * relax / area_ref)?;
         }
@@ -338,6 +350,14 @@ impl MantleShell {
                 "shell dt must be finite and > 0, got {dt_s}"
             )));
         }
+        if !(forcing.convective_overturn_time_s > 0.0
+            && !forcing.convective_overturn_time_s.is_nan())
+        {
+            return Err(DeepTimeError::invalid_config(format!(
+                "convective_overturn_time_s must be > 0 (infinite for no overturn), got {}",
+                forcing.convective_overturn_time_s
+            )));
+        }
         if !(forcing.q_reference_w_m2.is_finite() && forcing.q_reference_w_m2 >= 0.0) {
             return Err(DeepTimeError::invalid_config(
                 "q_reference_w_m2 must be finite and >= 0",
@@ -348,7 +368,7 @@ impl MantleShell {
             / (p.mantle_density_kg_m3 * p.mantle_heat_capacity_j_kg_k * p.shell_depth_m);
         let slab_rate = p.slab_cold_anomaly_k * p.slab_thickness_m * p.slab_sink_speed_m_s
             / (p.shell_depth_m * p.shell_depth_m);
-        let tau = p.relaxation_time_s();
+        let tau = p.effective_relaxation_time_s(forcing.convective_overturn_time_s);
         let mut rhs = Vec::with_capacity(n);
         for i in 0..n {
             let h = forcing.h_felsic_m[i];
@@ -371,7 +391,7 @@ impl MantleShell {
         }
         let area_ref = mesh.area_m2.iter().sum::<f64>() / n as f64;
         rhs.iter_mut().for_each(|v| *v /= area_ref);
-        let a = self.operator(mesh, dt_s)?;
+        let a = self.operator(mesh, dt_s, tau)?;
         let solver = LinearSolver::new(SolverConfig::new(STAGE, PreconditionerKind::Jacobi));
         let (mut x, report) = solver.solve(&a, &rhs, Some(&self.delta_t_k))?;
         let removed = remove_area_mean(mesh, &mut x);

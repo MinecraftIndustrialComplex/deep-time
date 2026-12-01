@@ -183,6 +183,18 @@ fn cap_mask(mesh: &CubedSphere, axis: [f64; 3], half_angle_deg: f64) -> Vec<bool
     mesh.pos.iter().map(|&p| dot3(p, axis) > c).collect()
 }
 
+/// Convective overturn time of the initial Earth mantle from the 1D thermal model.
+fn earth_overturn_s() -> f64 {
+    let (spec, params, t_surface) = earth();
+    let model = ThermalModel::new(&spec, params).unwrap();
+    let body = PlanetBodyParams::earth_present(&spec);
+    let forcing = ThermalForcing::from_body(&body, t_surface);
+    model
+        .diagnose(&model.initial_state().unwrap(), &forcing)
+        .unwrap()
+        .convective_overturn_time_s
+}
+
 fn shell_params() -> ShellParams {
     ShellParams::from_spec(&PlanetSpec::earthlike()).unwrap()
 }
@@ -200,6 +212,7 @@ fn continental_cap_blankets_and_warms_the_mantle_beneath_it() {
         h_felsic_m: &h_felsic,
         slab_state: &slab,
         plume_swell_k: None,
+        convective_overturn_time_s: earth_overturn_s(),
     };
     let mut warming = Vec::new();
     for step in 1..=20 {
@@ -247,6 +260,7 @@ fn cold_slab_downwelling_subsides_the_surface_with_zero_mean_topography() {
         h_felsic_m: &h_felsic,
         slab_state: &slab,
         plume_swell_k: None,
+        convective_overturn_time_s: earth_overturn_s(),
     };
     for _ in 0..10 {
         shell.step(&mesh, 5.0 * MYR_S, &forcing).unwrap();
@@ -318,6 +332,7 @@ fn tangent_gradient_recovers_a_linear_field_and_inputs_are_validated() {
         h_felsic_m: &zeros,
         slab_state: &bad_slab,
         plume_swell_k: None,
+        convective_overturn_time_s: earth_overturn_s(),
     };
     assert!(shell.step(&mesh, MYR_S, &forcing).is_err());
     let short = vec![0.0; n - 1];

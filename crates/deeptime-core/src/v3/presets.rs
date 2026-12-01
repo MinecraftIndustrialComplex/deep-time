@@ -762,6 +762,24 @@ fn body_schedule(
     Ok(out)
 }
 
+/// Kinematic spreading rate (fraction of the planet's area per Myr) of the continuum sheet at
+/// a mature mobile lid of about 4 cm/yr rms plate speed (0.0030 to 0.0045 per Myr across
+/// seeds at `N = 8`, 16 and 32): the rate at which ridge degassing equals the reference
+/// degassing. The sheet smears ridges over a cell, so it opens less area than Earth's
+/// 3 km^2/yr (0.0059 per Myr) at the same plate speed.
+const EARTH_REFERENCE_SPREADING_PER_MYR: f64 = 0.0035;
+
+/// Macro-era (epoch-averaged, coarse-grid) stream power. Erodibility balances continental
+/// denudation against arc magmatism plus accretionary-wedge growth over hundreds of Myr
+/// (about `3e17` m^3 per 250 Myr each), so continents keep their freeboard; the finisher keeps
+/// the kyr-scale [`earth_stream_power`].
+fn earth_macro_stream_power() -> StreamPowerParams {
+    StreamPowerParams {
+        erodibility: 1.5e-7,
+        ..earth_stream_power()
+    }
+}
+
 fn earth_stream_power() -> StreamPowerParams {
     StreamPowerParams {
         erodibility: 5.0e-7,
@@ -866,7 +884,7 @@ fn carbon_earth() -> CarbonConfig {
         step: CarbonStepConfig::default(),
         zonal_bands: 24,
         reference_degassing_mol_yr: 6.65e12,
-        reference_spreading_per_myr: 0.0067,
+        reference_spreading_per_myr: EARTH_REFERENCE_SPREADING_PER_MYR,
         ridge_fraction: 0.8,
         lip_co2_mol_m3: 330.0,
         cation_mol_m3: 2_700.0,
@@ -960,7 +978,7 @@ fn build_earth(recipe: &RunRecipe, aether: bool) -> DeepTimeResult<PresetTuple> 
             surface_water_kg: spec.ocean_water_mass_kg,
             densities: WaterDensities::new(1028.0, 917.0, spec.mantle_density_kg_m3)?,
             routing: routing(),
-            stream_power: earth_stream_power(),
+            stream_power: earth_macro_stream_power(),
             solute_kg_m3: 0.05,
             datum: ElevationDatum::SeaLevel,
             ice_yield_stress_pa: 1.0e5,

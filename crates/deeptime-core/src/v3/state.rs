@@ -378,6 +378,8 @@ pub struct RockBudget {
     pub fluvial_net_m3: f64,
     pub evaporite_m3: f64,
     pub volcanic_m3: f64,
+    /// Trench sediment offscraped onto overriding continental margins (accretionary wedges).
+    pub accretionary_wedge_m3: f64,
 }
 
 /// The complete carried state of a coupled run.

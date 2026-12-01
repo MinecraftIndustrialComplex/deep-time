@@ -307,6 +307,18 @@ pub struct ThermalState1d {
     pub ledger: EnergyLedger,
 }
 
+impl ThermalDiagnostics {
+    /// Overturn time of the mantle (s) when its mobile lid moves at rms plate speed
+    /// `plate_speed_m_s`: the mantle depth `D` over the interior boundary-layer velocity plus
+    /// the plate velocity, `D / (kappa Nu^2 / D + v_plate)`. Plates are the cold upper boundary
+    /// layer of the convection, so a fast lid stirs the mantle faster; a stagnant lid leaves only
+    /// the sluggish interior flow.
+    pub fn overturn_time_with_plates_s(&self, plate_speed_m_s: f64) -> f64 {
+        let depth = self.convective_velocity_m_s * self.convective_overturn_time_s;
+        depth / (self.convective_velocity_m_s + plate_speed_m_s)
+    }
+}
+
 /// Diagnostics of the fluxes at one state.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThermalDiagnostics {
@@ -328,6 +340,12 @@ pub struct ThermalDiagnostics {
     pub urey_ratio: f64,
     pub cmb_adiabat_k: f64,
     pub cmb_jump_k: f64,
+    /// Convective overturn time `D^2 / (kappa Nu^2)` of the mantle (s): the mantle depth over
+    /// the boundary-layer convective velocity `u = kappa Nu^2 / D`, with `Nu` the effective
+    /// (lid-weighted) Nusselt number that carries the surface heat loss.
+    pub convective_overturn_time_s: f64,
+    /// Boundary-layer convective velocity `kappa Nu^2 / D` of the mantle interior (m/s).
+    pub convective_velocity_m_s: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -599,6 +617,8 @@ impl ThermalModel {
             LidRegime::Episodic
         };
         let nu = f_mobile * nu_mobile + (1.0 - f_mobile) * nu_stagnant;
+        let overturn_s =
+            self.mantle_depth_m * self.mantle_depth_m / (p.thermal_diffusivity_m2_s * nu * nu);
         let q_surf = self.surface_area_m2 * p.upper_conductivity_w_m_k * (t_m - t_s)
             / self.mantle_depth_m
             * nu;
@@ -641,6 +661,8 @@ impl ThermalModel {
                 urey_ratio: (h_rad + h_tidal) / q_surf,
                 cmb_adiabat_k: t_ad,
                 cmb_jump_k: jump,
+                convective_overturn_time_s: overturn_s,
+                convective_velocity_m_s: self.mantle_depth_m / overturn_s,
             },
         })
     }

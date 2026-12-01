@@ -6,13 +6,10 @@
 //! single-cell collision spikes), a stable carbon-silicate thermostat, and cohesive continents
 //! that move without being riddled by oceanic holes.
 //!
-//! Status (2026-11-30): not yet passing, so it is ignored by default and run explicitly with
-//! `cargo nextest run -p deeptime-core --run-ignored all -E 'test(earthlike_250_myr)'`.
-//! Conservation, cohesion (no holes, area preserved) and elevation bounds hold; two slow drifts
-//! remain. The mantle shell anomaly keeps growing (about 92 K to 190 K: 290 Myr conductive
-//! relaxation and no convective overturn sink), so plate speeds climb from a 6.5 cm/yr
-//! plateau to 10 to 15 cm/yr; and net continental denudation (felsic 20 to 16 km) with
-//! sediment-driven sea-level rise takes the land fraction to about 0.16.
+//! The mantle shell relaxes lateral anomalies by conduction and plate-stirred convective
+//! overturn, the epoch-0 lid starts from a tectonic spin-up, continental denudation is balanced
+//! by arcs and accretionary wedges, collisions stack into regional belts, and gaps inside a
+//! continent migrate to its margin or stretch it instead of opening oceanic pinholes.
 
 use deeptime_core::v3::export::{FIELD_ELEVATION, FIELD_OCEAN};
 use deeptime_core::v3::geo::thicknesses;
@@ -40,7 +37,6 @@ fn angle(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 #[test]
-#[ignore = "250 Myr gate: mantle-shell speed drift and continental freeboard loss (see module docs)"]
 fn earthlike_250_myr_coupled_qualification() {
     let t0 = Instant::now();
     let mut recipe = RunRecipe::new(PresetKind::Earthlike, 2026, 8, 250.0);

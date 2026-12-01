@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Current checkpoint envelope version.
-pub const CHECKPOINT_VERSION: u32 = 2;
+pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Everything needed to resume a run bit-identically.
 #[derive(Clone, Debug, Serialize, Deserialize)]

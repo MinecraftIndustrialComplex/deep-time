@@ -42,6 +42,11 @@ use deeptime_physics::tectonics::{BoundaryClass, BoundaryState};
 use deeptime_runtime::{AnchoredPayload, AnchoredRecord, AnchoredStore, CarrierStore, Philox4x64};
 use std::collections::BTreeMap;
 
+/// Formation key of the first flood-basalt unit laid on a carrier in an epoch.
+const LIP_FORMATION_TAG: u8 = 3;
+/// Formation keys `base + k` of the `k`-th overlapping flood-basalt unit in the same epoch.
+const LIP_OVERLAP_TAG_BASE: u8 = 0x30;
+
 /// Typical flood-basalt pile thickness used to turn an erupted LIP volume into its area (m).
 pub const LIP_PILE_THICKNESS_M: f64 = 1_000.0;
 
@@ -271,6 +276,9 @@ pub fn features_stage(
 
     // ---- Large igneous provinces from plume head bursts.
     let mut lip_volume = 0.0;
+    // Flood-basalt units already laid on each cell this epoch: a second overlapping province
+    // gets its own formation key, so formation ids stay unique per carrier.
+    let mut lip_units: BTreeMap<usize, u8> = BTreeMap::new();
     for e in inp
         .new_events
         .iter()
@@ -297,6 +305,15 @@ pub fn features_stage(
         }
         let cover: f64 = cells.iter().map(|&j| st.carriers.area_m2[j]).sum();
         for &j in &cells {
+            let k = lip_units.entry(j).or_insert(0);
+            let tag = if *k == 0 {
+                LIP_FORMATION_TAG
+            } else {
+                LIP_OVERLAP_TAG_BASE.checked_add(*k).ok_or_else(|| {
+                    DeepTimeError::invalid_config("too many overlapping flood basalts in one epoch")
+                })?
+            };
+            *k += 1;
             super::surface::deposit_unit(
                 ctx,
                 &mut st.carriers,
@@ -306,7 +323,7 @@ pub fn features_stage(
                 volume / cover,
                 t1,
                 epoch,
-                3,
+                tag,
             )?;
         }
         volcanic_m3 += volume;

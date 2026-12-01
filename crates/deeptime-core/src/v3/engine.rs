@@ -890,6 +890,7 @@ fn deep_time_epoch<E: Executor>(
         &mut st.mantle,
         &st.carriers,
         &st.tectonics.slab,
+        st.tectonics.rms_speed_m_s,
         &st.surface.extension_values,
         st.climate.global_mean_t_k,
         &body,
