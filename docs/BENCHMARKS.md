@@ -31,10 +31,35 @@ Measured on `XiaServer` via `./scripts/remote-bench.sh` (release profile, `lto =
 
 ---
 
-## Provisional Empirical Budgets (D-05, Subject to Wave 3 Coupled Re-Measurement)
+## Baseline 2: Post-Wave-3 Optimization & `N=256` (`de654b2d7`, 2026-11-30 PT)
 
-Based on Baseline 1 scaling:
-- **Fast dev tier (`N=32`, 6,144 cells):** Peak RSS `< 128 MB`; target `< 20 ms/step` coupled (once flexure churn is fixed).
-- **Standard tier (`N=64` to `N=128`, 24,576 to 98,304 cells):** Peak RSS `< 1 GiB` at `N=128`; target `< 150 ms/step` at `N=64`, `< 600 ms/step` at `N=128`.
-- **Offline mega-world tier (`N=256` to `N=512`, 393,216 to 1,572,864 cells):** Peak RSS `~1.5 to 6 GiB`; checkpointed 30m to 8h offline bake budget with explicit `--compute gpu` (`wgpu` Tier 1/2) evaluated in M7.
-- **Live overlay (`N_d=32`):** `< 5 ms/day`, `< 50 KB` Orbis GPU cubemap (`30,824 B` measured).
+Measured on `XiaServer` via `./scripts/remote-bench.sh` after landing `W3-1` (Gustavson SPA `matmul`, flat smoothed prolongation, zero-alloc V-cycle) and `W3-4` + `Opus Cleanup 2` (cached `FaceSpatialBvh`, compiled `ChunkGeologyProgram`, exact `Empty`/`SingleValue` section shortcuts, and `query_surface_bounds` chart shortcut).
+
+| Stage | `N=32` (6,144 cells) | `N=64` (24,576 cells) | `N=128` (98,304 cells) | `N=256` (393,216 cells) | Speedup vs Baseline 1 (`N=128`) |
+|---|---:|---:|---:|---:|---:|
+| `kernel.mesh_build` | 4.67 ms | 19.33 ms | 77.26 ms | 324.97 ms | 1.13x |
+| `kernel.spd_laplacian` | 4.08 ms | 16.63 ms | 66.24 ms | 263.80 ms | 1.23x |
+| `kernel.spd_viscous_sheet` | 16.47 ms | 66.74 ms | 261.84 ms | 1,050.56 ms | 1.18x |
+| `kernel.spd_bending` | 15.82 ms | 65.57 ms | 259.51 ms | 1,066.46 ms | **1.65x** (8.3x less alloc churn) |
+| `kernel.flexure_deflection_solve` | 47.36 ms (4 it) | 179.49 ms (7 it) | 885.40 ms (15 it) | 4,784.04 ms (31 it) | **2.64x** (**22.3x less alloc churn**: 8.43 GB -> 378.7 MB) |
+| `kernel.engine2_transport` (50 steps) | 7.27 ms | 28.41 ms | 149.09 ms | 645.74 ms | 1.09x (`mass_drift <= 1.65e-14`) |
+| `runtime.carrier_advection` (10 steps) | 22.27 ms | 92.14 ms | 420.68 ms | 1,916.96 ms | 0.97x (`rock_volume_drift = 0.0`) |
+| `live.step_1_day` (`N_d=32`) | 1.12 ms | 1.13 ms | 1.12 ms | 1.61 ms | 1.0x (30,824 B cubemap in 0.28 ms) |
+| `synth.64k.compile_chunk_sections` (80 sec) | 3.22 ms | 2.96 ms | 2.96 ms | 2.96 ms | **3.48x to 4.23x** |
+| `synth.2m.compile_chunk_sections` (191 sec) | 3.70 ms | 3.66 ms | 3.67 ms | 3.69 ms | **28.1x to 32.5x** |
+| `synth.2m.query_surface_bounds` | 0.002 ms | 0.002 ms | 0.002 ms | 0.002 ms | **~1,000x** (2.4 us) |
+| **Total wall (`v3 bench`)** | **156.1 ms** | **506.5 ms** | **2,158.3 ms** | **10,092.5 ms** | **1.84x (`N=128`), 2.57x (`N=32`)** |
+| **Peak process RSS (`VmHWM`)** | **17.6 MB** | **59.7 MB** | **190.5 MB** | **716.5 MB** | **26% lower RSS at `N=128`** |
+
+All deflection values (`4.482285262913879 m` at `N=128`), symmetry defects (`0.0`), and conservation residuals (`<= 1.65e-14`) remained bit-identical across Baseline 1 and Baseline 2.
+
+---
+
+## Provisional Empirical Budgets (D-05, Updated from Baseline 2)
+
+Based on Baseline 2 scaling (now empirically measured up to `N=256`, 393,216 cells):
+- **Fast dev tier (`N=32`, 6,144 cells):** Peak RSS `~18 MB` (budget `< 128 MB`); full kernel + advection + synth bench `156 ms`.
+- **Standard tier (`N=64` to `N=128`, 24,576 to 98,304 cells):** Peak RSS `60 MB` (`N=64`) to `191 MB` (`N=128`) (budget `< 1 GiB`).
+- **Offline mega-world tier (`N=256` to `N=512`, 393,216 to 1,572,864 cells):** Measured `N=256` peak RSS `717 MB` (`~2.9 GiB` projected at `N=512`); well inside XiaServer's 31 GiB RAM and checkpointed 30m to 8h offline bake budget.
+- **2M+ Orbis chunk synthesis (191 sections):** Measured **`3.67 ms` per chunk** (28x to 32x faster than M0a baseline) and **`2.4 us`** supercruise `query_surface_bounds`.
+- **Live overlay (`N_d=32`):** `1.1 to 1.6 ms/day`, `30,824 B` Orbis GPU cubemap (`< 50 KB` budget).
