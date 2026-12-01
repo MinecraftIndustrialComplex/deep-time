@@ -9,9 +9,21 @@
 //! fractions is the land albedo fed back to the EBM, so picture and energy balance cannot
 //! disagree about where the forests and deserts are. The reflectance table is data
 //! ([`ReflectanceTable::from_json`]); the Earth-like preset ships beside this module.
+//!
+//! **Relief rendering (RGB only).** A planetary cell is 50-300 km wide, so even the Himalaya
+//! has a true mean slope of only ~0.01-0.02 there, which shades a Lambert surface by about one
+//! percent. The picture therefore shades a *cell-scale relief slope*: the gradient times the
+//! cell spacing over [`RELIEF_SCALE_M`], i.e. a rise of 3 km from one cell to the next reads as
+//! a 45 degree face at any resolution. The Lambert ratio is compressed smoothly into
+//! `[SHADE_MIN, SHADE_MAX]` so cliffs never go black or blow out. The open ocean takes a
+//! cartographic depth tone (shelf, slope, abyssal plain, trench), expressed as multipliers of
+//! the table's `deep_ocean` colour so any reflectance table stays self-consistent, under the
+//! physical `K_d` shallow-bottom term, plus a weaker hill shade of the sea floor so ridges,
+//! slopes and trenches read. None of this touches the broadband albedos: `land_albedo` and
+//! `surface_albedo` depend only on land cover, open water and sea ice, exactly as before.
 
 use crate::topography_sweep::TopographySweep;
-use crate::{KELVIN, check_field, check_fraction, tangent_gradient};
+use crate::{KELVIN, check_field, check_fraction, smoothstep, tangent_gradient};
 use deeptime_kernel::mesh::{CubedSphere, add3, dot3, scale3, try_normalize3};
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 
@@ -176,6 +188,81 @@ pub struct SatelliteInputs<'a> {
     pub bio_cover: f64,
 }
 
+/// Cell-to-cell rise (m) that renders as a 45 degree face in the relief shading.
+pub const RELIEF_SCALE_M: f64 = 3000.0;
+/// Darkest and brightest rendered hill-shade factors (flat ground is 1).
+pub const SHADE_MIN: f64 = 0.35;
+pub const SHADE_MAX: f64 = 1.35;
+/// Share of the hill-shade contrast applied to the sea floor (seen through water).
+const SEAFLOOR_SHADE_SHARE: f64 = 0.6;
+
+/// Depth tones of the open ocean as multipliers of the table's `deep_ocean` colour, with the
+/// depth (m) at which each takes over: shelf turquoise, continental-slope cerulean, the
+/// abyssal plain at the table colour itself, and trench midnight navy.
+const DEPTH_TONES: [(f64, [f64; 3]); 4] = [
+    (0.0, [1.6, 2.6, 1.9]),
+    (200.0, [1.3, 1.8, 1.45]),
+    (3500.0, [1.0, 1.0, 1.0]),
+    (5500.0, [0.55, 0.5, 0.65]),
+];
+
+/// Hill-shade factor of a surface with tangent gradient `grad` (east, north; m/m) in `cell`,
+/// lit from the local north-west at 45 degrees elevation (see module docs): the Lambert ratio
+/// against flat ground of the cell-scale relief slope, smoothly compressed into
+/// `[SHADE_MIN, SHADE_MAX]` (C1 with unit slope at 1, so gentle relief stays linear).
+pub fn relief_shade(mesh: &CubedSphere, cell: usize, grad: [f64; 2]) -> f64 {
+    let k = mesh.cell_spacing_m(cell) / RELIEF_SCALE_M;
+    let up = mesh.pos[cell];
+    let normal = try_normalize3(add3(
+        up,
+        add3(
+            scale3(mesh.east[cell], -grad[0] * k),
+            scale3(mesh.north[cell], -grad[1] * k),
+        ),
+    ))
+    .unwrap_or(up);
+    let horiz = try_normalize3(add3(scale3(mesh.east[cell], -1.0), mesh.north[cell])).unwrap_or(up);
+    let s = 0.5f64.sqrt();
+    let sun = add3(scale3(up, s), scale3(horiz, s));
+    let lambert = (dot3(normal, sun) / dot3(up, sun)).max(0.0);
+    compress_shade(lambert)
+}
+
+/// Smooth map of a Lambert ratio (0 to sqrt 2) into `[SHADE_MIN, SHADE_MAX]`, identity to first
+/// order at 1.
+#[inline]
+fn compress_shade(x: f64) -> f64 {
+    if x >= 1.0 {
+        let w = SHADE_MAX - 1.0;
+        1.0 + w * ((x - 1.0) / w).tanh()
+    } else {
+        let w = 1.0 - SHADE_MIN;
+        1.0 - w * ((1.0 - x) / w).tanh()
+    }
+}
+
+/// Visible reflectance of ice-free open water `depth_m` deep: the cartographic depth tone of
+/// `deep_ocean` (smoothly blended between [`DEPTH_TONES`]) under the physical two-way `K_d`
+/// attenuation of the shallow bottom.
+pub fn open_water_rgb(table: &ReflectanceTable, depth_m: f64) -> [f64; 3] {
+    let depth = depth_m.max(0.0);
+    let mut tone = DEPTH_TONES[0].1;
+    for w in DEPTH_TONES.windows(2) {
+        let (z0, z1) = (w[0].0, w[1].0);
+        // Transition centred on the next tone's depth, half a band wide on either side.
+        let half = 0.5 * (z1 - z0).min(1500.0);
+        let t = smoothstep(z1 - half, z1 + half, depth);
+        for b in 0..3 {
+            tone[b] += (w[1].1[b] - w[0].1[b]) * t;
+        }
+    }
+    std::array::from_fn(|b| {
+        let deep = table.deep_ocean.rgb[b] * tone[b];
+        let att = (-2.0 * table.water_attenuation_per_m[b] * depth).exp();
+        deep + (table.shallow_bottom.rgb[b] - deep) * att
+    })
+}
+
 /// sRGB opto-electronic transfer function.
 #[inline]
 pub fn srgb_oetf(c: f64) -> f64 {
@@ -206,6 +293,8 @@ pub fn render_composite(
     }
     let zpos: Vec<f64> = inputs.elevation_m.iter().map(|z| z.max(0.0)).collect();
     let grad = tangent_gradient(mesh, &zpos);
+    let zneg: Vec<f64> = inputs.elevation_m.iter().map(|z| z.min(0.0)).collect();
+    let grad_floor = tangent_gradient(mesh, &zneg);
     let mut out = SatelliteComposite {
         land_cover: Vec::with_capacity(n),
         land_albedo: Vec::with_capacity(n),
@@ -235,30 +324,20 @@ pub fn render_composite(
         let f = inputs.land_frac[c];
         let ai = inputs.sea_ice_cover[c];
         let depth = (-inputs.elevation_m[c]).max(0.0);
-        let mut water = [0.0; 3];
-        for b in 0..3 {
-            let att = (-2.0 * table.water_attenuation_per_m[b] * depth).exp();
-            let open = table.deep_ocean.rgb[b]
-                + (table.shallow_bottom.rgb[b] - table.deep_ocean.rgb[b]) * att;
-            water[b] = (1.0 - ai) * open + ai * table.sea_ice.rgb[b];
-        }
+        // Sea floor seen through the water: a weaker share of its relief shading.
+        let floor_shade = if depth > 0.0 {
+            1.0 + SEAFLOOR_SHADE_SHARE * (relief_shade(mesh, c, grad_floor[c]) - 1.0)
+        } else {
+            1.0
+        };
+        let open = open_water_rgb(table, depth);
+        let water: [f64; 3] =
+            std::array::from_fn(|b| (1.0 - ai) * open[b] * floor_shade + ai * table.sea_ice.rgb[b]);
         let land_rgb: [f64; 3] = std::array::from_fn(|b| lc.mix(table, |r| r.rgb[b]));
+        // Broadband albedos: land cover, open water and sea ice only (no relief, no depth).
         let land_bb = lc.mix(table, |r| r.broadband);
         let water_bb = (1.0 - ai) * table.deep_ocean.broadband + ai * table.sea_ice.broadband;
-        // Lambert hill shade relative to flat ground, sun from the local north-west at 45 deg.
-        let up = mesh.pos[c];
-        let normal = try_normalize3(add3(
-            up,
-            add3(
-                scale3(mesh.east[c], -grad[c][0] * f),
-                scale3(mesh.north[c], -grad[c][1] * f),
-            ),
-        ))
-        .unwrap_or(up);
-        let horiz = try_normalize3(add3(scale3(mesh.east[c], -1.0), mesh.north[c])).unwrap_or(up);
-        let s = 0.5f64.sqrt();
-        let sun = add3(scale3(up, s), scale3(horiz, s));
-        let shade = (dot3(normal, sun) / dot3(up, sun)).max(0.0);
+        let shade = relief_shade(mesh, c, grad[c]);
         let rgb: [u8; 3] = std::array::from_fn(|b| {
             let rho = (1.0 - f) * water[b] + f * land_rgb[b] * shade;
             let hazed = rho * (1.0 - table.haze.transmittance_loss)

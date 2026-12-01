@@ -19,7 +19,13 @@
 //! `{greenhouse OLR linearisation, atmospheric diffusion, land-sea exchange, ocean-air
 //! coupling g(h), ocean eddy diffusion}`. It is symmetric positive definite by construction
 //! (diffusion enters as `P^T K P` with the kernel P1 Laplacian `K` and the tile-to-cell-mean
-//! weights `P`), so it uses the kernel `LinearSolver`. The result is then finalized in flux
+//! weights `P`). Everything except the tile capacities, the OLR slopes and `g(h)` is fixed for
+//! a shoreline, so [`EbmOperators::build`] assembles that part once, on a pattern holding only
+//! the structurally nonzero couplings, and records the CSR slots the sub-step writes: a
+//! sub-step copies the base values and adds per-cell terms, with every off-diagonal pair
+//! receiving one value in both mirror slots (exactly symmetric, no search, no symmetrization).
+//! The system is solved by PCG preconditioned with a three-tile smoothed-aggregation multigrid
+//! built once per year (`crate::multigrid`). The result is then finalized in flux
 //! form (`E_new = E_old + dt (sources - L x)`), so all internal transport telescopes and the
 //! identity `dE/dt = sum A (ASR - OLR)` holds to rounding regardless of solver tolerance.
 //! Albedo (ice-albedo feedback) is lagged by one sub-step. The nonsymmetric parts run as
@@ -28,21 +34,21 @@
 //! deep-reservoir exchange. Freezing and melting move enthalpy between slab and ice exactly.
 
 use crate::circulation::{CirculationParams, ZonalWindProfile, hadley_extent};
+use crate::multigrid::{DofMap, Hierarchy, NO_CELL, Pcg};
 use crate::ocean::{
-    DeepOcean, GyreField, GyreParams, OceanBasins, OverturningField, WalinInputs, WalinParams,
-    advect_slab_heat, apply_overturning_heat, stommel_gyres, substeps_for, walin_overturning,
-    wind_stress,
+    BasinNeumann, DeepOcean, GyreField, GyreParams, NeumannWarmStart, OceanBasins,
+    OverturningField, SweepScratch, UpwindSweep, WalinInputs, WalinParams, apply_overturning_heat,
+    stommel_gyres, substeps_for, walin_overturning_with, wind_stress,
 };
 use crate::olr::{KopparapuOlrTable, OlrModel};
-use crate::orbit::InsolationCalendar;
+use crate::orbit::{InsolationCalendar, daily_mean_insolation_sc};
 use crate::{
     CP_SEAWATER, KELVIN, LATENT_FUSION, PlanetClimate, RHO_ICE, RHO_SEAWATER, check_field,
     check_fraction,
 };
 use deeptime_kernel::mesh::{CubedSphere, lat_lon};
 use deeptime_kernel::solver::{
-    CsrMatrix, LinearSolver, PreconditionerKind, SolverConfig, SpdMatrix,
-    assemble_scalar_laplacian, edge_fluxes_from_streamfunction,
+    CsrMatrix, assemble_scalar_laplacian, edge_fluxes_from_streamfunction,
 };
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 
@@ -539,20 +545,272 @@ impl EbmState {
     }
 }
 
+/// Relative tolerance of the implicit-step PCG. The flux-form finalize makes the energy
+/// identity exact for any tolerance, so this only sets how closely the temperatures solve the
+/// implicit step: against `1e-12`, two N = 32 / N = 64 years differ by at most `1e-6` K, for
+/// about a fifth fewer multigrid iterations (`1e-9` reaches `3e-5` K).
+const EBM_REL_TOL: f64 = 1e-10;
+/// PCG iteration budget of one implicit step (exceeding it is an explicit error).
+const EBM_MAX_ITERS: usize = 2_000;
+/// Slot marker of a coupling that does not exist (no sea tile).
+const NO_SLOT: usize = usize::MAX;
+
+/// Implicit-step system of one shoreline (see module docs): the constant base matrix and the
+/// CSR slots each sub-step fills.
+#[derive(Clone, Debug)]
+pub(crate) struct EbmSystem {
+    /// Structurally nonzero pattern over the `3 n` tile unknowns `[land, sea air, slab]` per
+    /// cell, valued with the shoreline-constant part: `P^T K P`, ocean eddy diffusion, land-sea
+    /// exchange, and a unit diagonal for every absent tile (a decoupled row).
+    base: CsrMatrix,
+    /// `vals` slot of the diagonal of each tile.
+    diag: Vec<[usize; 3]>,
+    /// `vals` slots of the sea-air/slab coupling `[(air, slab), (slab, air)]`, or `NO_SLOT`.
+    sea_pair: Vec<[usize; 2]>,
+    /// Multigrid change of unknowns `x = T y` per cell: `y = (T_mean, T_land - T_sea, T_slab)`
+    /// with `T_land = T_mean + (1 - f) d` and `T_sea = T_mean - f d`, so atmospheric diffusion
+    /// acts on `T_mean` alone (an absent tile keeps its own decoupled unknown).
+    transform: CsrMatrix,
+    /// Cell and component of every `y` unknown (absent tiles are not aggregated).
+    dofs: DofMap,
+}
+
+impl EbmSystem {
+    fn build(
+        mesh: &CubedSphere,
+        p: &EbmParams,
+        land_frac: &[f64],
+        laplacian: &CsrMatrix,
+        eddy_weight: &[f64],
+    ) -> DeepTimeResult<Self> {
+        let n = mesh.cell_count();
+        let share = |c: usize| [land_frac[c], 1.0 - land_frac[c]];
+        let exchange =
+            |c: usize| mesh.area_m2[c] * p.land_sea_exchange_w_m2_k * land_frac[c] * share(c)[1];
+        // Pattern: diagonals, the in-cell couplings that exist, P^T K P where both weights are
+        // nonzero, and the eddy edges. Every rule is symmetric in (row, column).
+        let mut rows: Vec<Vec<u32>> = (0..3 * n as u32).map(|i| vec![i]).collect();
+        for c in 0..n {
+            let c3 = 3 * c as u32;
+            if exchange(c) != 0.0 {
+                rows[3 * c].push(c3 + 1);
+                rows[3 * c + 1].push(c3);
+            }
+            if land_frac[c] < 1.0 {
+                rows[3 * c + 1].push(c3 + 2);
+                rows[3 * c + 2].push(c3 + 1);
+            }
+        }
+        let diffusion = |i: usize, f: &mut dyn FnMut(usize, u32, f64)| {
+            let pi = share(i);
+            let (cols, vals) = laplacian.row(i);
+            for (&j, &kij) in cols.iter().zip(vals) {
+                if kij == 0.0 {
+                    continue;
+                }
+                let pj = share(j as usize);
+                for ta in 0..2 {
+                    for tb in 0..2 {
+                        let w = pi[ta] * pj[tb];
+                        if w != 0.0 {
+                            f(3 * i + ta, 3 * j + tb as u32, kij * w);
+                        }
+                    }
+                }
+            }
+        };
+        for i in 0..n {
+            diffusion(i, &mut |r, col, _| rows[r].push(col));
+        }
+        for (e, edge) in mesh.edges.iter().enumerate() {
+            if eddy_weight[e] != 0.0 {
+                let (ia, ib) = (3 * edge.cells[0] + 2, 3 * edge.cells[1] + 2);
+                rows[ia as usize].push(ib);
+                rows[ib as usize].push(ia);
+            }
+        }
+        let mut base = CsrMatrix::from_pattern(3 * n, 3 * n, rows);
+        // Values (once per shoreline; slot lookups by binary search are fine here).
+        for c in 0..n {
+            let (i3, f, ex) = (3 * c, land_frac[c], exchange(c));
+            base.add(i3, i3 as u32, if f > 0.0 { ex } else { 1.0 })?;
+            if f < 1.0 {
+                base.add(i3 + 1, i3 as u32 + 1, ex)?;
+            } else {
+                base.add(i3 + 1, i3 as u32 + 1, 1.0)?;
+                base.add(i3 + 2, i3 as u32 + 2, 1.0)?;
+            }
+            if ex != 0.0 {
+                base.add(i3, i3 as u32 + 1, -ex)?;
+                base.add(i3 + 1, i3 as u32, -ex)?;
+            }
+        }
+        let mut status = Ok(());
+        for i in 0..n {
+            diffusion(i, &mut |r, col, v| {
+                if status.is_ok() {
+                    status = base.add(r, col, v);
+                }
+            });
+        }
+        status?;
+        for (e, edge) in mesh.edges.iter().enumerate() {
+            let w = eddy_weight[e];
+            if w == 0.0 {
+                continue;
+            }
+            let (ia, ib) = (
+                3 * edge.cells[0] as usize + 2,
+                3 * edge.cells[1] as usize + 2,
+            );
+            base.add(ia, ia as u32, w)?;
+            base.add(ib, ib as u32, w)?;
+            base.add(ia, ib as u32, -w)?;
+            base.add(ib, ia as u32, -w)?;
+        }
+        // Symmetric by construction (mirror entries are the same products of the exactly
+        // symmetric K and the same weights, added in the same order); verified once here.
+        for i in 0..3 * n {
+            for k in base.row_ptr[i]..base.row_ptr[i + 1] {
+                let j = base.col_idx[k] as usize;
+                let mirror = base.find(j, i as u32).map(|m| base.vals[m]);
+                if mirror != Some(base.vals[k]) {
+                    return Err(DeepTimeError::invalid_config(format!(
+                        "EBM base operator is not exactly symmetric at ({i}, {j})"
+                    )));
+                }
+            }
+        }
+        let slot = |i: usize, j: usize| -> DeepTimeResult<usize> {
+            base.find(i, j as u32).ok_or_else(|| {
+                DeepTimeError::invalid_config(format!("EBM pattern misses entry ({i}, {j})"))
+            })
+        };
+        let mut diag = Vec::with_capacity(n);
+        let mut sea_pair = Vec::with_capacity(n);
+        let mut dofs = DofMap {
+            face_res: mesh.face_res(),
+            comps: 3,
+            cell: vec![NO_CELL; 3 * n],
+            comp: (0..3 * n as u32).map(|i| i % 3).collect(),
+        };
+        let mut t_rows: Vec<Vec<(u32, f64)>> = Vec::with_capacity(3 * n);
+        for c in 0..n {
+            let (i3, f) = (3 * c, land_frac[c]);
+            let c3 = i3 as u32;
+            diag.push([slot(i3, i3)?, slot(i3 + 1, i3 + 1)?, slot(i3 + 2, i3 + 2)?]);
+            dofs.cell[i3] = c as u32;
+            if f < 1.0 {
+                sea_pair.push([slot(i3 + 1, i3 + 2)?, slot(i3 + 2, i3 + 1)?]);
+                dofs.cell[i3 + 2] = c as u32;
+            } else {
+                sea_pair.push([NO_SLOT; 2]);
+            }
+            if f > 0.0 && f < 1.0 {
+                dofs.cell[i3 + 1] = c as u32;
+                t_rows.push(vec![(c3, 1.0), (c3 + 1, 1.0 - f)]);
+                t_rows.push(vec![(c3, 1.0), (c3 + 1, -f)]);
+            } else if f == 0.0 {
+                // Absent land tile keeps the contrast slot; the sea air is the cell mean.
+                t_rows.push(vec![(c3 + 1, 1.0)]);
+                t_rows.push(vec![(c3, 1.0)]);
+            } else {
+                t_rows.push(vec![(c3, 1.0)]);
+                t_rows.push(vec![(c3 + 1, 1.0)]);
+            }
+            t_rows.push(vec![(c3 + 2, 1.0)]);
+        }
+        let mut transform = CsrMatrix::from_pattern(
+            3 * n,
+            3 * n,
+            t_rows
+                .iter()
+                .map(|r| r.iter().map(|e| e.0).collect())
+                .collect(),
+        );
+        for (i, r) in t_rows.iter().enumerate() {
+            for &(j, v) in r {
+                transform.add(i, j, v)?;
+            }
+        }
+        Ok(Self {
+            base,
+            diag,
+            sea_pair,
+            transform,
+            dofs,
+        })
+    }
+
+    /// Multigrid hierarchy of the filled matrix `a`, in the mean/contrast/slab coordinates.
+    pub(crate) fn hierarchy(&self, a: &CsrMatrix) -> DeepTimeResult<Hierarchy> {
+        Hierarchy::build(a, Some(self.transform.clone()), &self.dofs, "climate.ebm")
+    }
+
+    /// A matrix with the system pattern (values are overwritten by [`Self::fill`]).
+    pub(crate) fn template(&self) -> CsrMatrix {
+        self.base.clone()
+    }
+
+    /// Writes the sub-step matrix into `a` (from [`Self::template`]): the base values plus
+    /// `cap / dt + rad` on the tile diagonals and the area-weighted sea-air/slab coupling
+    /// `gc[c]` on the sea block. O(nnz) copy plus O(cells) direct slot writes.
+    pub(crate) fn fill(
+        &self,
+        a: &mut CsrMatrix,
+        cap: &[f64],
+        rad: &[f64],
+        gc: &[f64],
+        dt: f64,
+    ) -> DeepTimeResult<()> {
+        a.vals.copy_from_slice(&self.base.vals);
+        for (c, (d, sp)) in self.diag.iter().zip(&self.sea_pair).enumerate() {
+            let i3 = 3 * c;
+            if cap[i3] > 0.0 {
+                a.vals[d[0]] += cap[i3] / dt + rad[i3];
+            }
+            if sp[0] != NO_SLOT {
+                let g = gc[c];
+                a.vals[d[1]] += cap[i3 + 1] / dt + rad[i3 + 1] + g;
+                a.vals[d[2]] += cap[i3 + 2] / dt + g;
+                a.vals[sp[0]] = -g;
+                a.vals[sp[1]] = -g;
+                if !(a.vals[d[1]].is_finite() && a.vals[d[2]].is_finite() && g.is_finite()) {
+                    return Err(DeepTimeError::numerical_divergence(
+                        "climate.ebm",
+                        0,
+                        format!("non-finite implicit-step coefficient at sea tile of cell {c}"),
+                    ));
+                }
+            }
+            if !a.vals[d[0]].is_finite() {
+                return Err(DeepTimeError::numerical_divergence(
+                    "climate.ebm",
+                    0,
+                    format!("non-finite implicit-step coefficient at land tile of cell {c}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Per-epoch operators (rebuilt whenever the shoreline or the surface changes).
 #[derive(Clone, Debug)]
 pub struct EbmOperators {
     land_frac: Vec<f64>,
-    laplacian: SpdMatrix,
-    pattern: CsrMatrix,
+    system: EbmSystem,
     pub ocean: OceanBasins,
+    /// Overturning surface-limb solver of `ocean`.
+    neumann: BasinNeumann,
     pub gyre: GyreField,
     /// Thermally active gyre transport over mixed-layer depth (m^2/s).
     gyre_areal_flux: Vec<f64>,
-    /// Atmospheric advection edge fluxes `beta_T Q` (m^2/s).
-    wind_flux: Vec<f64>,
-    /// Ocean eddy diffusion weight per edge (W/K), zero unless both cells are wet.
-    eddy_weight: Vec<f64>,
+    /// Atmospheric advection `(cells[0], cells[1], beta_T Q)` (m^2/s) of every edge with
+    /// nonzero flux, in mesh edge order.
+    wind_edges: Vec<(u32, u32, f64)>,
+    /// Upwind outflow rate of the atmospheric advection per cell (m^2/s).
+    wind_out_rate: Vec<f64>,
     pub profile: ZonalWindProfile,
 }
 
@@ -567,39 +825,30 @@ impl EbmOperators {
         planet.validate()?;
         p.validate()?;
         let n = mesh.cell_count();
+        check_fraction("land_frac", &state.land_frac, n)?;
         let r2 = mesh.radius_m() * mesh.radius_m();
         let kdiff: Vec<f64> = (0..n)
             .map(|c| r2 * p.diffusion(lat_lon(mesh.pos[c]).0, state.land_frac[c]))
             .collect();
         let laplacian = assemble_scalar_laplacian(mesh, &kdiff)?;
-        // 3 dofs per cell: land, sea air, slab.
-        let mut rows: Vec<Vec<u32>> = Vec::with_capacity(3 * n);
-        for c in 0..n {
-            let st = mesh.stencil_of(c);
-            for a in 0..3u32 {
-                let mut row = Vec::with_capacity(2 * st.len() + 1);
-                for &j in st {
-                    if a < 2 {
-                        row.push(3 * j);
-                        row.push(3 * j + 1);
-                    } else {
-                        row.push(3 * j + 2);
-                    }
-                }
-                let c3 = 3 * c as u32;
-                row.push(c3 + a);
-                if a == 1 {
-                    row.push(c3 + 2);
-                }
-                if a == 2 {
-                    row.push(c3 + 1);
-                }
-                rows.push(row);
-            }
-        }
-        let pattern = CsrMatrix::from_pattern(3 * n, 3 * n, rows);
         let sea: Vec<f64> = state.land_frac.iter().map(|f| 1.0 - f).collect();
         let ocean = OceanBasins::from_sea_fraction(mesh, &sea, p.wet_threshold)?;
+        let eddy_weight: Vec<f64> = mesh
+            .edges
+            .iter()
+            .map(|e| {
+                let (a, b) = (e.cells[0] as usize, e.cells[1] as usize);
+                if ocean.wet[a] && ocean.wet[b] {
+                    let (sa, sb) = (sea[a], sea[b]);
+                    p.ocean_eddy_w_m2_k * r2 * (2.0 * sa * sb / (sa + sb)) * e.length_m
+                        / e.center_dist_m
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let system = EbmSystem::build(mesh, p, &state.land_frac, laplacian.csr(), &eddy_weight)?;
+        let neumann = BasinNeumann::new(mesh, &ocean)?;
         let mean_t = {
             let tb = state.cell_mean_air();
             let a: f64 = mesh.area_m2.iter().sum();
@@ -620,35 +869,39 @@ impl EbmOperators {
             .map(|q| p.gyre_thermal_fraction * q / p.mixed_layer_m)
             .collect();
         let psi = profile.vertex_streamfunction(mesh);
-        let wind_flux = edge_fluxes_from_streamfunction(mesh, &psi)?
+        let wind_flux: Vec<f64> = edge_fluxes_from_streamfunction(mesh, &psi)?
             .into_iter()
             .map(|q| p.advection_beta_t * q)
             .collect();
-        let eddy_weight = mesh
-            .edges
-            .iter()
-            .map(|e| {
-                let (a, b) = (e.cells[0] as usize, e.cells[1] as usize);
-                if ocean.wet[a] && ocean.wet[b] {
-                    let (sa, sb) = (sea[a], sea[b]);
-                    p.ocean_eddy_w_m2_k * r2 * (2.0 * sa * sb / (sa + sb)) * e.length_m
-                        / e.center_dist_m
-                } else {
-                    0.0
-                }
-            })
-            .collect();
+        let mut wind_out_rate = vec![0.0f64; n];
+        let mut wind_edges = Vec::new();
+        for (e, edge) in mesh.edges.iter().enumerate() {
+            let q = wind_flux[e];
+            if q > 0.0 {
+                wind_out_rate[edge.cells[0] as usize] += q;
+            } else {
+                wind_out_rate[edge.cells[1] as usize] -= q;
+            }
+            if q != 0.0 {
+                wind_edges.push((edge.cells[0], edge.cells[1], q));
+            }
+        }
         Ok(Self {
             land_frac: state.land_frac.clone(),
-            laplacian,
-            pattern,
+            system,
             ocean,
+            neumann,
             gyre,
             gyre_areal_flux,
-            wind_flux,
-            eddy_weight,
+            wind_edges,
+            wind_out_rate,
             profile,
         })
+    }
+
+    /// Implicit-step system of this shoreline.
+    pub(crate) fn system(&self) -> &EbmSystem {
+        &self.system
     }
 }
 
@@ -771,9 +1024,24 @@ pub fn run_year_with_olr_table(
     let olr0 = p.olr.a0_w_m2 - p.olr.b_w_m2_k * KELVIN;
     let b_linear = p.olr.b_w_m2_k;
     let (cl, ca, cm) = (p.c_land_j_m2_k, p.c_air_j_m2_k, p.c_slab_j_m2_k());
-    let mut cfg = SolverConfig::new("climate.ebm", PreconditionerKind::Jacobi);
-    cfg.rel_tol = 1e-12;
-    let solver = LinearSolver::new(cfg);
+    let nd = 3 * n;
+    // Work space reused by every sub-step.
+    let sys = ops.system();
+    let mut a = sys.template();
+    let (mut cap, mut src, mut rad, mut c0v) =
+        (vec![0.0; nd], vec![0.0; nd], vec![0.0; nd], vec![0.0; nd]);
+    let (mut x_old, mut rhs, mut x, mut ax) =
+        (vec![0.0; nd], vec![0.0; nd], vec![0.0; nd], vec![0.0; nd]);
+    let mut gcv = vec![0.0; n];
+    let mut x_prev_old = vec![0.0; nd];
+    let mut insol = vec![0.0; n];
+    let mut mg: Option<(Hierarchy, Pcg)> = None;
+    let mut walin_warm = NeumannWarmStart::default();
+    let mut atm = AtmosphereAdvection::new(mesh, p, ops, &state.land_frac, dt);
+    let mut slab_heat = vec![0.0; n];
+    let gyre_sweep = UpwindSweep::new(mesh, &ops.gyre_areal_flux, dt)?;
+    let mut sweep_ws = SweepScratch::new(n);
+    let lat_sc: Vec<(f64, f64)> = lat.iter().map(|l| l.sin_cos()).collect();
     for s in 0..steps {
         if s % p.steps_per_month == 0 && ops.ocean.count() > 0 {
             let loss: Vec<f64> = (0..n)
@@ -783,7 +1051,7 @@ pub fn run_year_with_olr_table(
                 })
                 .collect();
             let cover: Vec<f64> = state.sea_ice_m.iter().map(|h| p.ice_cover(*h)).collect();
-            moc = walin_overturning(
+            moc = walin_overturning_with(
                 mesh,
                 &ops.ocean,
                 &WalinInputs {
@@ -794,20 +1062,22 @@ pub fn run_year_with_olr_table(
                     t_deep_k: state.deep.temperature_k(),
                 },
                 &p.walin,
+                &ops.neumann,
+                &mut walin_warm,
             )?;
         }
         // Sources, capacities, couplings.
-        let mut cap = vec![0.0; 3 * n];
-        let mut src = vec![0.0; 3 * n];
-        let mut rad = vec![0.0; 3 * n];
-        let mut a = ops.pattern.clone();
-        let mut insol = vec![0.0; n];
-        let mut c0v = vec![0.0; 3 * n];
+        for v in [&mut cap, &mut src, &mut rad, &mut c0v] {
+            v.iter_mut().for_each(|e| *e = 0.0);
+        }
         let mut step_asr = 0.0;
+        // `calendar.insolation(s, lat)` with the trigonometry hoisted (bit-identical).
+        let flux_s = forcing.calendar.flux_w_m2[s];
+        let (sd, cd) = forcing.calendar.declination_rad[s].sin_cos();
         for c in 0..n {
             let f = state.land_frac[c];
             let ar = mesh.area_m2[c];
-            let q = forcing.calendar.insolation(s, lat[c]);
+            let q = daily_mean_insolation_sc(flux_s, lat_sc[c].0, lat_sc[c].1, sd, cd);
             insol[c] = q;
             let t_surf =
                 state.t_land_k[c] - p.lapse_rate_k_m * surface.land_elevation_m[c].max(0.0);
@@ -888,15 +1158,10 @@ pub fn run_year_with_olr_table(
             ice_area_sum += ar * (f * land_frozen + (1.0 - f) * ai);
             c0v[i3] = ar * f * c0_l;
             c0v[i3 + 1] = ar * (1.0 - f) * c0_o;
-            let gcoup = p.ocean_air_coupling(state.sea_ice_m[c]);
-            let ex = ar * p.land_sea_exchange_w_m2_k * f * (1.0 - f);
             if f > 0.0 {
                 cap[i3] = ar * f * cl;
                 rad[i3] = ar * f * b_l;
                 src[i3] = ar * f * (asr_l - c0_l);
-                a.add(i3, i3 as u32, cap[i3] / dt + rad[i3] + ex)?;
-            } else {
-                a.add(i3, i3 as u32, 1.0)?;
             }
             if f < 1.0 {
                 let s1 = 1.0 - f;
@@ -904,79 +1169,57 @@ pub fn run_year_with_olr_table(
                 rad[i3 + 1] = ar * s1 * b_o;
                 src[i3 + 1] = ar * s1 * (asr_o - c0_o);
                 cap[i3 + 2] = ar * s1 * cm;
-                let gc = ar * s1 * gcoup;
-                a.add(
-                    i3 + 1,
-                    i3 as u32 + 1,
-                    cap[i3 + 1] / dt + rad[i3 + 1] + ex + gc,
-                )?;
-                a.add(i3 + 2, i3 as u32 + 2, cap[i3 + 2] / dt + gc)?;
-                a.add(i3 + 1, i3 as u32 + 2, -gc)?;
-                a.add(i3 + 2, i3 as u32 + 1, -gc)?;
+                gcv[c] = ar * s1 * p.ocean_air_coupling(state.sea_ice_m[c]);
             } else {
-                a.add(i3 + 1, i3 as u32 + 1, 1.0)?;
-                a.add(i3 + 2, i3 as u32 + 2, 1.0)?;
-            }
-            if ex != 0.0 {
-                a.add(i3, i3 as u32 + 1, -ex)?;
-                a.add(i3 + 1, i3 as u32, -ex)?;
+                gcv[c] = 0.0;
             }
         }
-        // Diffusion P^T K P on the two air tiles.
-        let k = ops.laplacian.csr();
-        for i in 0..n {
-            let pi = [state.land_frac[i], 1.0 - state.land_frac[i]];
-            let (cols, vals) = k.row(i);
-            for (&j, &kij) in cols.iter().zip(vals) {
-                let j = j as usize;
-                let pj = [state.land_frac[j], 1.0 - state.land_frac[j]];
-                for ta in 0..2 {
-                    for tb in 0..2 {
-                        let w = pi[ta] * pj[tb];
-                        if w != 0.0 {
-                            a.add(3 * i + ta, (3 * j + tb) as u32, kij * w)?;
-                        }
-                    }
-                }
-            }
-        }
-        // Ocean eddy diffusion between wet slabs.
-        for (e, edge) in mesh.edges.iter().enumerate() {
-            let w = ops.eddy_weight[e];
-            if w == 0.0 {
-                continue;
-            }
-            let (ia, ib) = (
-                3 * edge.cells[0] as usize + 2,
-                3 * edge.cells[1] as usize + 2,
-            );
-            a.add(ia, ia as u32, w)?;
-            a.add(ib, ib as u32, w)?;
-            a.add(ia, ib as u32, -w)?;
-            a.add(ib, ia as u32, -w)?;
-        }
-        a.symmetrize_exact()?;
-        let spd = SpdMatrix::new(a, None)?;
-        let mut x_old = vec![0.0; 3 * n];
+        // Direct-fill assembly (symmetric by construction, see `EbmSystem::fill`).
+        sys.fill(&mut a, &cap, &rad, &gcv, dt)?;
         for c in 0..n {
             x_old[3 * c] = state.t_land_k[c];
             x_old[3 * c + 1] = state.t_ocean_air_k[c];
             x_old[3 * c + 2] = state.t_slab_k[c];
         }
-        let rhs: Vec<f64> = (0..3 * n)
-            .map(|i| {
-                if cap[i] > 0.0 {
-                    cap[i] / dt * x_old[i] + src[i]
-                } else {
-                    x_old[i]
-                }
-            })
-            .collect();
-        let (x, _rep) = solver.solve(&spd, &rhs, Some(&x_old))?;
+        for i in 0..nd {
+            rhs[i] = if cap[i] > 0.0 {
+                cap[i] / dt * x_old[i] + src[i]
+            } else {
+                x_old[i]
+            };
+        }
+        // The hierarchy of the year's first operator preconditions every sub-step (only the
+        // diagonal sea-ice and OLR-slope terms move); convergence is always checked against
+        // the current operator.
+        if mg.is_none() {
+            let h = sys.hierarchy(&a)?;
+            let pcg = Pcg::new(&h);
+            mg = Some((h, pcg));
+        }
+        let (h, pcg) = mg.as_mut().expect("hierarchy built above");
+        // Initial guess: the start state plus the previous sub-step's implicit increment
+        // (`x` still holds that solve); saves roughly a tenth of the iterations.
+        if s == 0 {
+            x.copy_from_slice(&x_old);
+        } else {
+            for i in 0..nd {
+                x[i] = x_old[i] + (x[i] - x_prev_old[i]);
+            }
+        }
+        x_prev_old.copy_from_slice(&x_old);
+        pcg.solve(
+            &a,
+            h,
+            &rhs,
+            &mut x,
+            EBM_REL_TOL,
+            EBM_MAX_ITERS,
+            "climate.ebm",
+        )?;
         // Flux-form finalize.
-        let ax = spd.apply(&x);
+        a.matvec(&x, &mut ax);
         let mut step_forcing = 0.0;
-        for i in 0..3 * n {
+        for i in 0..nd {
             if cap[i] > 0.0 {
                 let e_new = cap[i] * x_old[i] + dt * src[i] - dt * ax[i] + cap[i] * x[i];
                 step_forcing += dt * (src[i] - rad[i] * x[i]);
@@ -990,21 +1233,21 @@ pub fn run_year_with_olr_table(
         }
         forcing_j += step_forcing;
         asr_sum += step_asr;
-        olr_sum += (0..3 * n)
+        olr_sum += (0..nd)
             .filter(|i| cap[*i] > 0.0 && i % 3 != 2)
             .map(|i| rad[i] * x[i] + c0v[i])
             .sum::<f64>();
         // Explicit Rossby-scaled atmospheric heat advection (conservative sweep).
-        advect_atmosphere(mesh, p, ops, state, dt)?;
+        atm.apply(mesh, p, ops, state);
         // Gyre heat advection of the slab enthalpy.
         if ops.gyre.interior_vertices > 0 {
-            let mut amount: Vec<f64> = (0..n)
-                .map(|c| mesh.area_m2[c] * sea[c] * cm * state.t_slab_k[c])
-                .collect();
-            advect_slab_heat(mesh, &mut amount, &ops.gyre_areal_flux, dt)?;
+            for c in 0..n {
+                slab_heat[c] = mesh.area_m2[c] * sea[c] * cm * state.t_slab_k[c];
+            }
+            gyre_sweep.apply(&mut slab_heat, &mesh.area_m2, &mut sweep_ws)?;
             for c in 0..n {
                 if sea[c] > 0.0 {
-                    state.t_slab_k[c] = amount[c] / (mesh.area_m2[c] * sea[c] * cm);
+                    state.t_slab_k[c] = slab_heat[c] / (mesh.area_m2[c] * sea[c] * cm);
                 }
             }
         }
@@ -1086,61 +1329,77 @@ pub fn run_year_with_olr_table(
 
 /// Conservative upwind sweep of `beta_T c_a Q T_bar` (W) on the wind streamfunction fluxes;
 /// each cell's net heat change is split between its air tiles in proportion to their areas.
-fn advect_atmosphere(
-    mesh: &CubedSphere,
-    p: &EbmParams,
-    ops: &EbmOperators,
-    state: &mut EbmState,
-    dt: f64,
-) -> DeepTimeResult<()> {
-    let n = mesh.cell_count();
-    let ca = p.c_air_j_m2_k;
-    let mut out_rate = vec![0.0f64; n];
-    for (e, edge) in mesh.edges.iter().enumerate() {
-        let q = ops.wind_flux[e];
-        if q > 0.0 {
-            out_rate[edge.cells[0] as usize] += q;
-        } else {
-            out_rate[edge.cells[1] as usize] -= q;
-        }
-    }
-    let mut courant = 0.0f64;
-    for c in 0..n {
-        let f = state.land_frac[c];
-        let inv = f / p.c_land_j_m2_k + (1.0 - f) / ca;
-        courant = courant.max(dt * ca * out_rate[c] * inv / mesh.area_m2[c]);
-    }
-    if courant == 0.0 {
-        return Ok(());
-    }
-    let k = substeps_for(courant);
-    let h = dt / k as f64;
-    for _ in 0..k {
-        let tb = state.cell_mean_air();
-        let mut delta = vec![0.0; n];
-        for (e, edge) in mesh.edges.iter().enumerate() {
-            let q = ops.wind_flux[e];
-            if q == 0.0 {
-                continue;
-            }
-            let (a, b) = (edge.cells[0] as usize, edge.cells[1] as usize);
-            let up = if q > 0.0 { tb[a] } else { tb[b] };
-            let fl = h * ca * q * up;
-            delta[a] -= fl;
-            delta[b] += fl;
-        }
+/// The CFL sub-step count depends only on the shoreline, the winds and `dt`, so it is fixed
+/// once per year together with the work vectors.
+struct AtmosphereAdvection {
+    substeps: usize,
+    h: f64,
+    tb: Vec<f64>,
+    delta: Vec<f64>,
+}
+
+impl AtmosphereAdvection {
+    fn new(mesh: &CubedSphere, p: &EbmParams, ops: &EbmOperators, land: &[f64], dt: f64) -> Self {
+        let n = mesh.cell_count();
+        let ca = p.c_air_j_m2_k;
+        let mut courant = 0.0f64;
         for c in 0..n {
-            let f = state.land_frac[c];
-            let ar = mesh.area_m2[c];
-            if f > 0.0 {
-                state.t_land_k[c] += f * delta[c] / (ar * f * p.c_land_j_m2_k);
+            let f = land[c];
+            let inv = f / p.c_land_j_m2_k + (1.0 - f) / ca;
+            courant = courant.max(dt * ca * ops.wind_out_rate[c] * inv / mesh.area_m2[c]);
+        }
+        let substeps = if courant == 0.0 {
+            0
+        } else {
+            substeps_for(courant)
+        };
+        Self {
+            substeps,
+            h: if substeps > 0 {
+                dt / substeps as f64
+            } else {
+                0.0
+            },
+            tb: vec![0.0; n],
+            delta: vec![0.0; n],
+        }
+    }
+
+    fn apply(
+        &mut self,
+        mesh: &CubedSphere,
+        p: &EbmParams,
+        ops: &EbmOperators,
+        state: &mut EbmState,
+    ) {
+        let n = mesh.cell_count();
+        let ca = p.c_air_j_m2_k;
+        let h = self.h;
+        for _ in 0..self.substeps {
+            for c in 0..n {
+                let f = state.land_frac[c];
+                self.tb[c] = f * state.t_land_k[c] + (1.0 - f) * state.t_ocean_air_k[c];
             }
-            if f < 1.0 {
-                state.t_ocean_air_k[c] += (1.0 - f) * delta[c] / (ar * (1.0 - f) * ca);
+            self.delta.iter_mut().for_each(|d| *d = 0.0);
+            for &(a, b, q) in &ops.wind_edges {
+                let (a, b) = (a as usize, b as usize);
+                let up = if q > 0.0 { self.tb[a] } else { self.tb[b] };
+                let fl = h * ca * q * up;
+                self.delta[a] -= fl;
+                self.delta[b] += fl;
+            }
+            for c in 0..n {
+                let f = state.land_frac[c];
+                let ar = mesh.area_m2[c];
+                if f > 0.0 {
+                    state.t_land_k[c] += f * self.delta[c] / (ar * f * p.c_land_j_m2_k);
+                }
+                if f < 1.0 {
+                    state.t_ocean_air_k[c] += (1.0 - f) * self.delta[c] / (ar * (1.0 - f) * ca);
+                }
             }
         }
     }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -1175,9 +1434,9 @@ impl MonthAccumulator {
     }
 
     fn add(&mut self, st: &EbmState, p: &EbmParams, insol: &[f64]) {
-        let tb = st.cell_mean_air();
-        for c in 0..tb.len() {
-            self.sums[0][c] += tb[c];
+        for c in 0..st.land_frac.len() {
+            let f = st.land_frac[c];
+            self.sums[0][c] += f * st.t_land_k[c] + (1.0 - f) * st.t_ocean_air_k[c];
             self.sums[1][c] += st.t_land_k[c];
             self.sums[2][c] += st.t_slab_k[c];
             self.sums[3][c] += p.ice_cover(st.sea_ice_m[c]);

@@ -35,6 +35,7 @@ pub mod carbon;
 pub mod circulation;
 pub mod ebm;
 pub mod koppen;
+mod multigrid;
 pub mod ocean;
 pub mod olr;
 pub mod orbit;

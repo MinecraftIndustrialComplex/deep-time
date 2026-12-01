@@ -19,15 +19,17 @@
 //! **Overturning.** Sinking `Phi_i = eta_s max(0, Q_loss) A_wet / (rho c dT)`, bounded by
 //! `w_max A_wet` (Walin 1982), is compensated by upwelling *inside the same connected wet
 //! basin* (never across a dry divide; a global-only balance leaves each basin's Neumann
-//! problem incompatible). The surface limb is the per-basin Neumann potential flow of the
-//! kernel (`solve_basin_neumann`, one gauge per basin), and heat moves upwind with the deep
-//! reservoir receiving exactly what sinks and paying exactly what upwells.
+//! problem incompatible). The surface limb is the per-basin Neumann potential flow (the
+//! kernel `solve_basin_neumann` problem, one gauge per basin), solved by `BasinNeumann` with
+//! its operator and multigrid hierarchy built once per shoreline, and heat moves upwind with
+//! the deep reservoir receiving exactly what sinks and paying exactly what upwells.
 
+use crate::multigrid::{DofMap, Hierarchy, Pcg};
 use crate::{CP_SEAWATER, PlanetClimate, RHO_SEAWATER, check_field};
 use deeptime_kernel::mesh::{CubedSphere, cross3, dot3, lat_lon, norm3, scale3, sub3};
 use deeptime_kernel::solver::{
-    NO_BASIN, PreconditionerKind, SolverConfig, WetBasins, advect_diffuse_step,
-    connected_wet_basins, solve_basin_neumann,
+    CsrMatrix, NO_BASIN, SpdMatrix, WetBasins, cell_net_outflow, connected_wet_basins,
+    edge_metric_weights,
 };
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 use std::collections::VecDeque;
@@ -200,9 +202,25 @@ pub fn stommel_gyres(
     let beta45 = 2.0 * planet.omega_rad_s * std::f64::consts::FRAC_PI_4.cos() / r;
     let drag = params.drag_factor * beta45 * dx;
     let fcell: Vec<f64> = mesh.pos.iter().map(|p| planet.coriolis(*p)).collect();
-    // Operator rows (negated Stommel balance so the diagonal is positive).
-    let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
+    // Operator rows (negated Stommel balance so the diagonal is positive). Off-diagonal entries
+    // keep edge order within each row, so `apply` sums in the same order as a row-list build.
     let mut diag = vec![0.0; n];
+    let mut row_len = vec![0usize; n];
+    for e in &mesh.edges {
+        let (d0, d1) = (dof[e.verts[0] as usize], dof[e.verts[1] as usize]);
+        if d0 != u32::MAX && d1 != u32::MAX {
+            row_len[d0 as usize] += 1;
+            row_len[d1 as usize] += 1;
+        }
+    }
+    let mut row_ptr = Vec::with_capacity(n + 1);
+    row_ptr.push(0usize);
+    for len in &row_len {
+        row_ptr.push(row_ptr[row_ptr.len() - 1] + len);
+    }
+    let mut next = row_ptr[..n].to_vec();
+    let mut col_idx = vec![0u32; row_ptr[n]];
+    let mut vals = vec![0.0; row_ptr[n]];
     for e in &mesh.edges {
         let (v0, v1) = (e.verts[0] as usize, e.verts[1] as usize);
         let w = drag * e.center_dist_m / e.length_m;
@@ -217,8 +235,12 @@ pub fn stommel_gyres(
         }
         if d0 != u32::MAX && d1 != u32::MAX {
             // -[R_s (chi_w - chi_v)] - J_v with J_v1 = -q chi_v0 / 2, J_v0 = +q chi_v1 / 2.
-            rows[d1 as usize].push((d0, -w + 0.5 * q));
-            rows[d0 as usize].push((d1, -w - 0.5 * q));
+            for (row, col, v) in [(d1, d0, -w + 0.5 * q), (d0, d1, -w - 0.5 * q)] {
+                let k = next[row as usize];
+                col_idx[k] = col;
+                vals[k] = v;
+                next[row as usize] += 1;
+            }
         }
     }
     // Right-hand side: -int curl(tau) / rho_0 over the dual cell (Stokes circulation).
@@ -242,7 +264,12 @@ pub fn stommel_gyres(
         }
         rhs[k] = -circ / params.rho_0;
     }
-    let op = SparseOp { diag, rows };
+    let op = SparseOp {
+        diag,
+        row_ptr,
+        col_idx,
+        vals,
+    };
     let (chi, iterations, rel_residual) = bicgstab(
         &op,
         &rhs,
@@ -265,18 +292,22 @@ pub fn stommel_gyres(
     })
 }
 
-/// Row-wise nonsymmetric sparse operator (diagonal plus off-diagonal entries).
+/// Nonsymmetric sparse operator: a diagonal plus flat CSR off-diagonal entries
+/// (`row_ptr`, `col_idx`, `vals`), kept contiguous for cache locality in [`bicgstab`].
 pub(crate) struct SparseOp {
     pub diag: Vec<f64>,
-    pub rows: Vec<Vec<(u32, f64)>>,
+    pub row_ptr: Vec<usize>,
+    pub col_idx: Vec<u32>,
+    pub vals: Vec<f64>,
 }
 
 impl SparseOp {
     fn apply(&self, x: &[f64], y: &mut [f64]) {
         for i in 0..self.diag.len() {
             let mut s = self.diag[i] * x[i];
-            for &(j, a) in &self.rows[i] {
-                s += a * x[j as usize];
+            let (a, b) = (self.row_ptr[i], self.row_ptr[i + 1]);
+            for (&j, &v) in self.col_idx[a..b].iter().zip(&self.vals[a..b]) {
+                s += v * x[j as usize];
             }
             y[i] = s;
         }
@@ -464,6 +495,27 @@ pub fn walin_overturning(
     inputs: &WalinInputs<'_>,
     params: &WalinParams,
 ) -> DeepTimeResult<OverturningField> {
+    let neumann = BasinNeumann::new(mesh, ocean)?;
+    walin_overturning_with(
+        mesh,
+        ocean,
+        inputs,
+        params,
+        &neumann,
+        &mut NeumannWarmStart::default(),
+    )
+}
+
+/// [`walin_overturning`] with a prebuilt surface-limb solver for `ocean` and a warm start that
+/// carries the previous potential between calls (the EBM keeps both for a whole year).
+pub(crate) fn walin_overturning_with(
+    mesh: &CubedSphere,
+    ocean: &OceanBasins,
+    inputs: &WalinInputs<'_>,
+    params: &WalinParams,
+    neumann: &BasinNeumann,
+    warm: &mut NeumannWarmStart,
+) -> DeepTimeResult<OverturningField> {
     let n = mesh.cell_count();
     check_field("heat_loss_w_m2", inputs.heat_loss_w_m2, n)?;
     check_field("ice_cover", inputs.ice_cover, n)?;
@@ -505,17 +557,207 @@ pub fn walin_overturning(
     if source.iter().all(|&s| s == 0.0) {
         return Ok(out);
     }
-    let conductance: Vec<f64> = ocean
-        .wet
-        .iter()
-        .map(|&w| if w { 1.0 } else { 0.0 })
-        .collect();
-    let mut cfg = SolverConfig::new("climate.ocean.overturning", PreconditionerKind::Jacobi);
-    cfg.rel_tol = 1e-12;
-    cfg.max_iters = 20_000;
-    let sol = solve_basin_neumann(mesh, &ocean.basins, &source, &conductance, &cfg)?;
-    out.edge_flux_m3_s = sol.edge_flux;
+    out.edge_flux_m3_s = neumann.solve(mesh, ocean, &source, warm)?;
     Ok(out)
+}
+
+/// Relative tolerance of the surface-limb potential solve.
+const NEUMANN_REL_TOL: f64 = 1e-12;
+/// Iteration budget of the surface-limb potential solve (exceeding it is an explicit error).
+const NEUMANN_MAX_ITERS: usize = 20_000;
+
+/// Per-basin Neumann solver `sum_out w (phi_c - phi_o) = source_c` of the overturning surface
+/// limb for one wet mask (unit conductance on wet-wet edges, the first member of each basin as
+/// its gauge). It solves the same problem with the same checks as the kernel
+/// `solve_basin_neumann`, but the operator and its multigrid hierarchy are built once per
+/// shoreline instead of on every monthly call, and each solve may start from the previous
+/// potential.
+#[derive(Clone, Debug)]
+pub(crate) struct BasinNeumann {
+    cell_of_dof: Vec<u32>,
+    edge_w: Vec<f64>,
+    /// Operator and hierarchy; `None` when no basin has more than its gauge cell.
+    system: Option<(CsrMatrix, Hierarchy)>,
+}
+
+/// Warm start of [`BasinNeumann::solve`]: the last potential per dof and the PCG work space.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NeumannWarmStart {
+    phi: Vec<f64>,
+    pcg: Option<Pcg>,
+}
+
+impl BasinNeumann {
+    pub(crate) fn new(mesh: &CubedSphere, ocean: &OceanBasins) -> DeepTimeResult<Self> {
+        let n = mesh.cell_count();
+        if ocean.wet.len() != n || ocean.basins.basin_of.len() != n {
+            return Err(DeepTimeError::invalid_config(
+                "basin Neumann: wet mask does not match the mesh",
+            ));
+        }
+        let conductance: Vec<f64> = ocean
+            .wet
+            .iter()
+            .map(|&w| if w { 1.0 } else { 0.0 })
+            .collect();
+        let edge_w = edge_metric_weights(mesh, &conductance)?;
+        let basins = &ocean.basins;
+        let mut dof_of = vec![u32::MAX; n];
+        let mut cell_of_dof = Vec::new();
+        for members in &basins.cells {
+            for &c in &members[1..] {
+                dof_of[c as usize] = cell_of_dof.len() as u32;
+                cell_of_dof.push(c);
+            }
+        }
+        let ndof = cell_of_dof.len();
+        if ndof == 0 {
+            return Ok(Self {
+                cell_of_dof,
+                edge_w,
+                system: None,
+            });
+        }
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); ndof];
+        for (d, &c) in cell_of_dof.iter().enumerate() {
+            rows[d].push(d as u32);
+            for &e in &mesh.cell_edges[c as usize] {
+                for &o in &mesh.edges[e as usize].cells {
+                    let od = dof_of[o as usize];
+                    if o != c && od != u32::MAX {
+                        rows[d].push(od);
+                    }
+                }
+            }
+        }
+        let mut a = CsrMatrix::from_pattern(ndof, ndof, rows);
+        for (e, edge) in mesh.edges.iter().enumerate() {
+            let (ca, cb) = (edge.cells[0] as usize, edge.cells[1] as usize);
+            if basins.basin_of[ca] == NO_BASIN || basins.basin_of[cb] == NO_BASIN {
+                continue;
+            }
+            let (da, db) = (dof_of[ca], dof_of[cb]);
+            if da != u32::MAX {
+                a.add(da as usize, da, edge_w[e])?;
+            }
+            if db != u32::MAX {
+                a.add(db as usize, db, edge_w[e])?;
+            }
+            if da != u32::MAX && db != u32::MAX {
+                a.add(da as usize, db, -edge_w[e])?;
+                a.add(db as usize, da, -edge_w[e])?;
+            }
+        }
+        // Validated once per shoreline (finite, exactly symmetric, non-negative diagonal).
+        let a = SpdMatrix::new(a, None)?.csr().clone();
+        let map = DofMap {
+            face_res: mesh.face_res(),
+            comps: 1,
+            cell: cell_of_dof.clone(),
+            comp: vec![0; ndof],
+        };
+        let mg = Hierarchy::build(&a, None, &map, "climate.ocean.overturning")?;
+        Ok(Self {
+            cell_of_dof,
+            edge_w,
+            system: Some((a, mg)),
+        })
+    }
+
+    /// Solves for the oriented surface-limb edge fluxes of `source` (m^3/s per cell). Every
+    /// basin must satisfy `|sum source| <= 1e-12 sum |source|` and every dry cell must have zero
+    /// source (explicit `ConservationViolation` otherwise); the flux divergence must reproduce
+    /// the source to `1e-6` of its largest magnitude.
+    pub(crate) fn solve(
+        &self,
+        mesh: &CubedSphere,
+        ocean: &OceanBasins,
+        source_m3_s: &[f64],
+        warm: &mut NeumannWarmStart,
+    ) -> DeepTimeResult<Vec<f64>> {
+        const STAGE: &str = "climate.ocean.overturning";
+        let n = mesh.cell_count();
+        check_field("source_m3_s", source_m3_s, n)?;
+        let basins = &ocean.basins;
+        for (c, &b) in basins.basin_of.iter().enumerate() {
+            if b == NO_BASIN && source_m3_s[c] != 0.0 {
+                return Err(DeepTimeError::conservation_violation(
+                    STAGE,
+                    0,
+                    format!("non-zero source {} at dry cell {c}", source_m3_s[c]),
+                ));
+            }
+        }
+        for (b, members) in basins.cells.iter().enumerate() {
+            let total: f64 = members.iter().map(|&c| source_m3_s[c as usize]).sum();
+            let scale: f64 = members.iter().map(|&c| source_m3_s[c as usize].abs()).sum();
+            if total.abs() > 1e-12 * scale {
+                return Err(DeepTimeError::conservation_violation(
+                    STAGE,
+                    0,
+                    format!(
+                        "basin {b} ({} cells) has incompatible net source {total:e} m^3/s \
+                         (|sources| = {scale:e}); a Neumann problem needs zero net source per \
+                         basin",
+                        members.len()
+                    ),
+                ));
+            }
+        }
+        let mut potential = vec![0.0; n];
+        if let Some((a, mg)) = &self.system {
+            let ndof = self.cell_of_dof.len();
+            let rhs: Vec<f64> = self
+                .cell_of_dof
+                .iter()
+                .map(|&c| source_m3_s[c as usize])
+                .collect();
+            if warm.phi.len() != ndof {
+                warm.phi = vec![0.0; ndof];
+            }
+            let pcg = match &mut warm.pcg {
+                Some(p) => p,
+                None => warm.pcg.insert(Pcg::new(mg)),
+            };
+            pcg.solve(
+                a,
+                mg,
+                &rhs,
+                &mut warm.phi,
+                NEUMANN_REL_TOL,
+                NEUMANN_MAX_ITERS,
+                STAGE,
+            )?;
+            for (d, &c) in self.cell_of_dof.iter().enumerate() {
+                potential[c as usize] = warm.phi[d];
+            }
+        }
+        let mut edge_flux = vec![0.0; mesh.edges.len()];
+        for (e, edge) in mesh.edges.iter().enumerate() {
+            let (ca, cb) = (edge.cells[0] as usize, edge.cells[1] as usize);
+            if basins.basin_of[ca] != NO_BASIN && basins.basin_of[cb] != NO_BASIN {
+                edge_flux[e] = self.edge_w[e] * (potential[ca] - potential[cb]);
+            }
+        }
+        let net = cell_net_outflow(mesh, &edge_flux)?;
+        let smax = source_m3_s.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let max_rel_residual = if smax > 0.0 {
+            net.iter()
+                .zip(source_m3_s)
+                .map(|(a, b)| (a - b).abs() / smax)
+                .fold(0.0, f64::max)
+        } else {
+            0.0
+        };
+        if max_rel_residual > 1e-6 {
+            return Err(DeepTimeError::conservation_violation(
+                STAGE,
+                0,
+                format!("Neumann flux residual {max_rel_residual:e} exceeds 1e-6"),
+            ));
+        }
+        Ok(edge_flux)
+    }
 }
 
 /// Number of explicit sub-steps that keeps `courant <= 0.9` (stability bound of the upwind
@@ -607,28 +849,133 @@ pub fn advect_slab_heat(
     areal_flux_m2_s: &[f64],
     dt_s: f64,
 ) -> DeepTimeResult<usize> {
-    let n = mesh.cell_count();
-    let mut out_rate = vec![0.0f64; n];
-    for (e, edge) in mesh.edges.iter().enumerate() {
-        let q = areal_flux_m2_s[e];
-        if q > 0.0 {
-            out_rate[edge.cells[0] as usize] += q;
-        } else {
-            out_rate[edge.cells[1] as usize] -= q;
+    let sweep = UpwindSweep::new(mesh, areal_flux_m2_s, dt_s)?;
+    sweep.apply(
+        amount_j,
+        &mesh.area_m2,
+        &mut SweepScratch::new(mesh.cell_count()),
+    )?;
+    Ok(sweep.substeps)
+}
+
+/// Plan of the conservative upwind sweep of a fixed edge-flux field (m^2/s) over a fixed
+/// interval: the edges that carry flux (in mesh edge order) and the CFL sub-step count, built
+/// once so that repeated intervals (every EBM sub-step) only run the sweep itself. Each sweep
+/// moves `h q rho_upwind` per edge with `rho = amount / area`, exactly the kernel
+/// `advect_diffuse_step` update without diffusion (same order of additions per cell).
+#[derive(Clone, Debug)]
+pub(crate) struct UpwindSweep {
+    /// `(from cell, to cell, flux)` of every edge with nonzero flux.
+    edges: Vec<(u32, u32, f64)>,
+    pub substeps: usize,
+    h: f64,
+}
+
+/// Work vectors of [`UpwindSweep::apply`].
+#[derive(Clone, Debug)]
+pub(crate) struct SweepScratch {
+    density: Vec<f64>,
+    delta: Vec<f64>,
+}
+
+impl SweepScratch {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            density: vec![0.0; n],
+            delta: vec![0.0; n],
         }
     }
-    let courant = (0..n)
-        .map(|c| dt_s * out_rate[c] / mesh.area_m2[c])
-        .fold(0.0f64, f64::max);
-    if courant == 0.0 {
-        return Ok(0);
+}
+
+impl UpwindSweep {
+    pub(crate) fn new(mesh: &CubedSphere, flux_m2_s: &[f64], dt_s: f64) -> DeepTimeResult<Self> {
+        let n = mesh.cell_count();
+        if flux_m2_s.len() != mesh.edges.len() {
+            return Err(DeepTimeError::invalid_config(format!(
+                "upwind sweep: {} fluxes for {} edges",
+                flux_m2_s.len(),
+                mesh.edges.len()
+            )));
+        }
+        if !(dt_s.is_finite() && dt_s >= 0.0) {
+            return Err(DeepTimeError::invalid_config(format!(
+                "transport dt must be finite >= 0, got {dt_s}"
+            )));
+        }
+        if let Some(i) = flux_m2_s.iter().position(|v| !v.is_finite()) {
+            return Err(DeepTimeError::invalid_config(format!(
+                "non-finite edge flux at edge {i}"
+            )));
+        }
+        let mut out_rate = vec![0.0f64; n];
+        let mut edges = Vec::new();
+        for (e, edge) in mesh.edges.iter().enumerate() {
+            let q = flux_m2_s[e];
+            if q > 0.0 {
+                out_rate[edge.cells[0] as usize] += q;
+            } else {
+                out_rate[edge.cells[1] as usize] -= q;
+            }
+            if q != 0.0 {
+                edges.push((edge.cells[0], edge.cells[1], q));
+            }
+        }
+        let courant = (0..n)
+            .map(|c| dt_s * out_rate[c] / mesh.area_m2[c])
+            .fold(0.0f64, f64::max);
+        let substeps = if courant == 0.0 {
+            0
+        } else {
+            substeps_for(courant)
+        };
+        Ok(Self {
+            edges,
+            substeps,
+            h: if substeps > 0 {
+                dt_s / substeps as f64
+            } else {
+                0.0
+            },
+        })
     }
-    let k = substeps_for(courant);
-    let zero = vec![0.0; n];
-    for _ in 0..k {
-        advect_diffuse_step(mesh, amount_j, areal_flux_m2_s, &zero, dt_s / k as f64)?;
+
+    /// Runs the planned sub-steps on `amount` (per cell); a non-finite result is an explicit
+    /// `NumericalDivergence`.
+    pub(crate) fn apply(
+        &self,
+        amount: &mut [f64],
+        area_m2: &[f64],
+        ws: &mut SweepScratch,
+    ) -> DeepTimeResult<()> {
+        for _ in 0..self.substeps {
+            for (d, (m, a)) in ws.density.iter_mut().zip(amount.iter().zip(area_m2)) {
+                *d = m / a;
+            }
+            ws.delta.iter_mut().for_each(|d| *d = 0.0);
+            for &(a, b, q) in &self.edges {
+                let (a, b) = (a as usize, b as usize);
+                let upwind = if q > 0.0 {
+                    ws.density[a]
+                } else {
+                    ws.density[b]
+                };
+                let f = self.h * (q * upwind);
+                ws.delta[a] -= f;
+                ws.delta[b] += f;
+            }
+            for (m, d) in amount.iter_mut().zip(&ws.delta) {
+                *m += d;
+            }
+        }
+        if self.substeps > 0 && !amount.iter().sum::<f64>().is_finite() {
+            return Err(DeepTimeError::numerical_divergence(
+                "transport.sweep",
+                0,
+                "tracer amount became non-finite",
+            ));
+        }
+        Ok(())
     }
-    Ok(k)
 }
 
 /// Net volume transport (m^3/s) from the cells flagged `from` to all other cells.

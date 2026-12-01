@@ -193,6 +193,13 @@ pub fn mean_anomaly_at_vernal_equinox(el: &OrbitalElements) -> f64 {
 pub fn daily_mean_insolation(s_wm2: f64, lat: f64, decl: f64) -> f64 {
     let (sl, cl) = lat.sin_cos();
     let (sd, cd) = decl.sin_cos();
+    daily_mean_insolation_sc(s_wm2, sl, cl, sd, cd)
+}
+
+/// [`daily_mean_insolation`] from precomputed `(sin, cos)` of latitude and declination
+/// (bit-identical; lets the EBM hoist the trigonometry out of its per-cell sub-step loop).
+#[inline]
+pub(crate) fn daily_mean_insolation_sc(s_wm2: f64, sl: f64, cl: f64, sd: f64, cd: f64) -> f64 {
     let ss = sl * sd;
     let cc = cl * cd;
     let h0 = if cc.abs() < 1e-12 {
