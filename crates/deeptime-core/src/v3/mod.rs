@@ -16,10 +16,12 @@
 //! Bit-exact determinism across executor thread counts and across interrupt/resume (D-07).
 
 pub mod context;
+pub mod deformation;
 pub mod engine;
 pub mod export;
 pub mod features;
 pub mod geo;
+pub mod metamorphic;
 pub mod presets;
 pub mod scorecard;
 pub mod state;

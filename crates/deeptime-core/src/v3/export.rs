@@ -5,7 +5,9 @@
 //! `SO(3)` ocean-aligned orientation, and the live-dynamics baseline.
 
 use super::context::EngineContext;
+use super::deformation::deformation_planes;
 use super::geo::{FIELD_CARRIER_AGE, carrier_age_s, thicknesses};
+use super::metamorphic::metamorphic_product;
 use super::presets::CrustScheme;
 use super::state::{CoupledState, boundary_code};
 use deeptime_kernel::column::ColumnInput;
@@ -59,6 +61,19 @@ pub const FIELD_BOUNDARY: FieldId = FieldId(105);
 pub const FIELD_SPEED: FieldId = FieldId(106);
 pub const FIELD_EVAPORITE: FieldId = FieldId(107);
 pub const FIELD_ICE_SHELL: FieldId = FieldId(108);
+/// Persistent plate label of every cell (`tectonics.plate_id`).
+pub const FIELD_PLATE_ID: FieldId = FieldId(109);
+/// Mantle-frame sheet velocity, local east and north components (m/s).
+pub const FIELD_VELOCITY_EAST: FieldId = FieldId(110);
+pub const FIELD_VELOCITY_NORTH: FieldId = FieldId(111);
+/// Drainage graph: index of the cell each land cell drains into, `-1` for ocean cells and
+/// closed-basin sinks (`hydrology.downstream_cell`, F64 so every index is exact).
+pub const FIELD_DOWNSTREAM: FieldId = FieldId(112);
+/// Structural history per cell: summed finite fold amplitude (m), summed vertical fault throw
+/// (m) and the number of deformation events (folds, faults, tilts, diapirs).
+pub const FIELD_FOLD_AMPLITUDE: FieldId = FieldId(113);
+pub const FIELD_FAULT_THROW: FieldId = FieldId(114);
+pub const FIELD_DEFORMATION_EVENTS: FieldId = FieldId(115);
 
 /// Hydrology- and structure-born wonder anchors (core V3 namespace `0x0003_xxxx`).
 pub const KIND_CANYON: AnchoredKindId = AnchoredKindId(0x0003_0001);
@@ -111,6 +126,43 @@ pub fn koppen_from_code(code: u16) -> DeepTimeResult<KoppenClass> {
 
 fn f32s(v: impl IntoIterator<Item = f64>) -> FieldBuffer {
     FieldBuffer::F32(v.into_iter().map(|x| x as f32).collect())
+}
+
+/// Drainage graph of the routing that produced the published discharge: the finisher's last
+/// routing in the recent-finisher era, otherwise the deep-time hydrology stage's. Each land
+/// cell holds the cell it drains into; ocean cells, closed-basin terminals and cells that
+/// drain into themselves hold `-1`. Before any routing every cell is `-1`.
+pub fn downstream_cells(st: &CoupledState, n: usize) -> DeepTimeResult<Vec<f64>> {
+    let finisher = st
+        .finisher
+        .as_ref()
+        .filter(|_| st.finisher_step > 0)
+        .and_then(|f| f.last_drainage.as_ref())
+        .map(|d| d.receiver.as_slice());
+    let Some(receiver) = finisher.or(st.hydro.previous_receiver.as_deref()) else {
+        return Ok(vec![-1.0; n]);
+    };
+    if receiver.len() != n {
+        return Err(DeepTimeError::invalid_config(format!(
+            "drainage graph has {} receivers for {n} cells",
+            receiver.len()
+        )));
+    }
+    receiver
+        .iter()
+        .enumerate()
+        .map(|(c, &r)| {
+            if r == deeptime_physics::hydrology::NO_CELL || r as usize == c {
+                Ok(-1.0)
+            } else if (r as usize) < n {
+                Ok(f64::from(r))
+            } else {
+                Err(DeepTimeError::invalid_config(format!(
+                    "cell {c} drains into cell {r} of {n}"
+                )))
+            }
+        })
+        .collect()
 }
 
 /// Per-cell evidence and classification of structural provinces.
@@ -216,7 +268,7 @@ fn column_strata(
         let s = evals[start].as_ref().expect("run start is a sample");
         let depth = (start as f64 + 0.5 * len as f64) * dz;
         let thickness = len as f64 * dz;
-        let attained_pt = if ctx.protoliths.contains_key(&s.material) && depth < lab {
+        let (attained_pt, material) = if ctx.protoliths.contains_key(&s.material) && depth < lab {
             let hist = s.metamorphism(
                 &[BurialStep {
                     time_s: t.max(s.formation_time_s),
@@ -225,15 +277,20 @@ fn column_strata(
                 }],
                 table,
             )?;
-            hist.peak_temperature().map(|o| {
-                (
-                    o.assemblage.attained_pt.pressure_pa as f32,
-                    o.assemblage.attained_pt.temperature_k as f32,
-                )
-            })
+            match hist.peak_temperature() {
+                Some(o) => (
+                    Some((
+                        o.assemblage.attained_pt.pressure_pa as f32,
+                        o.assemblage.attained_pt.temperature_k as f32,
+                    )),
+                    metamorphic_product(&ctx.materials, s.material, o.assemblage.rock)?,
+                ),
+                None => (None, s.material),
+            }
         } else {
-            None
+            (None, s.material)
         };
+        // Maturity follows the depositional (protolith) family.
         let family = &ctx.materials.get(s.material)?.family;
         let age = t - s.formation_time_s;
         let maturity = if family.contains("sedimentary") && age > 0.0 {
@@ -244,7 +301,7 @@ fn column_strata(
         };
         units.push(StrataUnit {
             formation_id: s.formation,
-            material_id: s.material,
+            material_id: material,
             deposited_thickness_m: thickness as f32,
             remaining_thickness_m: thickness as f32,
             birth_time_s: s.formation_time_s,
@@ -308,6 +365,14 @@ pub fn build_read_model<E: Executor>(
             CrustScheme::SilicatePenrose => 0.0,
         })
         .collect();
+    if tect.plates.plate_of_cell.len() != n {
+        return Err(DeepTimeError::invalid_config(format!(
+            "tectonic state carries plate labels for {} of {n} cells (a checkpoint written \
+             before plate identity resumes only from a deep-time epoch)",
+            tect.plates.plate_of_cell.len()
+        )));
+    }
+    let deformation = deformation_planes(ctx, st)?;
     let mut planes: Vec<(FieldId, FieldBuffer)> = vec![
         (FIELD_CARRIER_AREA, FieldBuffer::F64(car.area_m2.clone())),
         (
@@ -378,6 +443,28 @@ pub fn build_read_model<E: Executor>(
         ),
         (FIELD_EVAPORITE, f32s(st.hydro.evaporite_m.iter().copied())),
         (FIELD_ICE_SHELL, f32s(ice_shell)),
+        (
+            FIELD_PLATE_ID,
+            FieldBuffer::U16(tect.plates.plate_of_cell.clone()),
+        ),
+        (FIELD_VELOCITY_EAST, f32s(tect.v.iter().step_by(2).copied())),
+        (
+            FIELD_VELOCITY_NORTH,
+            f32s(tect.v.iter().skip(1).step_by(2).copied()),
+        ),
+        (FIELD_DOWNSTREAM, FieldBuffer::F64(downstream_cells(st, n)?)),
+        (
+            FIELD_FOLD_AMPLITUDE,
+            f32s(deformation.iter().map(|d| d.fold_amplitude_m)),
+        ),
+        (
+            FIELD_FAULT_THROW,
+            f32s(deformation.iter().map(|d| d.fault_throw_m)),
+        ),
+        (
+            FIELD_DEFORMATION_EVENTS,
+            f32s(deformation.iter().map(|d| f64::from(d.events))),
+        ),
     ];
     if let Some(ext) = &ctx.params.extension {
         planes.push((ext.field_id, f32s(s.extension_values.iter().copied())));
@@ -440,7 +527,23 @@ pub fn build_read_model<E: Executor>(
             }
         }
     }
+    let carrier_index: BTreeMap<StableId, usize> = car
+        .stable_id
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i))
+        .collect();
     for d in &st.deposits {
+        // Depth bounds follow the host column to the snapshot time.
+        let mut d = d.clone();
+        if let Some(&c) = carrier_index.get(&d.header.host_carrier_id)
+            && car.strata[c]
+                .units
+                .iter()
+                .any(|u| u.formation_id == d.deposit.lens.host_formation_id)
+        {
+            d.refresh_depth(&car.strata[c], st.sim_time_s)?;
+        }
         let rec = d.to_anchored_record()?;
         anchored_headers.push(rec.header.clone());
         match rec.payload {

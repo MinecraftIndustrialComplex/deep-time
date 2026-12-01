@@ -4,7 +4,7 @@ use super::*;
 use deeptime_kernel::column::{ColumnInput, ColumnModel, ColumnParams};
 use deeptime_kernel::mesh::{CubedSphere, lat_lon};
 use deeptime_model::PlanetSpec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 const MYR: f64 = SECONDS_PER_MYR;
@@ -1597,5 +1597,143 @@ fn mature_subduction_system_sustains_trenchward_plate_motion() {
     assert!(
         (last - speeds[speeds.len() - 2]).abs() < 0.05 * last,
         "plate P speed settles: {speeds:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plate identity.
+// ---------------------------------------------------------------------------------------------
+
+/// The partition of a two-plate Euler fixture recovers both plates, their prescribed Euler
+/// vectors and the fixture's plate of almost every cell; boundary cells join the plate whose
+/// rotation predicts their velocity.
+#[test]
+fn plate_partition_recovers_the_rigid_plates_of_a_kinematic_fixture() {
+    let rate = 5.0 * CM_YR;
+    let fx = KinematicFixture::divergent_convergent(8, R_EARTH, rate, 35_000.0, 0.0, 7).unwrap();
+    let mesh = fx.mesh();
+    let st = fx.state();
+    let part = partition_plates(
+        mesh,
+        &st.velocity_dofs(),
+        &st.eps_ii_s,
+        &st.boundaries.class,
+    )
+    .unwrap();
+    assert_eq!(part.count(), 2, "plates: {:?}", part.plates);
+    assert_eq!(part.plate_of_cell.len(), mesh.cell_count());
+    // Map provisional labels to the fixture's plates by majority.
+    let mut agree = 0usize;
+    for want in 0..2u16 {
+        let label = part.plate_of_cell[fx.plate_of_cell().iter().position(|&p| p == want).unwrap()];
+        let plate = part.plate(label).unwrap();
+        let w = fx.plates()[want as usize].omega_rad_s;
+        let err = (0..3)
+            .map(|i| (plate.omega_rad_s[i] - w[i]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let norm = (0..3).map(|i| w[i] * w[i]).sum::<f64>().sqrt();
+        assert!(
+            err <= 0.05 * norm,
+            "plate {want}: omega {:?} vs {w:?}",
+            plate.omega_rad_s
+        );
+        assert!(
+            plate.rms_misfit_m_s < 0.2 * rate,
+            "misfit {}",
+            plate.rms_misfit_m_s
+        );
+        agree += (0..mesh.cell_count())
+            .filter(|&c| fx.plate_of_cell()[c] == want && part.plate_of_cell[c] == label)
+            .count();
+    }
+    assert!(
+        agree as f64 >= 0.97 * mesh.cell_count() as f64,
+        "{agree} of {} cells on their fixture plate",
+        mesh.cell_count()
+    );
+    // A boundary network with gaps (here: none classified at all) still separates the two
+    // rigid plates along the strain-rate ridge.
+    let open = vec![BoundaryClass::Interior; mesh.cell_count()];
+    let gap = partition_plates(mesh, &st.velocity_dofs(), &st.eps_ii_s, &open).unwrap();
+    assert_eq!(
+        gap.count(),
+        2,
+        "plates across a gapped boundary: {:?}",
+        gap.plates
+    );
+    let total: f64 = part.plates.iter().map(|p| p.area_m2).sum();
+    let sphere: f64 = mesh.area_m2.iter().sum();
+    assert!((total - sphere).abs() <= 1e-9 * sphere);
+    let ([lat, _], w) = part.plates[0].euler_pole();
+    assert!((w - rate / R_EARTH).abs() <= 0.05 * rate / R_EARTH);
+    assert!(
+        (lat.abs() - std::f64::consts::FRAC_PI_2).abs() < 0.1,
+        "fixture plates spin about the polar (+-y) axis: pole latitude {lat}"
+    );
+}
+
+/// Labels persist across epochs, a new plate gets a fresh label, and a sheet with no interior
+/// cell is a single plate.
+#[test]
+fn plate_tracker_keeps_labels_and_issues_fresh_ones() {
+    let fx = KinematicFixture::equatorial_transform(8, R_EARTH, 3.0 * CM_YR, 3).unwrap();
+    let mesh = fx.mesh();
+    let st = fx.state();
+    let mut tracker = PlateTracker::default();
+    let mut first = partition_plates(
+        mesh,
+        &st.velocity_dofs(),
+        &st.eps_ii_s,
+        &st.boundaries.class,
+    )
+    .unwrap();
+    tracker.assign(mesh, &mut first).unwrap();
+    assert_eq!(first.count(), 2);
+    let mut again = partition_plates(
+        mesh,
+        &st.velocity_dofs(),
+        &st.eps_ii_s,
+        &st.boundaries.class,
+    )
+    .unwrap();
+    tracker.assign(mesh, &mut again).unwrap();
+    assert_eq!(again.plate_of_cell, first.plate_of_cell);
+    assert_eq!(tracker.next_label, 2);
+    // Split the northern plate in two along a meridian: one half keeps its label.
+    let mut split = again.clone();
+    let north = split.plate_of_cell[mesh.locate([0.0, 1.0, 0.0]).unwrap() as usize];
+    let mut provisional: Vec<u16> = Vec::new();
+    for c in 0..mesh.cell_count() {
+        let p = split.plate_of_cell[c];
+        provisional.push(if p == north && mesh.pos[c][0] > 0.3 {
+            2
+        } else {
+            p
+        });
+    }
+    split.plate_of_cell = provisional;
+    let mut extra = split.plates[0].clone();
+    extra.label = 2;
+    split.plates.push(extra);
+    tracker.assign(mesh, &mut split).unwrap();
+    let labels: BTreeSet<u16> = split.plate_of_cell.iter().copied().collect();
+    assert_eq!(labels.len(), 3);
+    assert!(labels.contains(&0) && labels.contains(&1) && labels.contains(&2));
+    assert_eq!(tracker.next_label, 3);
+    // No interior cell: no marker, one plate.
+    let all = vec![BoundaryClass::Rift; mesh.cell_count()];
+    let one = partition_plates(mesh, &st.velocity_dofs(), &st.eps_ii_s, &all).unwrap();
+    assert_eq!(one.count(), 1);
+    assert!(one.plate_of_cell.iter().all(|&p| p == 0));
+    // Wrong lengths are explicit errors.
+    assert!(
+        partition_plates(
+            mesh,
+            &st.velocity_dofs()[1..],
+            &st.eps_ii_s,
+            &st.boundaries.class
+        )
+        .is_err()
     );
 }

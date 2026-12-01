@@ -11,9 +11,9 @@ use super::export::{
     KIND_WATERFALL,
 };
 use super::geo::{thicknesses, yr};
-use super::presets::YEAR_S;
-use super::state::{CoupledState, PetroleumSystem};
-use deeptime_kernel::mesh::lat_lon;
+use super::presets::{CrustScheme, YEAR_S};
+use super::state::{CoupledState, PetroleumSystem, segment_centroid};
+use deeptime_kernel::mesh::{cross3, dot3, lat_lon};
 use deeptime_model::{
     AnchoredHeader, AnchoredKindId, CausalEvent, DeepTimeError, DeepTimeResult, MaterialId, SimEra,
     StableId, StrataStack,
@@ -30,8 +30,11 @@ use deeptime_physics::landforms::{
     Landform, Placement, decode_payload,
 };
 use deeptime_physics::mantle::{EVENT_LIP_ERUPTION, EVENT_PLUME_BIRTH, PlumePhase};
+use deeptime_physics::minerals::catalog::{DepositType, Emplacement};
+use deeptime_physics::minerals::census::{EVENT_DEPOSIT_CENSUS, deposit_census};
 use deeptime_physics::minerals::deposits::{
-    BrineFlow, BrineTrap, DepositKind, Lens, MINERAL_BODY_KIND, MineralProvenance, MineralSystem,
+    BrineFlow, BrineTrap, DepositFate, DepositKind, DepositProfile, Lens, MINERAL_BODY_KIND,
+    MineralBody, MineralProvenance, MineralSystem, SystemScores,
 };
 use deeptime_physics::minerals::petroleum::{MigrationNetwork, OilKitchen, StructuralTrap};
 use deeptime_physics::minerals::views::{LandformMetrics, LandformObservation};
@@ -49,6 +52,26 @@ const LIP_OVERLAP_TAG_BASE: u8 = 0x30;
 
 /// Typical flood-basalt pile thickness used to turn an erupted LIP volume into its area (m).
 pub const LIP_PILE_THICKNESS_M: f64 = 1_000.0;
+
+/// Area of one dune erg record (m^2).
+const ERG_AREA_M2: f64 = 1.0e9;
+
+/// Construction metrics of a volcanic edifice (formation link only, no wonder class).
+fn volcanic_metrics(v: &VolcanoEdifice) -> LandformMetrics {
+    LandformMetrics::VolcanicConstruction {
+        edifice_height_m: v.height_above_basement_m.max(0.0),
+        base_radius_m: v.base_radius_m.max(0.0),
+    }
+}
+
+/// Excavation metrics of an impact crater: rim diameter and the depth its degraded relief
+/// keeps (formation link only, no wonder class).
+fn crater_metrics(c: &ImpactCrater) -> LandformMetrics {
+    LandformMetrics::ImpactExcavation {
+        rim_diameter_m: c.final_diameter_m.max(0.0),
+        depth_m: (c.final_depth_m * c.relief_fraction).max(0.0),
+    }
+}
 
 /// Inserts or replaces an anchored record, embedding the landform observation for the
 /// `WonderRegistry` read side.
@@ -160,7 +183,7 @@ pub fn identity_events(
                 era: era.clone(),
                 epoch,
                 sim_time_s: t,
-                pos_unit: None,
+                pos_unit: segment_centroid(&ctx.mesh.pos, &seg.cells),
                 causes: Vec::new(),
                 payload: serde_json::json!({
                     "class": seg.class.slug(),
@@ -174,13 +197,15 @@ pub fn identity_events(
         for c in &e.causes {
             if !known.contains(c) {
                 known.insert(*c);
+                // Placed where the referencing event happened (planet-wide when it has no
+                // position either).
                 out.push(CausalEvent {
                     stable_id: *c,
                     kind: "core.entity_identity".into(),
                     era: era.clone(),
                     epoch,
                     sim_time_s: e.sim_time_s,
-                    pos_unit: None,
+                    pos_unit: e.pos_unit,
                     causes: Vec::new(),
                     payload: serde_json::json!({ "referenced_by": e.kind }),
                 });
@@ -353,14 +378,17 @@ pub fn features_stage(
             vec![e.stable_id],
             serde_json::json!({ "volume_m3": volume }),
         );
-        let obs = v.columnar.as_ref().map(|col| LandformObservation {
+        let obs = LandformObservation {
             formation_event: ev.stable_id,
-            metrics: LandformMetrics::BasaltCooling {
-                column_height_m: col.colonnade_thickness_m,
-                column_spacing_m: col.mean_column_width_m,
+            metrics: match v.columnar.as_ref() {
+                Some(col) => LandformMetrics::BasaltCooling {
+                    column_height_m: col.colonnade_thickness_m,
+                    column_spacing_m: col.mean_column_width_m,
+                },
+                None => volcanic_metrics(&v),
             },
-        });
-        upsert(&mut st.anchored, v.to_anchored_record(&era)?, obs.as_ref())?;
+        };
+        upsert(&mut st.anchored, v.to_anchored_record(&era)?, Some(&obs))?;
         events.push(ev);
         st.mark_feature("lip", host);
     }
@@ -396,7 +424,11 @@ pub fn features_stage(
             segment_cause(st, c),
             serde_json::json!({ "arc_line": st.tectonics.arc_volcanic_line[c] }),
         );
-        upsert(&mut st.anchored, v.to_anchored_record(&era)?, None)?;
+        let obs = LandformObservation {
+            formation_event: ev.stable_id,
+            metrics: volcanic_metrics(&v),
+        };
+        upsert(&mut st.anchored, v.to_anchored_record(&era)?, Some(&obs))?;
         if let Some(rec) = st.structure.get_mut(&host) {
             let mut key = host.0.to_le_bytes().to_vec();
             key.push(0x50);
@@ -465,7 +497,11 @@ pub fn features_stage(
             vec![flux.id],
             serde_json::json!({ "plume_strength": strength }),
         );
-        upsert(&mut st.anchored, v.to_anchored_record(&era)?, None)?;
+        let obs = LandformObservation {
+            formation_event: ev.stable_id,
+            metrics: volcanic_metrics(&v),
+        };
+        upsert(&mut st.anchored, v.to_anchored_record(&era)?, Some(&obs))?;
         events.push(ev);
         st.mark_feature("hotspot_shield", host);
     }
@@ -500,6 +536,14 @@ pub fn features_stage(
             .map(|o| o.and_then(|o| serde_json::from_value::<LandformObservation>(o).ok()))?;
         v.step(dt_yr, st.surface.elevation_m[c], sea, photic, &plate)
             .map_err(|e| e.with_context("landforms.volcano", epoch))?;
+        // The edifice keeps its formation link; construction metrics follow its growth.
+        let obs = obs.map(|o| match o.metrics {
+            LandformMetrics::VolcanicConstruction { .. } => LandformObservation {
+                formation_event: o.formation_event,
+                metrics: volcanic_metrics(&v),
+            },
+            _ => o,
+        });
         let mut rec = v.to_anchored_record(&r.header.era)?;
         rec.header.era = r.header.era.clone();
         upsert(&mut st.anchored, rec, obs.as_ref())?;
@@ -596,7 +640,15 @@ pub fn features_stage(
             serde_json::json!({ "impactor_diameter_m": d }),
         );
         if let ImpactOutcome::Crater(crater) = outcome {
-            upsert(&mut st.anchored, crater.to_anchored_record(&era)?, None)?;
+            let obs = LandformObservation {
+                formation_event: ev.stable_id,
+                metrics: crater_metrics(&crater),
+            };
+            upsert(
+                &mut st.anchored,
+                crater.to_anchored_record(&era)?,
+                Some(&obs),
+            )?;
             if crater.final_diameter_m > 20_000.0 {
                 st.mark_feature("impact_melt_site", host);
             }
@@ -635,9 +687,17 @@ pub fn features_stage(
             let cover = st.hydro.sink_m3[c].max(0.0) / st.carriers.area_m2[c];
             crater.evolve(dt_yr, lf.crater_kappa_m2_yr, cover)?;
         }
+        // Degradation keeps the formation link; the metrics follow the degrading relief.
+        let obs = r
+            .payload_observation()
+            .map(|o| o.and_then(|o| serde_json::from_value::<LandformObservation>(o).ok()))?
+            .map(|o| LandformObservation {
+                formation_event: o.formation_event,
+                metrics: crater_metrics(&crater),
+            });
         let mut rec = crater.to_anchored_record(&r.header.era)?;
         rec.header.era = r.header.era.clone();
-        upsert(&mut st.anchored, rec, None)?;
+        upsert(&mut st.anchored, rec, obs.as_ref())?;
     }
 
     // ---- Climate- and lithology-controlled landforms on land carriers.
@@ -868,7 +928,7 @@ pub fn features_stage(
                 10.0,
                 precip_mm / pet_mm,
                 150.0,
-                1.0e9,
+                ERG_AREA_M2,
             )?;
             let ev = formation_event(
                 ctx,
@@ -881,7 +941,14 @@ pub fn features_stage(
                 Vec::new(),
                 serde_json::json!({ "wind_m_s": speed }),
             );
-            upsert(&mut st.anchored, erg.to_anchored_record(&era)?, None)?;
+            let obs = LandformObservation {
+                formation_event: ev.stable_id,
+                metrics: LandformMetrics::AeolianAccumulation {
+                    erg_area_m2: ERG_AREA_M2,
+                    dune_height_m: erg.height_m.max(0.0),
+                },
+            };
+            upsert(&mut st.anchored, erg.to_anchored_record(&era)?, Some(&obs))?;
             events.push(ev);
             st.mark_feature("dune_erg", host);
             dune_new += 1;
@@ -971,6 +1038,11 @@ pub fn features_stage(
         }
     }
     waterfalls(ctx, st, &era, epoch, t1, &mut events)?;
+
+    // ---- Structural records: dip domains over folded belts, contacts over plutons.
+    events.extend(super::deformation::structure_records(
+        ctx, st, &era, epoch, t1,
+    )?);
 
     // ---- Mineral systems.
     minerals(ctx, st, inp, &new_arc_hosts, &mut events, log)?;
@@ -1225,12 +1297,52 @@ fn deposit_header(
     }
 }
 
-fn host_lens(stack: &StrataStack) -> Option<Lens> {
+/// Lens of a syngenetic deposit, formed at the surface or sea floor in the top surviving unit:
+/// mid-height in a thin unit, but never deeper than `max_depth_m` below the unit's top (the
+/// type's vertical extent), so a deposit on exhumed basement does not land kilometres down
+/// inside old rock.
+fn host_lens(stack: &StrataStack, max_depth_m: f64) -> Option<Lens> {
     let k = top_live(stack)?;
     let u = &stack.units[k];
     let remaining = f64::from(u.remaining_thickness_m);
-    let thickness = (0.25 * remaining).clamp(1.0e-3, 10.0);
-    let offset = (0.5 * remaining - 0.5 * thickness).max(0.0);
+    let thickness = (0.25 * remaining).clamp(1.0e-3, 10.0).min(remaining);
+    let centre_depth = (0.5 * remaining).min(max_depth_m.max(0.5 * thickness));
+    let offset = (remaining - centre_depth - 0.5 * thickness).clamp(0.0, remaining - thickness);
+    if offset + thickness > f64::from(u.deposited_thickness_m) {
+        return None;
+    }
+    Some(Lens {
+        host_formation_id: u.formation_id,
+        offset_m: offset,
+        thickness_m: thickness,
+    })
+}
+
+/// Lens of an epigenetic deposit: centred `depth_m` below the surface in the unit that spans
+/// that depth. A column thinner than `depth_m` hosts the lens mid-height in its deepest
+/// surviving unit (the deepest rock it has).
+fn lens_at_depth(stack: &StrataStack, depth_m: f64) -> Option<Lens> {
+    let limit = stack.truncation_index.min(stack.units.len());
+    let mut above = 0.0;
+    let mut deepest = None;
+    for k in (0..limit).rev() {
+        let u = &stack.units[k];
+        let rem = f64::from(u.remaining_thickness_m);
+        if rem <= 0.0 {
+            continue;
+        }
+        deepest = Some((k, 0.5 * rem));
+        if depth_m < above + rem {
+            deepest = Some((k, rem - (depth_m - above)));
+            break;
+        }
+        above += rem;
+    }
+    let (k, height) = deepest?;
+    let u = &stack.units[k];
+    let rem = f64::from(u.remaining_thickness_m);
+    let thickness = (0.25 * rem).clamp(1.0e-3, 10.0).min(rem);
+    let offset = (height - 0.5 * thickness).clamp(0.0, rem - thickness);
     if offset + thickness > f64::from(u.deposited_thickness_m) {
         return None;
     }
@@ -1251,6 +1363,267 @@ fn last_structure_id(st: &CoupledState, host: StableId) -> DeepTimeResult<Stable
         })
 }
 
+/// Granite Hugoniot (Melosh 1989, Impact Cratering, table AII.2): `U_s = C + S u_p`.
+const GRANITE_HUGONIOT: (f64, f64) = (3_500.0, 1.5);
+/// Density of the impact target rock (kg/m^3).
+const TARGET_DENSITY_KG_M3: f64 = 2_700.0;
+/// Fluid density of post-impact hydrothermal water (kg/m^3).
+const WATER_DENSITY_KG_M3: f64 = 1_000.0;
+/// Final diameter above which an impact leaves a coherent melt sheet (m), the same threshold
+/// that marks an impact melt site.
+const MELT_SHEET_DIAMETER_M: f64 = 20_000.0;
+
+/// Peak shock pressure of a vertical impact of like materials (planar impact approximation):
+/// `P = rho u_p (C + S u_p)` with `u_p = v / 2`.
+fn peak_shock_pa(velocity_m_s: f64) -> f64 {
+    let up = 0.5 * velocity_m_s.max(0.0);
+    TARGET_DENSITY_KG_M3 * up * (GRANITE_HUGONIOT.0 + GRANITE_HUGONIOT.1 * up)
+}
+
+/// One mineral system to evaluate on a cell this epoch.
+struct Candidate {
+    c: usize,
+    tag: &'static str,
+    sys: MineralSystem,
+    /// Strike of the controlling structure (rad, mesh-cell frame), when a boundary drives it.
+    strike: Option<[f64; 3]>,
+}
+
+/// Planet-relative inputs of the mineral-system scorecard.
+struct ScoreFrame {
+    mean_heat_flow_w_m2: f64,
+}
+
+/// Scorecard of a formed deposit (diagnostic, see `SystemScores`):
+/// - source: physical supply against the type's median deposit, `kg / (kg + median)`;
+/// - driver: heat flow against the planet's mean, `q / (q + q_mean)`;
+/// - pathway: structural permeability, `(1 + damage) / 2` (intact rock keeps its matrix
+///   permeability, a fully damaged fault zone doubles it);
+/// - trap: 1 when the host rock is one of the type's hosts, 1/2 otherwise;
+/// - host (preservation): burial depth against the denudation over the type's integration
+///   time, `z / (z + e t)`;
+/// - clock: 1, the system's secular gate (oxygen window, uranium mobility) passed.
+#[allow(clippy::too_many_arguments)]
+fn deposit_scores(
+    ctx: &EngineContext,
+    st: &CoupledState,
+    frame: &ScoreFrame,
+    t: &DepositType,
+    c: usize,
+    kg: f64,
+    host_material: MaterialId,
+    burial_m: f64,
+    t1: f64,
+) -> DeepTimeResult<SystemScores> {
+    let median = t.median_contained_kg();
+    let source = if median > 0.0 {
+        kg / (kg + median)
+    } else {
+        1.0
+    };
+    let q = st.surface.heat_flow_w_m2[c].max(0.0);
+    let driver = if frame.mean_heat_flow_w_m2 > 0.0 {
+        q / (q + frame.mean_heat_flow_w_m2)
+    } else {
+        0.0
+    };
+    let pathway = 0.5 * (1.0 + st.tectonics.damage[c].clamp(0.0, 1.0));
+    let def = ctx.materials.get(host_material)?;
+    let trap = if t.hosts_in(&def.key, &def.family, is_carbonate(ctx, host_material)?) {
+        1.0
+    } else {
+        0.5
+    };
+    let host = st.carriers.stable_id[c];
+    let eroded = st.structure.get(&host).map_or(0.0, |s| s.eroded_m);
+    let denudation = if t1 > 0.0 { eroded.max(0.0) / t1 } else { 0.0 };
+    let removal = denudation * t.integration_s;
+    let preservation = if removal > 0.0 {
+        burial_m.max(0.0) / (burial_m.max(0.0) + removal)
+    } else {
+        1.0
+    };
+    SystemScores::new(source, driver, pathway, trap, preservation, 1.0)
+}
+
+/// Yaw (deg, from the record's `tangent_east` toward north) of a strike direction given in 3D,
+/// or a keyed uniform yaw where no structure orients the body.
+fn body_yaw_deg(st: &CoupledState, c: usize, strike: Option<[f64; 3]>, rng: &Philox4x64) -> f64 {
+    let east = st.carriers.tangent_east[c];
+    let north = cross3(st.carriers.pos_unit[c], east);
+    match strike {
+        Some(s) if dot3(s, s) > 0.0 => dot3(s, north).atan2(dot3(s, east)).to_degrees(),
+        _ => 360.0 * rng.f64(65),
+    }
+}
+
+/// Strike (3D unit) of the boundary under cell `c`: the boundary normal turned about the
+/// radial direction.
+fn boundary_strike(ctx: &EngineContext, st: &CoupledState, c: usize) -> Option<[f64; 3]> {
+    let n = st.tectonics.boundaries.normal[c];
+    if dot3(n, n) == 0.0 {
+        return None;
+    }
+    Some(cross3(ctx.mesh.pos[c], n))
+}
+
+/// Builds the commodity, scorecard, body and depth profile of a new deposit.
+#[allow(clippy::too_many_arguments)]
+fn profile_for(
+    ctx: &EngineContext,
+    st: &CoupledState,
+    frame: &ScoreFrame,
+    body: &MineralBody,
+    c: usize,
+    kg: f64,
+    strike: Option<[f64; 3]>,
+    t1: f64,
+) -> DeepTimeResult<DepositProfile> {
+    let t = ctx.deposits.type_of(body.deposit.kind)?;
+    let rng = Philox4x64::new(
+        ctx.params.seed(),
+        "core.v3.deposit_profile",
+        body.header.stable_id.0,
+        0,
+    );
+    let stack = &st.carriers.strata[c];
+    let host_material = stack
+        .units
+        .iter()
+        .find(|u| u.formation_id == body.deposit.lens.host_formation_id)
+        .map(|u| u.material_id)
+        .ok_or_else(|| DeepTimeError::invalid_config("deposit host formation absent"))?;
+    let centre = body.lens_centre_depth_m(stack)?;
+    let scores = deposit_scores(ctx, st, frame, t, c, kg, host_material, centre, t1)?;
+    let realized = t.realize(&ctx.deposits, kg, &rng)?;
+    let yaw = body_yaw_deg(st, c, strike, &rng);
+    let host_key = ctx.materials.get(host_material)?.key.clone();
+    let geometry = t.body(realized.ore_tonnage_t, yaw, &rng, &host_key)?;
+    let rz = geometry.rz_m;
+    Ok(DepositProfile {
+        deposit_type: t.id.clone(),
+        primary_commodity: realized.primary_commodity,
+        grade: realized.grade,
+        ore_tonnage_t: realized.ore_tonnage_t,
+        ore_density_t_m3: realized.ore_density_t_m3,
+        products: realized.products,
+        scores,
+        body: geometry,
+        top_depth_m: (centre - rz).max(0.0),
+        bottom_depth_m: centre + rz,
+        depth_time_s: t1,
+        emplacement: t.emplacement,
+    })
+}
+
+/// Contained primary commodity of every live crater host born this epoch or alive, keyed by
+/// host carrier: the largest live crater on each host.
+fn live_craters(st: &CoupledState) -> DeepTimeResult<BTreeMap<StableId, ImpactCrater>> {
+    let mut out: BTreeMap<StableId, ImpactCrater> = BTreeMap::new();
+    for r in st
+        .anchored
+        .tables
+        .get(&KIND_IMPACT_CRATER)
+        .into_iter()
+        .flatten()
+    {
+        if r.header.death_time_s.is_some() {
+            continue;
+        }
+        let crater: ImpactCrater = decode_payload(&r.payload)?;
+        let keep = out
+            .get(&r.header.host_carrier_id)
+            .is_none_or(|k| crater.final_diameter_m > k.final_diameter_m);
+        if keep {
+            let mut crater = crater;
+            crater.site.birth_time_s = r.header.birth_time_s;
+            out.insert(r.header.host_carrier_id, crater);
+        }
+    }
+    Ok(out)
+}
+
+/// Carbon mass fraction of the target column down to `depth_m` (thickness-weighted over the
+/// surviving units; carbon-free rocks count as zero).
+fn column_carbon_fraction(
+    ctx: &EngineContext,
+    stack: &StrataStack,
+    depth_m: f64,
+) -> DeepTimeResult<f64> {
+    if depth_m <= 0.0 {
+        return Ok(0.0);
+    }
+    let limit = stack.truncation_index.min(stack.units.len());
+    let mut above = 0.0;
+    let mut carbon = 0.0;
+    for k in (0..limit).rev() {
+        if above >= depth_m {
+            break;
+        }
+        let u = &stack.units[k];
+        let rem = f64::from(u.remaining_thickness_m).min(depth_m - above);
+        if rem <= 0.0 {
+            continue;
+        }
+        let key = &ctx.materials.get(u.material_id)?.key;
+        let bare = key.rsplit(':').next().unwrap_or(key);
+        let f = ctx
+            .deposits
+            .systems
+            .target_carbon_mass_fraction
+            .get(bare)
+            .copied()
+            .unwrap_or(0.0);
+        carbon += f * rem;
+        above += rem;
+    }
+    Ok(carbon / depth_m)
+}
+
+/// Whether the column holds a reduced (carbonaceous) unit within `depth_m` of the surface.
+fn reduced_within(ctx: &EngineContext, stack: &StrataStack, depth_m: f64) -> DeepTimeResult<bool> {
+    let limit = stack.truncation_index.min(stack.units.len());
+    let mut above = 0.0;
+    for k in (0..limit).rev() {
+        if above > depth_m {
+            break;
+        }
+        let u = &stack.units[k];
+        if u.remaining_thickness_m <= 0.0 {
+            continue;
+        }
+        if ctx
+            .materials
+            .get(u.material_id)?
+            .tags
+            .iter()
+            .any(|t| t == "reduced")
+        {
+            return Ok(true);
+        }
+        above += f64::from(u.remaining_thickness_m);
+    }
+    Ok(false)
+}
+
+/// Depth of the water table below the surface of cell `c` (m): the relief above the local base
+/// level times the aridity share `PET / (P + PET)` (a humid column is saturated almost to the
+/// surface, an arid one down to its base level). Submerged and ice-covered cells have none.
+fn water_table_depth_m(ctx: &EngineContext, st: &CoupledState, c: usize) -> f64 {
+    if st.surface.ocean[c] || st.surface.ice_m[c] > 0.0 {
+        return 0.0;
+    }
+    let z = st.surface.elevation_m[c];
+    let base = ctx.mesh.stencil_of(c)[1..]
+        .iter()
+        .map(|&j| st.surface.elevation_m[j as usize])
+        .fold(z, f64::min);
+    let p = st.climate.precip_m_s[c].max(0.0) * YEAR_S;
+    let pet = st.climate.pet_m_yr[c].max(0.0);
+    let arid = if p + pet > 0.0 { pet / (p + pet) } else { 0.0 };
+    (z - base).max(0.0) * arid
+}
+
 #[allow(clippy::too_many_arguments)]
 fn minerals(
     ctx: &EngineContext,
@@ -1265,167 +1638,300 @@ fn minerals(
     let t1 = inp.t1;
     let dt = inp.t1 - inp.t0;
     let era = inp.era.clone();
-    let cap = ctx.params.minerals.max_new_deposits_per_epoch;
+    let silicate = ctx.params.crust.scheme == CrustScheme::SilicatePenrose;
     let b = st.tectonics.boundaries.clone();
+    let sys_k = &ctx.deposits.systems;
+    let area: f64 = ctx.mesh.area_m2.iter().sum();
+    let frame = ScoreFrame {
+        mean_heat_flow_w_m2: (0..n)
+            .map(|c| st.surface.heat_flow_w_m2[c] * ctx.mesh.area_m2[c])
+            .sum::<f64>()
+            / area,
+    };
     let arc_cells = arc_hosts.len().max(1) as f64;
-    let mut candidates: Vec<(usize, &'static str, MineralSystem)> = Vec::new();
-    for &c in arc_hosts {
-        candidates.push((
-            c,
-            "porphyry",
-            MineralSystem::ArcStockwork {
-                arc_magma_kg_s: st.tectonics.last_arc_m3_s * 2_700.0 / arc_cells,
-                hydrothermal_yield: 1.0e-4,
-                fractured_cupola: true,
-            },
-        ));
-        if let Some(top) = top_material(&st.carriers.strata[c])
-            && is_carbonate(ctx, top)?
-        {
-            candidates.push((
+    let mut candidates: Vec<Candidate> = Vec::new();
+    // Ice-shell crusts run no silicate mineral systems.
+    if silicate {
+        for &c in arc_hosts {
+            candidates.push(Candidate {
                 c,
-                "travertine",
-                MineralSystem::ThermalSpring {
-                    carbonate_host: true,
-                    slope_break: true,
-                    temperature_k: 330.0,
-                    saturation_ratio: 5.0,
-                    rate_m_s: 1.0e-9,
-                    wet_area_m2: 1.0e4,
-                    density_kg_m3: 2_500.0,
+                tag: "porphyry",
+                sys: MineralSystem::ArcStockwork {
+                    arc_magma_kg_s: st.tectonics.last_arc_m3_s * 2_700.0 / arc_cells,
+                    hydrothermal_yield: 1.0e-4,
+                    fractured_cupola: true,
                 },
-            ));
+                strike: boundary_strike(ctx, st, c),
+            });
+            if let Some(top) = top_material(&st.carriers.strata[c])
+                && is_carbonate(ctx, top)?
+            {
+                candidates.push(Candidate {
+                    c,
+                    tag: "travertine",
+                    sys: MineralSystem::ThermalSpring {
+                        carbonate_host: true,
+                        slope_break: true,
+                        temperature_k: 330.0,
+                        saturation_ratio: 5.0,
+                        rate_m_s: 1.0e-9,
+                        wet_area_m2: 1.0e4,
+                        density_kg_m3: 2_500.0,
+                    },
+                    strike: None,
+                });
+            }
+        }
+        for &c in inp.collision_cells {
+            let c = c as usize;
+            candidates.push(Candidate {
+                c,
+                tag: "orogenic_gold",
+                sys: MineralSystem::ShearZone {
+                    devolatilized_fluid_kg_s: 1.0e3,
+                    gold_mass_fraction: 1.0e-8,
+                    transpression: true,
+                    pressure_drop_pa: 1.0e7,
+                },
+                strike: boundary_strike(ctx, st, c),
+            });
+            if let Some(top) = top_material(&st.carriers.strata[c])
+                && is_carbonate(ctx, top)?
+            {
+                candidates.push(Candidate {
+                    c,
+                    tag: "mvt",
+                    sys: MineralSystem::ForelandBrine {
+                        flow: BrineFlow {
+                            permeability_m2: 1.0e-13,
+                            viscosity_pa_s: 1.0e-3,
+                            density_kg_m3: 1_100.0,
+                            gravity_m_s2: ctx.spec.gravity_m_s2,
+                            head_drop_m: 500.0,
+                            path_m: 1.0e5,
+                        },
+                        cross_section_m2: 1.0e6,
+                        metal_kg_m3: 0.01,
+                        oxidized_brine: true,
+                        trap: BrineTrap::CarbonateReplacement {
+                            carbonate_host: true,
+                            reductant_present: true,
+                        },
+                    },
+                    strike: None,
+                });
+            }
         }
     }
-    for &c in inp.collision_cells {
-        candidates.push((
-            c as usize,
-            "orogenic_gold",
-            MineralSystem::ShearZone {
-                devolatilized_fluid_kg_s: 1.0e3,
-                gold_mass_fraction: 1.0e-8,
-                transpression: true,
-                pressure_drop_pa: 1.0e7,
-            },
-        ));
-        if let Some(top) = top_material(&st.carriers.strata[c as usize])
-            && is_carbonate(ctx, top)?
-        {
-            candidates.push((
-                c as usize,
-                "mvt",
-                MineralSystem::ForelandBrine {
+    let craters = if silicate {
+        live_craters(st)?
+    } else {
+        BTreeMap::new()
+    };
+    let thr = ctx.params.crust.continental_threshold_m;
+    for c in (0..n).filter(|_| silicate) {
+        let host = st.carriers.stable_id[c];
+        let stack = &st.carriers.strata[c];
+        if b.class[c] == BoundaryClass::Ridge && st.surface.ocean[c] {
+            candidates.push(Candidate {
+                c,
+                tag: "vms",
+                sys: MineralSystem::SubmarineVent {
+                    vent_flow_m3_s: 1.0,
+                    metal_kg_m3: 0.01,
+                    submarine_rift: true,
+                },
+                strike: boundary_strike(ctx, st, c),
+            });
+        }
+        // SEDEX: brine exhaled along the growth faults of a continental rift into an euxinic
+        // basin (its reduced, organic-rich mud), driven by the rift-flank head.
+        let (_, felsic, _) = thicknesses(&st.carriers, c);
+        if b.class[c] == BoundaryClass::Rift && felsic > thr {
+            let euxinic = match top_material(stack) {
+                Some(m) => {
+                    m == ctx.mats.organic_shale
+                        || ctx.materials.get(m)?.tags.iter().any(|t| t == "reduced")
+                }
+                None => false,
+            };
+            let z = st.surface.elevation_m[c];
+            let flank = ctx.mesh.stencil_of(c)[1..]
+                .iter()
+                .map(|&j| st.surface.elevation_m[j as usize])
+                .fold(z, f64::max);
+            candidates.push(Candidate {
+                c,
+                tag: "sedex",
+                sys: MineralSystem::ForelandBrine {
                     flow: BrineFlow {
                         permeability_m2: 1.0e-13,
                         viscosity_pa_s: 1.0e-3,
                         density_kg_m3: 1_100.0,
                         gravity_m_s2: ctx.spec.gravity_m_s2,
-                        head_drop_m: 500.0,
-                        path_m: 1.0e5,
+                        head_drop_m: (flank - z).max(0.0),
+                        path_m: ctx.mesh.cell_spacing_m(c),
                     },
                     cross_section_m2: 1.0e6,
                     metal_kg_m3: 0.01,
                     oxidized_brine: true,
-                    trap: BrineTrap::CarbonateReplacement {
-                        carbonate_host: true,
-                        reductant_present: true,
+                    trap: BrineTrap::SeafloorExhalation {
+                        euxinic_basin: euxinic,
+                        growth_fault: true,
                     },
                 },
-            ));
+                strike: boundary_strike(ctx, st, c),
+            });
         }
-    }
-    for c in 0..n {
-        if b.class[c] == BoundaryClass::Ridge && st.surface.ocean[c] {
-            candidates.push((
+        // Impact systems over a crater with a melt sheet. Shock, melt segregation and the
+        // hydrothermal pulse act once, in the crater's own epoch; a roll front integrates
+        // groundwater flow while the crater survives.
+        if let Some(crater) = craters.get(&host)
+            && crater.final_diameter_m > MELT_SHEET_DIAMETER_M
+        {
+            let melt_kg = crater.melt_volume_m3.max(0.0) * TARGET_DENSITY_KG_M3;
+            if crater.site.birth_time_s > inp.t0 {
+                candidates.push(Candidate {
+                    c,
+                    tag: "impact_nicu",
+                    sys: MineralSystem::ImpactMelt {
+                        segregating_melt_kg_s: if dt > 0.0 { melt_kg / dt } else { 0.0 },
+                        sulfide_yield: 1.0e-3,
+                        sulfur_saturated: true,
+                    },
+                    strike: None,
+                });
+                let carbon = column_carbon_fraction(ctx, stack, crater.transient_depth_m.max(0.0))?;
+                candidates.push(Candidate {
+                    c,
+                    tag: "impact_diamond",
+                    sys: MineralSystem::ImpactShock {
+                        target_carbon_kg: melt_kg * carbon,
+                        conversion: sys_k.impact_diamond_conversion,
+                        peak_pressure_pa: peak_shock_pa(crater.impact_velocity_m_s),
+                        transformation_pressure_pa: sys_k.impact_diamond_shock_pa,
+                    },
+                    strike: None,
+                });
+                candidates.push(Candidate {
+                    c,
+                    tag: "impact_hydrothermal",
+                    sys: MineralSystem::ImpactHydrothermal {
+                        melt_mass_kg: melt_kg,
+                        melt_heat_j_kg: sys_k.melt_heat_j_kg,
+                        fluid_heat_j_kg: sys_k.fluid_heat_j_kg,
+                        fluid_density_kg_m3: WATER_DENSITY_KG_M3,
+                        metal_kg_m3: sys_k.hydrothermal_metal_kg_m3,
+                        water_present: crater.water_depth_m > 0.0
+                            || st.surface.ocean[c]
+                            || st.climate.runoff_m_s[c] > 0.0,
+                    },
+                    strike: None,
+                });
+            }
+            let fill = crater.cover_thickness_m.max(0.0);
+            candidates.push(Candidate {
                 c,
-                "vms",
-                MineralSystem::SubmarineVent {
-                    vent_flow_m3_s: 1.0,
-                    metal_kg_m3: 0.01,
-                    submarine_rift: true,
+                tag: "impact_u",
+                sys: MineralSystem::ImpactRollFront {
+                    darcy_flux_m_s: sys_k.groundwater_darcy_m_s,
+                    cross_section_m2: crater.final_diameter_m * fill,
+                    uranium_kg_m3: sys_k.groundwater_uranium_kg_m3,
+                    felsic_basement: felsic >= sys_k.basement_felsic_m,
+                    reduced_trap: reduced_within(ctx, stack, fill)?,
+                    oxygen_pa: ctx.params.minerals.oxygen_pa,
+                    mobility_oxygen_pa: sys_k.uranium_mobility_oxygen_pa,
                 },
-            ));
+                strike: None,
+            });
         }
-        if st.has_feature("impact_melt_site", st.carriers.stable_id[c]) {
-            candidates.push((
+        if top_material(stack) == Some(ctx.mats.coal) {
+            candidates.push(Candidate {
                 c,
-                "impact_nicu",
-                MineralSystem::ImpactMelt {
-                    segregating_melt_kg_s: 1.0e4,
-                    sulfide_yield: 1.0e-3,
-                    sulfur_saturated: true,
-                },
-            ));
-        }
-        if top_material(&st.carriers.strata[c]) == Some(ctx.mats.coal) {
-            candidates.push((
-                c,
-                "coal",
-                MineralSystem::PeatBurial {
+                tag: "coal",
+                sys: MineralSystem::PeatBurial {
                     organic_burial_kg_s: 10.0,
                     anoxic_fraction: 0.5,
                 },
-            ));
+                strike: None,
+            });
         }
         if st.surface.ocean[c] && st.surface.water_depth_m[c] < 200.0 {
             let o2 = ctx.params.minerals.oxygen_pa;
-            candidates.push((
+            candidates.push(Candidate {
                 c,
-                "bif",
-                MineralSystem::FerruginousShelf {
+                tag: "bif",
+                sys: MineralSystem::FerruginousShelf {
                     iron_supply_kg_s: 100.0,
                     shelf: true,
                     ferruginous_deep_water: o2 < 1.0,
                     oxygen_pa: o2,
                     oxidation_window_pa: [0.0, 1.0],
                 },
-            ));
+                strike: None,
+            });
         }
     }
-    let mut formed = 0;
-    for (c, tag, sys) in candidates {
-        if formed >= cap {
-            break;
-        }
+
+    // Every system whose physics yields mass forms its deposit (one per system and host).
+    let mut permissive: BTreeMap<DepositKind, u64> = BTreeMap::new();
+    for cand in candidates {
+        let (kind, kg) = cand.sys.yield_kg(dt)?;
+        *permissive.entry(kind).or_insert(0) += 1;
+        let c = cand.c;
         let host = st.carriers.stable_id[c];
-        if st.has_feature(&format!("deposit:{tag}"), host) {
+        if kg <= 0.0 || st.has_feature(&format!("deposit:{}", cand.tag), host) {
             continue;
         }
-        let Some(lens) = host_lens(&st.carriers.strata[c]) else {
+        let t = ctx.deposits.type_of(kind)?;
+        let lens = match t.emplacement {
+            Emplacement::Syngenetic => host_lens(&st.carriers.strata[c], t.vertical_extent_m),
+            Emplacement::Epigenetic => lens_at_depth(&st.carriers.strata[c], t.formation_depth_m),
+        };
+        let Some(lens) = lens else {
             continue;
         };
-        let (_, kg) = sys.yield_kg(dt)?;
-        if kg <= 0.0 {
-            continue;
-        }
-        let ev = formation_event(
+        let mut ev = formation_event(
             ctx,
-            &format!("mineral.{tag}_formed"),
+            &format!("mineral.{}_formed", cand.tag),
             host,
             &era,
             epoch,
             t1,
             st.carriers.pos_unit[c],
             segment_cause(st, c),
-            serde_json::json!({ "tonnage_kg": kg }),
+            serde_json::Value::Null,
         );
         let provenance = MineralProvenance {
             source_event: ev.stable_id,
             energy_driver: inp.energy_event,
             pathway_structure: last_structure_id(st, host)?,
             trap_formation: lens.host_formation_id,
-            preservation_note: format!("{tag} hosted in carrier {host} at epoch {epoch}"),
+            preservation_note: format!("{} hosted in carrier {host} at epoch {epoch}", cand.tag),
         };
-        let header = deposit_header(ctx, &st.carriers, c, tag, &era, epoch, t1);
-        if let Some(body) = sys.form_during(dt, header, lens, &st.carriers.strata[c], provenance)? {
-            st.deposits.push(body);
-            events.push(ev);
-            st.mark_feature(&format!("deposit:{tag}"), host);
-            formed += 1;
-        }
+        let header = deposit_header(ctx, &st.carriers, c, cand.tag, &era, epoch, t1);
+        let Some(body) =
+            cand.sys
+                .form_during(dt, header, lens, &st.carriers.strata[c], provenance)?
+        else {
+            continue;
+        };
+        let profile = profile_for(ctx, st, &frame, &body, c, kg, cand.strike, t1)?;
+        ev.payload = serde_json::json!({
+            "tonnage_kg": kg,
+            "deposit_kind": kind.slug(),
+            "deposit_type": profile.deposit_type,
+            "primary_commodity": profile.primary_commodity,
+            "grade": profile.grade,
+            "ore_tonnage_t": profile.ore_tonnage_t,
+            "scores": profile.scores,
+        });
+        st.deposits.push(body.with_profile(profile));
+        events.push(ev);
+        st.mark_feature(&format!("deposit:{}", cand.tag), host);
     }
 
-    // Erosion tombstoning and placers on every live deposit.
+    // Erosion tombstoning, depth bounds and placers on every live deposit.
     let index: BTreeMap<StableId, usize> = st
         .carriers
         .stable_id
@@ -1443,7 +1949,7 @@ fn minerals(
         }
         let Some(&c) = index.get(&d.header.host_carrier_id) else {
             // Host consumed at a trench: the deposit is subducted.
-            d.header.death_time_s = Some(t1);
+            d.end(t1, DepositFate::Subducted);
             continue;
         };
         if !st.carriers.strata[c]
@@ -1451,25 +1957,50 @@ fn minerals(
             .iter()
             .any(|u| u.formation_id == d.deposit.lens.host_formation_id)
         {
-            d.header.death_time_s = Some(t1);
+            d.end(t1, DepositFate::HostRemoved);
             continue;
         }
         d.header.pos_unit = st.carriers.pos_unit[c];
         d.header.tangent_east = st.carriers.tangent_east[c];
         let mut xfer = d.erode(&st.carriers.strata[c], t1)?;
+        d.refresh_depth(&st.carriers.strata[c], t1)?;
         let removed = xfer.removed_kg();
         total_removed += removed;
+        // Resistate gold reaches the river: the parent's gold over its primary commodity.
+        let gold_share = match &d.deposit.profile {
+            Some(p) if p.primary_commodity == "gold" => 1.0,
+            Some(p) => {
+                let primary = p.products.first().map_or(0.0, |x| x.tonnage_t);
+                let gold: f64 = p
+                    .products
+                    .iter()
+                    .filter(|x| x.commodity == "gold")
+                    .map(|x| x.tonnage_t)
+                    .sum();
+                if primary > 0.0 {
+                    (gold / primary).min(1.0)
+                } else {
+                    0.0
+                }
+            }
+            None => 1.0,
+        };
         let placer_kind = matches!(
             d.deposit.kind,
             DepositKind::OrogenicAu | DepositKind::PorphyryCuAu
         );
         if removed > 0.0
             && placer_kind
+            && gold_share > 0.0
             && let Some(rcv) = &receivers
             && rcv[c] != deeptime_physics::hydrology::NO_CELL
         {
             let down = rcv[c] as usize;
-            if let Some(lens) = host_lens(&st.carriers.strata[down]) {
+            let placer_extent = ctx
+                .deposits
+                .type_of(DepositKind::PaleoPlacer)?
+                .vertical_extent_m;
+            if let Some(lens) = host_lens(&st.carriers.strata[down], placer_extent) {
                 let parent = d.header.stable_id;
                 let mut header = deposit_header(ctx, &st.carriers, down, "placer", &era, epoch, t1);
                 header.stable_id =
@@ -1481,27 +2012,308 @@ fn minerals(
                     trap_formation: lens.host_formation_id,
                     preservation_note: format!("placer of {parent}"),
                 };
-                let products =
-                    xfer.redeposit(header, lens, &st.carriers.strata[down], prov, 0.5, 0.2)?;
+                let products = xfer.redeposit(
+                    header,
+                    lens,
+                    &st.carriers.strata[down],
+                    prov,
+                    0.5 * gold_share,
+                    0.2,
+                )?;
                 if let Some(p) = products.placer {
-                    placers.push(p);
+                    placers.push((down, p));
                 }
             }
         }
     }
-    st.deposits.extend(placers);
+    for (down, p) in placers {
+        let kg = p.original_tonnage_kg();
+        let profile = profile_for(ctx, st, &frame, &p, down, kg, None, t1)?;
+        st.deposits.push(p.with_profile(profile));
+    }
+    if silicate {
+        supergene_children(ctx, st, inp, &index, &frame, events)?;
+    }
+
+    // Per-type census of this epoch.
+    let census = deposit_census(&st.deposits, epoch, inp.t0, t1, &permissive);
     log.metric("minerals", "eroded_ore_kg", total_removed, "kg");
+    log.metric("minerals", "live_deposits", census.totals.alive as f64, "1");
     log.metric(
         "minerals",
-        "live_deposits",
-        st.deposits
-            .iter()
-            .filter(|d| d.header.death_time_s.is_none())
-            .count() as f64,
+        "formed_this_epoch",
+        census.totals.formed_this_epoch as f64,
         "1",
     );
+    events.push(CausalEvent {
+        stable_id: StableId::derive_u64("core.v3.deposit_census", ctx.params.seed(), epoch, 0),
+        kind: EVENT_DEPOSIT_CENSUS.to_string(),
+        era: era.clone(),
+        epoch,
+        sim_time_s: t1,
+        pos_unit: None,
+        causes: vec![inp.energy_event],
+        payload: serde_json::to_value(&census)?,
+    });
     log.digest("minerals", "deposits", &st.deposits)?;
     Ok(())
+}
+
+/// Weathering children of exhumed sulfide bodies: iron gossan caps where a body crops out and
+/// its sulfides oxidize above the water table, and supergene chalcocite blankets where copper
+/// leached from the oxidized cap reprecipitates below it (each once per parent).
+fn supergene_children(
+    ctx: &EngineContext,
+    st: &mut CoupledState,
+    inp: &FeatureInputs<'_>,
+    index: &BTreeMap<StableId, usize>,
+    frame: &ScoreFrame,
+    events: &mut Vec<CausalEvent>,
+) -> DeepTimeResult<()> {
+    let t1 = inp.t1;
+    let dt = inp.t1 - inp.t0;
+    let epoch = inp.epoch;
+    let seed = ctx.params.seed();
+    let sys_k = ctx.deposits.systems.clone();
+    let blanket_type = ctx
+        .deposits
+        .type_of(DepositKind::SupergeneCuBlanket)?
+        .clone();
+    let mut children: Vec<(usize, usize, MineralBody, f64, &'static str)> = Vec::new();
+    for k in 0..st.deposits.len() {
+        let d = &st.deposits[k];
+        if d.header.death_time_s.is_some() || d.header.birth_time_s >= t1 {
+            continue;
+        }
+        let Some(profile) = d.deposit.profile.as_ref() else {
+            continue;
+        };
+        let Some(&c) = index.get(&d.header.host_carrier_id) else {
+            continue;
+        };
+        let parent_type = ctx.deposits.type_of(d.deposit.kind)?;
+        let top = profile.top_depth_m;
+        let height = 2.0 * profile.body.rz_m;
+        let wt = water_table_depth_m(ctx, st, c);
+        let host = st.carriers.stable_id[c];
+        let eroded = st.structure.get(&host).map_or(0.0, |s| s.eroded_m);
+        let erosion = if t1 > 0.0 { eroded.max(0.0) / t1 } else { 0.0 };
+        let uplift = if dt > 0.0 {
+            (st.surface.elevation_m[c] - st.surface.previous_elevation_m[c]).max(0.0) / dt
+        } else {
+            0.0
+        };
+        let incision = if t1 > 0.0 {
+            st.hydro.incision_m[c].max(0.0) / t1
+        } else {
+            0.0
+        };
+        let drawdown = uplift + incision;
+        let parent = d.header.stable_id;
+        // Gossan: the type forms one when exposed; its iron is the parent's sulfide iron.
+        if parent_type.geometry.gossan_rock.is_some()
+            && top <= 0.0
+            && parent_type.sulfide_fe_fraction > 0.0
+            && !st.has_feature("iron_gossan", parent)
+        {
+            let oxidized = ((wt - top) / height).clamp(0.0, 1.0);
+            let sys = MineralSystem::SupergeneCap {
+                weatherable_iron_kg: profile.ore_tonnage_t
+                    * 1_000.0
+                    * parent_type.sulfide_fe_fraction
+                    * oxidized
+                    * d.remaining_kg()
+                    / d.original_tonnage_kg(),
+                oxidation_rate_s_inv: sys_k.sulfide_oxidation_rate_s,
+                water_table_depth_m: wt,
+                burial_depth_m: top,
+                drawdown_m_s: drawdown,
+                erosion_m_s: erosion,
+            };
+            let (_, kg) = sys.yield_kg(dt)?;
+            if kg > 0.0 {
+                let extent = ctx
+                    .deposits
+                    .type_of(DepositKind::IronGossan)?
+                    .vertical_extent_m;
+                let body = child_body(
+                    ctx,
+                    st,
+                    d,
+                    c,
+                    DepositKind::IronGossan,
+                    kg,
+                    extent,
+                    epoch,
+                    t1,
+                )?;
+                children.push((k, c, body, kg, "iron_gossan"));
+            }
+        }
+        // Supergene blanket over copper bodies whose type lists one.
+        let blanket_child = parent_type
+            .geometry
+            .children
+            .iter()
+            .any(|(id, _)| *id == blanket_type.id);
+        if let Some(w) = blanket_type.weathering
+            && blanket_child
+            && profile.primary_commodity == "copper"
+            && !st.has_feature("supergene_cu_blanket", parent)
+        {
+            let precip_mm = st.climate.precip_m_s[c].max(0.0) * YEAR_S * 1_000.0;
+            let window = top <= w.max_top_depth_m
+                && wt >= w.min_water_table_m
+                && (w.precip_mm[0]..=w.precip_mm[1]).contains(&precip_mm)
+                && erosion * 3.155_76e13 <= w.max_erosion_m_myr;
+            let leached = (wt - top).min(w.leach_depth_m).max(0.0);
+            let sys = MineralSystem::SupergeneBlanket {
+                leachable_cu_kg: d.remaining_kg() * (leached / height).clamp(0.0, 1.0),
+                oxidation_rate_s_inv: sys_k.sulfide_oxidation_rate_s,
+                efficiency: sys_k.supergene_leach_efficiency,
+                water_table_depth_m: wt,
+                burial_depth_m: top,
+                drawdown_m_s: drawdown,
+                erosion_m_s: erosion,
+            };
+            let (_, kg) = sys.yield_kg(dt)?;
+            if window && kg > 0.0 && kg <= d.remaining_kg() {
+                children.push((
+                    k,
+                    c,
+                    child_body(
+                        ctx,
+                        st,
+                        d,
+                        c,
+                        DepositKind::SupergeneCuBlanket,
+                        kg,
+                        top + leached,
+                        epoch,
+                        t1,
+                    )?,
+                    kg,
+                    "supergene_cu_blanket",
+                ));
+            }
+        }
+    }
+    for (k, c, mut child, kg, tag) in children {
+        let parent = st.deposits[k].header.stable_id;
+        let parent_profile = st.deposits[k].deposit.profile.clone();
+        let parent_type = ctx.deposits.type_of(st.deposits[k].deposit.kind)?.clone();
+        let mut profile = profile_for(ctx, st, frame, &child, c, kg, None, t1)?;
+        if tag == "supergene_cu_blanket" {
+            // The blanket's grade is the parent's grade enriched by the weathering window's
+            // factor (deposits.json `weathering.grade_mult`), capped by chalcocite.
+            if let (Some(pp), Some(w)) = (&parent_profile, blanket_type.weathering) {
+                let rng = Philox4x64::new(seed, "core.v3.supergene_grade", parent.0, 0);
+                let mult = w.grade_mult[0] + (w.grade_mult[1] - w.grade_mult[0]) * rng.f64(0);
+                let grade = (pp.grade * mult).min(ctx.deposits.max_fraction("copper")?);
+                let ore_t = kg / 1_000.0 / grade;
+                profile.grade = grade;
+                profile.ore_tonnage_t = ore_t;
+                if let Some(p) = profile.products.first_mut() {
+                    p.grade = grade;
+                    p.grade_reported = grade / 0.01;
+                    p.grade_reported_unit = "percent".into();
+                    p.tonnage_t = kg / 1_000.0;
+                    p.grade_basis = format!("weathering: parent grade x {mult:.3}");
+                }
+                profile.products.truncate(1);
+                profile.body =
+                    blanket_type.body(ore_t, profile.body.yaw_deg, &rng, &profile.body.rock_key)?;
+            }
+            st.deposits[k].transfer_to_child(kg, t1)?;
+        }
+        child.deposit.profile = Some(profile);
+        child.refresh_depth(&st.carriers.strata[c], t1)?;
+        let cap_rock = if tag == "iron_gossan" {
+            parent_type
+                .geometry
+                .gossan_rock
+                .clone()
+                .unwrap_or_else(|| "deeptime:ironstone".into())
+        } else {
+            "deeptime:saprolite".into()
+        };
+        let cap_name = if tag == "iron_gossan" {
+            "gossan_cap"
+        } else {
+            "leached_cap"
+        };
+        let thickness = 2.0 * child.deposit.profile.as_ref().map_or(0.0, |p| p.body.rz_m);
+        if let Some(pp) = st.deposits[k].deposit.profile.as_mut() {
+            pp.body.add_cap(cap_name, &cap_rock, None, thickness);
+        }
+        let host = st.carriers.stable_id[c];
+        let ev = formation_event(
+            ctx,
+            &format!("mineral.{tag}_formed"),
+            StableId(host.0 ^ parent.0),
+            &inp.era,
+            epoch,
+            t1,
+            st.carriers.pos_unit[c],
+            vec![st.deposits[k].deposit.provenance.source_event],
+            serde_json::json!({
+                "parent_deposit_id": parent.0,
+                "tonnage_kg": kg,
+                "deposit_kind": child.deposit.kind.slug(),
+            }),
+        );
+        child.deposit.provenance.source_event = ev.stable_id;
+        st.mark_feature(tag, parent);
+        st.deposits.push(child);
+        events.push(ev);
+    }
+    Ok(())
+}
+
+/// A weathering child of `parent` in the parent's host column, its lens centred `depth_m` below
+/// the surface: a gossan at the surface, a supergene blanket under its leached cap.
+#[allow(clippy::too_many_arguments)]
+fn child_body(
+    ctx: &EngineContext,
+    st: &CoupledState,
+    parent: &MineralBody,
+    c: usize,
+    kind: DepositKind,
+    kg: f64,
+    depth_m: f64,
+    epoch: u64,
+    t1: f64,
+) -> DeepTimeResult<MineralBody> {
+    let stack = &st.carriers.strata[c];
+    let lens = match kind {
+        DepositKind::SupergeneCuBlanket => lens_at_depth(stack, depth_m),
+        _ => host_lens(stack, depth_m),
+    }
+    .ok_or_else(|| DeepTimeError::invalid_config("weathering child has no host unit"))?;
+    let mut header = deposit_header(
+        ctx,
+        &st.carriers,
+        c,
+        &kind.slug(),
+        &parent.header.era,
+        epoch,
+        t1,
+    );
+    header.stable_id = StableId::derive_u64(
+        &format!("core.v3.child.{}", kind.slug()),
+        ctx.params.seed(),
+        epoch,
+        parent.header.stable_id.0,
+    );
+    let prov = MineralProvenance {
+        // Replaced by the child's own formation event before publication.
+        source_event: parent.deposit.provenance.source_event,
+        energy_driver: parent.deposit.provenance.energy_driver,
+        pathway_structure: parent.deposit.provenance.pathway_structure,
+        trap_formation: lens.host_formation_id,
+        preservation_note: format!("{} over {}", kind.slug(), parent.header.stable_id),
+    };
+    MineralBody::form_child(header, kind, lens, stack, kg, prov, parent.header.stable_id)
 }
 
 fn petroleum(

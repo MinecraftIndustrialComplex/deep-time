@@ -817,3 +817,481 @@ fn rewound_kitchen_maturity_is_an_error_not_negative_expulsion() {
     let total = before.ungenerated_kg() + before.retained_kg() + expelled;
     assert!((total - 100.0).abs() < 1e-12);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Deposit catalog, grades, bodies, scorecards, children, new systems, census.
+// ---------------------------------------------------------------------------------------------
+
+use crate::catalog::{DepositCatalog, Emplacement, inv_norm_cdf, norm_cdf};
+use crate::census::deposit_census;
+use deeptime_runtime::Philox4x64;
+
+fn catalog() -> DepositCatalog {
+    DepositCatalog::earthlike().unwrap()
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+#[test]
+fn normal_cdf_and_quantile_invert_each_other() {
+    for &z in &[-3.0, -1.2816, 0.0, 0.5, 1.2816, 2.5] {
+        let p = norm_cdf(z);
+        assert!((inv_norm_cdf(p) - z).abs() < 1e-5, "z {z} p {p}");
+    }
+    assert!((norm_cdf(1.2816) - 0.9).abs() < 1e-4);
+}
+
+/// Every kind binds to a type; USGS models supply the grades they publish (with units) and the
+/// design values fill only what USGS lacks.
+#[test]
+fn catalog_binds_every_kind_and_reads_the_usgs_models() {
+    let cat = catalog();
+    for kind in DepositKind::ALL {
+        let t = cat.type_of(kind).unwrap();
+        assert_eq!(t.products[0].role, "primary", "{kind:?}");
+        assert!(t.ore_density_t_m3 > 0.0);
+    }
+    let porphyry = cat.type_of(DepositKind::PorphyryCuAu).unwrap();
+    assert_eq!(porphyry.id, "deeptime:porphyry_cu_mo_au");
+    assert_eq!(porphyry.emplacement, Emplacement::Epigenetic);
+    assert_eq!(porphyry.geometry.shape, "porphyry_stock");
+    let cu = &porphyry.grades["cu_pct"];
+    assert!(cu.basis.starts_with("usgs:porphyry_cu"), "{}", cu.basis);
+    assert_eq!((cu.p90, cu.p50, cu.p10), (0.24, 0.44, 0.75));
+    assert_eq!(cu.unit.label(), "percent");
+    let au = &porphyry.grades["au_gpt"];
+    assert_eq!(au.unit.label(), "g/t");
+    assert!((au.presence - 0.6066).abs() < 1e-9);
+    assert!(cat.usgs("porphyry_cu").unwrap().n_deposits == Some(422));
+    // USGS publishes no supergene distribution: the design values are used and labelled.
+    let blanket = cat.type_of(DepositKind::SupergeneCuBlanket).unwrap();
+    assert!(blanket.grades["cu_pct"].basis.starts_with("design:"));
+    assert!(blanket.weathering.is_some());
+    for (kind, id) in [
+        (DepositKind::Sedex, "deeptime:sedex_zn_pb"),
+        (DepositKind::ImpactDiamond, "deeptime:impact_diamond"),
+        (
+            DepositKind::ImpactHydrothermalCuZnAu,
+            "deeptime:impact_hydrothermal_cu_zn_au",
+        ),
+        (DepositKind::ImpactBasinU, "deeptime:impact_basin_u"),
+        (DepositKind::IronGossan, "deeptime:iron_gossan"),
+        (DepositKind::OrogenicAu, "deeptime:orogenic_au"),
+        (DepositKind::Vms, "deeptime:vms_cu_zn"),
+    ] {
+        assert_eq!(cat.type_of(kind).unwrap().id, id);
+    }
+    let sedex = cat.type_of(DepositKind::Sedex).unwrap();
+    assert!(sedex.grades["zn_pct"].basis.starts_with("usgs:sedex_zn_pb"));
+    // Every rock a body names is a catalog rock.
+    let mats = MaterialCatalog::earthlike_default().unwrap();
+    for key in cat.rock_keys() {
+        mats.resolve(&key).unwrap();
+    }
+}
+
+/// Keyed grades follow the USGS percentiles, honour presence, never exceed the stoichiometric
+/// ceiling, and size the ore as contained mass over grade.
+#[test]
+fn realized_grades_follow_percentiles_presence_and_ceilings() {
+    let cat = catalog();
+    let porphyry = cat.type_of(DepositKind::PorphyryCuAu).unwrap();
+    let mut cu = Vec::new();
+    let mut mo_present = 0usize;
+    let draws = 3_000u64;
+    for k in 0..draws {
+        let rng = Philox4x64::new(7, "test.grade", k, 0);
+        let r = porphyry.realize(&cat, 1.0e9, &rng).unwrap();
+        assert_eq!(r.primary_commodity, "copper");
+        assert!(r.grade > 0.0 && r.grade <= 0.798);
+        assert!((r.ore_tonnage_t - 1.0e9 / 1_000.0 / r.grade).abs() <= 1e-6 * r.ore_tonnage_t);
+        assert!((r.products[0].tonnage_t - 1.0e6).abs() < 1e-3);
+        cu.push(r.grade);
+        if r.products.iter().any(|p| p.commodity == "molybdenum") {
+            mo_present += 1;
+        }
+        for p in &r.products {
+            assert!((p.tonnage_t - p.grade * r.ore_tonnage_t).abs() <= 1e-9 * r.ore_tonnage_t);
+        }
+    }
+    let m = median(cu);
+    assert!((m - 0.0044).abs() < 0.0005, "median Cu grade {m}");
+    let share = mo_present as f64 / draws as f64;
+    assert!((share - 0.5403).abs() < 0.04, "Mo presence {share}");
+    // Banded iron: p10 is 66 % Fe, so an untruncated log-normal would exceed magnetite.
+    let bif = cat.type_of(DepositKind::Bif).unwrap();
+    let mut max_fe: f64 = 0.0;
+    for k in 0..draws {
+        let rng = Philox4x64::new(9, "test.grade", k, 0);
+        max_fe = max_fe.max(bif.realize(&cat, 1.0e12, &rng).unwrap().grade);
+    }
+    assert!(max_fe <= 0.724 && max_fe > 0.6, "max Fe {max_fe}");
+    // Bulk commodities are their own ore.
+    let coal = cat.type_of(DepositKind::Coal).unwrap();
+    let r = coal
+        .realize(&cat, 5.0e9, &Philox4x64::new(1, "t", 0, 0))
+        .unwrap();
+    assert_eq!(r.grade, 1.0);
+    assert!((r.ore_tonnage_t - 5.0e6).abs() < 1e-6);
+}
+
+/// The body holds the ore volume in the type's aspect, with the type's zoning (alteration halo
+/// included) and caps added once.
+#[test]
+fn bodies_hold_the_ore_volume_with_the_type_zoning() {
+    let cat = catalog();
+    let porphyry = cat.type_of(DepositKind::PorphyryCuAu).unwrap();
+    let rng = Philox4x64::new(3, "test.body", 0, 0);
+    let mut body = porphyry
+        .body(2.7e9, 30.0, &rng, "deeptime:granodiorite")
+        .unwrap();
+    assert_eq!(body.shape, "porphyry_stock");
+    let v = 4.0 / 3.0 * std::f64::consts::PI * body.rx_m * body.ry_m * body.rz_m;
+    assert!((v - 1.0e9).abs() < 1e-6 * 1.0e9, "volume {v}");
+    assert!((body.rz_m / body.rx_m - 1.43).abs() < 1e-9);
+    assert_eq!(body.yaw_deg, 30.0);
+    let halo = body
+        .zones
+        .iter()
+        .find(|z| z.name == "propylitic_halo")
+        .unwrap();
+    assert_eq!(halo.rock_key, "deeptime:greenstone");
+    assert!(halo.commodity.is_none());
+    let core = body
+        .zones
+        .iter()
+        .find(|z| z.name == "potassic_core")
+        .unwrap();
+    assert_eq!(core.commodity.as_deref(), Some("copper"));
+    assert_eq!(core.rock_key, "deeptime:granodiorite");
+    body.add_cap("gossan_cap", "deeptime:ironstone", None, 40.0);
+    body.add_cap("gossan_cap", "deeptime:ironstone", None, 40.0);
+    assert_eq!(body.zones.iter().filter(|z| z.position == "cap").count(), 1);
+    let coal = cat.type_of(DepositKind::Coal).unwrap();
+    let seam = coal.body(1.0e9, 0.0, &rng, "deeptime:coal").unwrap();
+    assert_eq!(seam.shape, "stratiform_blanket");
+    assert!(seam.rz_m < 1e-3 * seam.rx_m);
+}
+
+fn profiled(cat: &DepositCatalog, id: u64, kind: DepositKind, stack: &StrataStack) -> MineralBody {
+    let lens = Lens {
+        host_formation_id: StableId(17),
+        offset_m: 20.0,
+        thickness_m: 10.0,
+    };
+    let body = MineralBody::form(header(id, 0.0), kind, lens, stack, 1.0e9, provenance()).unwrap();
+    let t = cat.type_of(kind).unwrap();
+    let rng = Philox4x64::new(1, "test.profile", id, 0);
+    let r = t.realize(cat, 1.0e9, &rng).unwrap();
+    let geometry = t
+        .body(r.ore_tonnage_t, 0.0, &rng, "deeptime:granite")
+        .unwrap();
+    let profile = DepositProfile {
+        deposit_type: t.id.clone(),
+        primary_commodity: r.primary_commodity,
+        grade: r.grade,
+        ore_tonnage_t: r.ore_tonnage_t,
+        ore_density_t_m3: r.ore_density_t_m3,
+        products: r.products,
+        scores: SystemScores::new(0.4, 0.9, 0.7, 1.0, 0.8, 1.0).unwrap(),
+        body: geometry,
+        top_depth_m: 0.0,
+        bottom_depth_m: 1.0,
+        depth_time_s: 0.0,
+        emplacement: t.emplacement,
+    };
+    let mut body = body.with_profile(profile);
+    body.refresh_depth(stack, 0.0).unwrap();
+    body
+}
+
+/// The published payload carries the unified schema and round-trips.
+#[test]
+fn profile_payload_carries_the_unified_schema_and_round_trips() {
+    let cat = catalog();
+    let stack = StrataStack {
+        units: vec![unit(17, 100.0), unit(18, 50.0)],
+        truncation_index: 2,
+    };
+    let body = profiled(&cat, 30, DepositKind::PorphyryCuAu, &stack);
+    let s = &body.deposit.profile.as_ref().unwrap().scores;
+    assert_eq!(s.limiting, "source");
+    assert!((s.favourability - 0.4 * 0.9 * 0.7 * 0.8).abs() < 1e-12);
+    assert!(SystemScores::new(1.2, 1.0, 1.0, 1.0, 1.0, 1.0).is_err());
+    let rec = body.to_anchored_record().unwrap();
+    let deeptime_runtime::AnchoredPayload::Json(v) = &rec.payload else {
+        panic!("json payload")
+    };
+    for key in [
+        "kind",
+        "deposit_kind",
+        "host_formation_id",
+        "offset_m",
+        "thickness_m",
+        "original_tonnage_kg",
+        "remaining_tonnage_kg",
+        "parent_deposit_id",
+        "provenance",
+        "top_depth_m",
+        "bottom_depth_m",
+        "primary_commodity",
+        "grade",
+        "products",
+        "scores",
+        "body",
+    ] {
+        assert!(v.get(key).is_some(), "payload lacks {key}: {v}");
+    }
+    assert_eq!(v["deposit_kind"], "porphyry_cu_au");
+    for key in [
+        "favourability",
+        "source",
+        "driver",
+        "pathway",
+        "trap",
+        "host",
+        "clock",
+        "limiting",
+    ] {
+        assert!(v["scores"].get(key).is_some(), "scores lack {key}");
+    }
+    for key in ["shape", "rx_m", "ry_m", "rz_m", "yaw_deg", "zones"] {
+        assert!(v["body"].get(key).is_some(), "body lacks {key}");
+    }
+    assert!(v["bottom_depth_m"].as_f64().unwrap() > v["top_depth_m"].as_f64().unwrap());
+    // Lens centre: 50 m cover + (100 - 25) m of host above the lens centre.
+    let rz = v["body"]["rz_m"].as_f64().unwrap();
+    assert!((v["bottom_depth_m"].as_f64().unwrap() - (125.0 + rz)).abs() < 1e-6);
+    let back = MineralBody::from_anchored_record(&rec).unwrap();
+    assert_eq!(back.deposit.profile, body.deposit.profile);
+    assert_eq!(back.remaining_kg(), body.remaining_kg());
+}
+
+/// A supergene blanket debits its parent, needs one, and the ledger survives archiving.
+#[test]
+fn supergene_children_debit_their_parent_and_require_one() {
+    let cat = catalog();
+    let stack = StrataStack {
+        units: vec![unit(17, 100.0), unit(18, 50.0)],
+        truncation_index: 2,
+    };
+    let mut parent = profiled(&cat, 40, DepositKind::PorphyryCuAu, &stack);
+    let lens = Lens {
+        host_formation_id: StableId(18),
+        offset_m: 10.0,
+        thickness_m: 5.0,
+    };
+    assert!(
+        MineralBody::form(
+            header(41, 1.0),
+            DepositKind::SupergeneCuBlanket,
+            lens,
+            &stack,
+            1.0,
+            provenance()
+        )
+        .is_err()
+    );
+    parent.transfer_to_child(2.5e8, 1.0).unwrap();
+    assert_eq!(parent.remaining_kg(), 7.5e8);
+    assert!(parent.transfer_to_child(1.0e9, 1.0).is_err());
+    let child = MineralBody::form_child(
+        header(41, 1.0),
+        DepositKind::SupergeneCuBlanket,
+        lens,
+        &stack,
+        2.5e8,
+        provenance(),
+        StableId(40),
+    )
+    .unwrap();
+    assert_eq!(child.deposit.parent_deposit_id, Some(StableId(40)));
+    let back = MineralBody::from_anchored_record(&child.to_anchored_record().unwrap()).unwrap();
+    assert_eq!(back.deposit.kind, DepositKind::SupergeneCuBlanket);
+    let back = MineralBody::from_anchored_record(&parent.to_anchored_record().unwrap()).unwrap();
+    assert_eq!(back.remaining_kg(), 7.5e8);
+    assert_eq!(back.transferred_kg(), 2.5e8);
+    // Erosion cannot take what the children already hold.
+    let mut gone = stack.clone();
+    gone.truncation_index = 0;
+    let mut p = back;
+    assert_eq!(p.erode(&gone, 2.0).unwrap().removed_kg(), 7.5e8);
+    assert!(p.header.death_time_s.is_some());
+    assert_eq!(p.deposit.fate, Some(DepositFate::Eroded));
+    // A gossan may cap a parent or stand alone.
+    MineralBody::form(
+        header(42, 1.0),
+        DepositKind::IronGossan,
+        lens,
+        &stack,
+        1.0,
+        provenance(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn child_and_impact_systems_follow_their_physics() {
+    let dt = MYR;
+    let blanket = |burial: f64, drawdown: f64| MineralSystem::SupergeneBlanket {
+        leachable_cu_kg: 1.0e9,
+        oxidation_rate_s_inv: 3.17e-14,
+        efficiency: 0.5,
+        water_table_depth_m: 100.0,
+        burial_depth_m: burial,
+        drawdown_m_s: drawdown,
+        erosion_m_s: 1.0e-12,
+    };
+    let (kind, kg) = blanket(0.0, 2.0e-12).yield_kg(dt).unwrap();
+    assert_eq!(kind, DepositKind::SupergeneCuBlanket);
+    let expect = 1.0e9 * 0.5 * (1.0 - (-3.17e-14 * dt).exp());
+    assert!((kg - expect).abs() < 1e-6 * expect);
+    assert_eq!(blanket(150.0, 2.0e-12).yield_kg(dt).unwrap().1, 0.0);
+    assert_eq!(blanket(0.0, 0.0).yield_kg(dt).unwrap().1, 0.0);
+    let shock = |p: f64| MineralSystem::ImpactShock {
+        target_carbon_kg: 1.0e10,
+        conversion: 0.01,
+        peak_pressure_pa: p,
+        transformation_pressure_pa: 3.0e10,
+    };
+    assert_eq!(
+        shock(1.0e11).yield_kg(dt).unwrap(),
+        (DepositKind::ImpactDiamond, 1.0e8)
+    );
+    assert_eq!(shock(1.0e11).yield_kg(10.0 * dt).unwrap().1, 1.0e8);
+    assert_eq!(shock(1.0e10).yield_kg(dt).unwrap().1, 0.0);
+    let hydro = |wet: bool| MineralSystem::ImpactHydrothermal {
+        melt_mass_kg: 1.0e13,
+        melt_heat_j_kg: 1.6e6,
+        fluid_heat_j_kg: 1.05e6,
+        fluid_density_kg_m3: 1_000.0,
+        metal_kg_m3: 0.01,
+        water_present: wet,
+    };
+    let (k, kg) = hydro(true).yield_kg(dt).unwrap();
+    assert_eq!(k, DepositKind::ImpactHydrothermalCuZnAu);
+    assert!((kg - 1.0e13 * 1.6e6 / 1.05e6 / 1_000.0 * 0.01).abs() < 1e-3);
+    assert_eq!(hydro(false).yield_kg(dt).unwrap().1, 0.0);
+    let roll = |o2: f64, reduced: bool| MineralSystem::ImpactRollFront {
+        darcy_flux_m_s: 1.0e-9,
+        cross_section_m2: 1.0e7,
+        uranium_kg_m3: 1.0e-4,
+        felsic_basement: true,
+        reduced_trap: reduced,
+        oxygen_pa: o2,
+        mobility_oxygen_pa: 212.0,
+    };
+    let (k, kg) = roll(21_000.0, true).yield_kg(dt).unwrap();
+    assert_eq!(k, DepositKind::ImpactBasinU);
+    assert!((kg - 1.0e-9 * 1.0e7 * 1.0e-4 * dt).abs() < 1e-6);
+    assert_eq!(roll(10.0, true).yield_kg(dt).unwrap().1, 0.0);
+    assert_eq!(roll(21_000.0, false).yield_kg(dt).unwrap().1, 0.0);
+    // SEDEX: exhalation into an euxinic basin along an active growth fault.
+    let sedex = |euxinic: bool| MineralSystem::ForelandBrine {
+        flow: BrineFlow {
+            permeability_m2: 1.0e-13,
+            viscosity_pa_s: 1.0e-3,
+            density_kg_m3: 1_100.0,
+            gravity_m_s2: 9.81,
+            head_drop_m: 800.0,
+            path_m: 6.0e5,
+        },
+        cross_section_m2: 1.0e6,
+        metal_kg_m3: 0.01,
+        oxidized_brine: true,
+        trap: BrineTrap::SeafloorExhalation {
+            euxinic_basin: euxinic,
+            growth_fault: true,
+        },
+    };
+    let (k, kg) = sedex(true).yield_kg(dt).unwrap();
+    assert_eq!(k, DepositKind::Sedex);
+    assert!(kg > 0.0);
+    assert_eq!(sedex(false).yield_kg(dt).unwrap().1, 0.0);
+}
+
+/// The census counts formation, survival, exposure and every fate per kind.
+#[test]
+fn census_counts_formation_survival_and_fates() {
+    let cat = catalog();
+    let stack = StrataStack {
+        units: vec![unit(17, 100.0), unit(18, 50.0)],
+        truncation_index: 2,
+    };
+    let mut alive = profiled(&cat, 50, DepositKind::PorphyryCuAu, &stack);
+    alive.header.birth_time_s = 5.0;
+    let mut eroded = profiled(&cat, 51, DepositKind::PorphyryCuAu, &stack);
+    let mut gone = stack.clone();
+    gone.truncation_index = 0;
+    eroded.erode(&gone, 3.0).unwrap();
+    let mut subducted = profiled(&cat, 52, DepositKind::Coal, &stack);
+    subducted.end(4.0, DepositFate::Subducted);
+    let mut permissive = BTreeMap::new();
+    permissive.insert(DepositKind::PorphyryCuAu, 7);
+    let c = deposit_census(&[alive, eroded, subducted], 2, 4.0, 6.0, &permissive);
+    let p = &c.kinds["porphyry_cu_au"];
+    assert_eq!(
+        (p.formed, p.formed_this_epoch, p.alive, p.eroded),
+        (2, 1, 1, 1)
+    );
+    assert_eq!(p.permissive_cells, 7);
+    assert_eq!(p.exposed + p.buried, 1);
+    assert!(p.mean_favourability > 0.0);
+    assert_eq!(c.kinds["coal"].subducted, 1);
+    assert_eq!(c.kinds.len(), DepositKind::ALL.len());
+    assert_eq!(c.totals.formed, 3);
+    assert_eq!(c.kinds["impact_diamond"].formed, 0);
+}
+
+/// Formation-link-only observations never list a wonder, and never fail the registry.
+#[test]
+fn formation_link_observations_list_no_wonder() {
+    let mut m = read_model();
+    m.events.push(CausalEvent {
+        stable_id: StableId(5),
+        kind: "landforms.arc_volcano_formed".into(),
+        era: SimEra::DeepTime,
+        epoch: 1,
+        sim_time_s: 1.0,
+        pos_unit: Some([1.0, 0.0, 0.0]),
+        causes: vec![],
+        payload: serde_json::Value::Null,
+    });
+    for (i, metrics) in [
+        LandformMetrics::VolcanicConstruction {
+            edifice_height_m: 2_500.0,
+            base_radius_m: 15_000.0,
+        },
+        LandformMetrics::ImpactExcavation {
+            rim_diameter_m: 30_000.0,
+            depth_m: 900.0,
+        },
+        LandformMetrics::AeolianAccumulation {
+            erg_area_m2: 1.0e9,
+            dune_height_m: 60.0,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let anchor = header(60 + i as u64, 1.0);
+        let obs = LandformObservation {
+            formation_event: StableId(5),
+            metrics,
+        };
+        m.anchored_payloads.insert(
+            anchor.stable_id,
+            serde_json::json!({ "landform_observation": obs }),
+        );
+        m.anchored_headers.push(anchor);
+    }
+    assert!(
+        WonderRegistry::from_read_model(&m)
+            .unwrap()
+            .wonders
+            .is_empty()
+    );
+}

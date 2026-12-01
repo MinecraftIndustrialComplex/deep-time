@@ -17,7 +17,8 @@ use deeptime_physics::minerals::deposits::MineralBody;
 use deeptime_physics::minerals::petroleum::{MigrationNetwork, OilKitchen};
 use deeptime_physics::structure::DatedEvent;
 use deeptime_physics::tectonics::{
-    BoundaryClass, BoundarySegment, BoundaryState, SlabState, TrenchLedger,
+    BoundaryClass, BoundarySegment, BoundaryState, PlatePartition, PlateTracker, SlabState,
+    TrenchLedger,
 };
 use deeptime_runtime::{AnchoredStore, CarrierStore};
 use serde::{Deserialize, Serialize};
@@ -67,10 +68,12 @@ impl SegmentTracker {
 
     /// Inherits the identity of the previous same-class segment with the largest cell overlap
     /// (each previous identity inherited at most once, ties to the earlier segment) and emits
-    /// namespaced `tectonics.boundary_born.*` / `tectonics.boundary_ended.*` events.
+    /// namespaced `tectonics.boundary_born.*` / `tectonics.boundary_ended.*` events, each placed
+    /// at the segment's centroid ([`segment_centroid`] over the mesh cell centres `cell_pos`).
     pub fn assign(
         &mut self,
         state: &mut BoundaryState,
+        cell_pos: &[[f64; 3]],
         era: &SimEra,
         epoch: u64,
         sim_time_s: f64,
@@ -109,6 +112,7 @@ impl SegmentTracker {
                         self.seed,
                         format!("tectonics.boundary_born.{}", seg.class.slug()),
                         seg,
+                        cell_pos,
                         causes,
                         era,
                         epoch,
@@ -123,6 +127,7 @@ impl SegmentTracker {
                     self.seed,
                     format!("tectonics.boundary_ended.{}", prev.class.slug()),
                     prev,
+                    cell_pos,
                     vec![prev.id],
                     era,
                     epoch,
@@ -136,10 +141,32 @@ impl SegmentTracker {
     }
 }
 
+/// Normalized centroid of a boundary segment: the unit mean of its member cell centres.
+///
+/// A segment whose member centres cancel out (a closed great-circle girdle, or an empty
+/// segment) has no centroid; it is placed at its first member cell, so every boundary event
+/// that names member cells has a position. `None` only for a segment without cells.
+pub fn segment_centroid(cell_pos: &[[f64; 3]], cells: &[u32]) -> Option<[f64; 3]> {
+    let first = cell_pos.get(*cells.first()? as usize).copied()?;
+    let mut s = [0.0f64; 3];
+    for &c in cells {
+        let p = cell_pos.get(c as usize)?;
+        s = [s[0] + p[0], s[1] + p[1], s[2] + p[2]];
+    }
+    let norm = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+    if norm > 1e-9 * cells.len() as f64 {
+        Some([s[0] / norm, s[1] / norm, s[2] / norm])
+    } else {
+        Some(first)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn segment_event(
     seed: u64,
     kind: String,
     seg: &BoundarySegment,
+    cell_pos: &[[f64; 3]],
     causes: Vec<StableId>,
     era: &SimEra,
     epoch: u64,
@@ -153,7 +180,7 @@ fn segment_event(
         era: era.clone(),
         epoch,
         sim_time_s,
-        pos_unit: None,
+        pos_unit: segment_centroid(cell_pos, &seg.cells),
         causes,
         payload: serde_json::json!({
             "segment": seg.id.0,
@@ -161,6 +188,7 @@ fn segment_event(
             "length_m": seg.length_m,
             "mean_convergence_m_s": seg.mean_convergence_m_s,
             "cells": seg.cells.len(),
+            "member_cells": seg.cells,
         }),
     }
 }
@@ -186,6 +214,13 @@ pub struct TectonicCarried {
     pub arc_volcanic_line: Vec<f64>,
     pub last_arc_m3_s: f64,
     pub lithosphere_thickness_m: Vec<f64>,
+    /// Plate identity of the last solve (rigid interiors between boundary zones, persistent
+    /// labels, least-squares Euler vectors). Diagnostic only: nothing feeds it back into the
+    /// sheet. Absent (empty) in checkpoints written before plate identity existed.
+    #[serde(default)]
+    pub plates: PlatePartition,
+    #[serde(default)]
+    pub plate_tracker: PlateTracker,
 }
 
 /// Per-cell surface and column state (cell-indexed, `6 N^2`).

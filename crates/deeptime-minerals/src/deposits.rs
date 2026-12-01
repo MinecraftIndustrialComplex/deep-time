@@ -17,7 +17,7 @@ const ANCHOR_UNIT_TOLERANCE: f64 = 1e-9;
 /// Viles 1994, via science chapter 06 section 2.11); colder water forms tufa.
 const TRAVERTINE_MIN_TEMPERATURE_K: f64 = 293.15;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DepositKind {
     Bif,
@@ -32,7 +32,156 @@ pub enum DepositKind {
     PaleoPlacer,
     ImpactNiCu,
     GeothermalTravertine,
+    SupergeneCuBlanket,
+    ImpactDiamond,
+    ImpactHydrothermalCuZnAu,
+    ImpactBasinU,
 }
+
+impl DepositKind {
+    pub const ALL: [Self; 16] = [
+        Self::Bif,
+        Self::PorphyryCuAu,
+        Self::IronGossan,
+        Self::OrogenicAu,
+        Self::Vms,
+        Self::MvtPbZn,
+        Self::Sedex,
+        Self::Coal,
+        Self::PetroleumTrap,
+        Self::PaleoPlacer,
+        Self::ImpactNiCu,
+        Self::GeothermalTravertine,
+        Self::SupergeneCuBlanket,
+        Self::ImpactDiamond,
+        Self::ImpactHydrothermalCuZnAu,
+        Self::ImpactBasinU,
+    ];
+
+    /// Children that only exist as the product of a parent body's mass transfer.
+    pub fn requires_parent(self) -> bool {
+        matches!(self, Self::PaleoPlacer | Self::SupergeneCuBlanket)
+    }
+
+    /// Kinds that may record a parent body (an iron gossan caps a parent sulfide body when one
+    /// exists, or forms over weathered country rock without one).
+    pub fn accepts_parent(self) -> bool {
+        self.requires_parent() || self == Self::IronGossan
+    }
+
+    /// The serialized name (`porphyry_cu_au`, `impact_basin_u`, ...).
+    pub fn slug(self) -> String {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::String(s)) => s,
+            _ => format!("{self:?}"),
+        }
+    }
+}
+
+/// Why a deposit record ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepositFate {
+    /// Erosion removed the last of its mineralization.
+    Eroded,
+    /// Its host formation left the stack (truncated away, or reworked by reconciliation).
+    HostRemoved,
+    /// Its host carrier was consumed at a trench.
+    Subducted,
+    /// Its whole mass moved into child bodies.
+    Consumed,
+}
+
+/// Mineral-system scorecard of a deposit's formation: each term in `[0, 1]`, the favourability
+/// their product, and `limiting` the smallest term. Diagnostic only: formation is decided by
+/// the mineral system's own physics, never by the score.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SystemScores {
+    pub favourability: f64,
+    pub source: f64,
+    pub driver: f64,
+    pub pathway: f64,
+    pub trap: f64,
+    pub host: f64,
+    pub clock: f64,
+    pub limiting: String,
+}
+
+impl SystemScores {
+    pub fn new(
+        source: f64,
+        driver: f64,
+        pathway: f64,
+        trap: f64,
+        host: f64,
+        clock: f64,
+    ) -> DeepTimeResult<Self> {
+        let terms = [
+            ("source", source),
+            ("driver", driver),
+            ("pathway", pathway),
+            ("trap", trap),
+            ("host", host),
+            ("clock", clock),
+        ];
+        for (name, v) in terms {
+            fraction(v, &format!("invalid mineral-system {name} score"))?;
+        }
+        let mut limiting = terms[0];
+        for t in &terms[1..] {
+            if t.1 < limiting.1 {
+                limiting = *t;
+            }
+        }
+        Ok(Self {
+            favourability: terms.iter().map(|t| t.1).product(),
+            source,
+            driver,
+            pathway,
+            trap,
+            host,
+            clock,
+            limiting: limiting.0.to_string(),
+        })
+    }
+}
+
+/// Commodities, scorecard, body and depth bounds of a deposit (the unified anchored payload
+/// shared with the synthesis evaluator and Studio). `grade` is the mass fraction of the primary
+/// commodity in the ore.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DepositProfile {
+    pub deposit_type: String,
+    pub primary_commodity: String,
+    pub grade: f64,
+    pub ore_tonnage_t: f64,
+    pub ore_density_t_m3: f64,
+    pub products: Vec<crate::catalog::Product>,
+    pub scores: SystemScores,
+    pub body: crate::catalog::BodyGeometry,
+    /// Depth below the local solid surface of the top and bottom of the body (m), last
+    /// evaluated at `depth_time_s` from the host column (the body is centred on the lens).
+    pub top_depth_m: f64,
+    pub bottom_depth_m: f64,
+    pub depth_time_s: f64,
+    pub emplacement: crate::catalog::Emplacement,
+}
+
+/// Keys of the published payload that carry the profile (flattened at the top level).
+const PROFILE_KEYS: [&str; 12] = [
+    "deposit_type",
+    "primary_commodity",
+    "grade",
+    "ore_tonnage_t",
+    "ore_density_t_m3",
+    "products",
+    "scores",
+    "body",
+    "top_depth_m",
+    "bottom_depth_m",
+    "depth_time_s",
+    "emplacement",
+];
 
 /// Roles refer to archived events, structures and formations, including tombstones.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +283,13 @@ pub struct DepositState {
     pub parent_deposit_id: Option<StableId>,
     original_tonnage_kg: f64,
     irreversible_eroded_kg: f64,
+    /// Mass moved into child bodies (supergene enrichment).
+    #[serde(default)]
+    transferred_kg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fate: Option<DepositFate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<DepositProfile>,
 }
 
 fn validate_header(h: &AnchoredHeader) -> DeepTimeResult<()> {
@@ -165,10 +321,95 @@ impl MineralBody {
         provenance: MineralProvenance,
     ) -> DeepTimeResult<Self> {
         require(
-            kind != DepositKind::PaleoPlacer,
-            "placer requires a parent mass transfer",
+            !kind.requires_parent(),
+            "child deposit requires a parent mass transfer",
         )?;
         Self::emplace(header, kind, lens, stack, tonnage_kg, provenance, None)
+    }
+
+    /// Emplace a child of `parent` (supergene blanket, gossan cap). A supergene blanket's mass
+    /// must already have been debited from the parent with [`MineralBody::transfer_to_child`];
+    /// a gossan's iron comes from the parent's gangue sulfide and debits nothing.
+    pub fn form_child(
+        header: AnchoredHeader,
+        kind: DepositKind,
+        lens: Lens,
+        stack: &StrataStack,
+        tonnage_kg: f64,
+        provenance: MineralProvenance,
+        parent: StableId,
+    ) -> DeepTimeResult<Self> {
+        require(
+            kind.accepts_parent() && kind != DepositKind::PaleoPlacer,
+            "only supergene and gossan children form directly from a parent",
+        )?;
+        require(
+            parent != StableId::ZERO && parent != header.stable_id,
+            "invalid child parent",
+        )?;
+        Self::emplace(
+            header,
+            kind,
+            lens,
+            stack,
+            tonnage_kg,
+            provenance,
+            Some(parent),
+        )
+    }
+
+    /// Debits `kg` of mineralization moved into a child body. The record ends (`Consumed`) when
+    /// nothing remains.
+    pub fn transfer_to_child(&mut self, kg: f64, time_s: f64) -> DeepTimeResult<()> {
+        positive(kg, "invalid transfer mass")?;
+        require(
+            self.header.death_time_s.is_none() && kg <= self.remaining_kg(),
+            "transfer exceeds the remaining mineralization",
+        )?;
+        self.deposit.transferred_kg += kg;
+        if self.exhausted() {
+            self.header.death_time_s = Some(time_s);
+            self.deposit.fate = Some(DepositFate::Consumed);
+        }
+        Ok(())
+    }
+
+    /// Attaches the commodity, scorecard, body and depth profile.
+    pub fn with_profile(mut self, profile: DepositProfile) -> Self {
+        self.deposit.profile = Some(profile);
+        self
+    }
+
+    /// Ends the record with `fate` at `time_s` (no-op for a record already ended).
+    pub fn end(&mut self, time_s: f64, fate: DepositFate) {
+        if self.header.death_time_s.is_none() {
+            self.header.death_time_s = Some(time_s.max(self.header.birth_time_s));
+            self.deposit.fate = Some(fate);
+        }
+    }
+
+    /// Depth below the local solid surface of the lens centre (m, at least 0).
+    pub fn lens_centre_depth_m(&self, stack: &StrataStack) -> DeepTimeResult<f64> {
+        let (host, cover) = self.deposit.lens.host_geometry(stack)?;
+        let lens = &self.deposit.lens;
+        Ok((cover + host - (lens.offset_m + 0.5 * lens.thickness_m)).max(0.0))
+    }
+
+    /// Re-evaluates the profile's depth bounds from the live host column: the body is centred
+    /// on the lens, so its top lies `rz` above and its bottom `rz` below the lens centre (the
+    /// top never above the surface). Tombstones keep their last depths.
+    pub fn refresh_depth(&mut self, stack: &StrataStack, time_s: f64) -> DeepTimeResult<()> {
+        if self.header.death_time_s.is_some() || self.deposit.profile.is_none() {
+            return Ok(());
+        }
+        let centre = self.lens_centre_depth_m(stack)?;
+        if let Some(p) = self.deposit.profile.as_mut() {
+            let rz = p.body.rz_m;
+            p.top_depth_m = (centre - rz).max(0.0);
+            p.bottom_depth_m = centre + rz;
+            p.depth_time_s = time_s;
+        }
+        Ok(())
     }
 
     fn emplace(
@@ -201,15 +442,38 @@ impl MineralBody {
                 original_tonnage_kg: tonnage_kg,
                 irreversible_eroded_kg: 0.0,
                 parent_deposit_id: parent,
+                transferred_kg: 0.0,
+                fate: None,
+                profile: None,
             },
         })
     }
 
-    /// Archive as a runtime anchored record with a JSON payload.
+    /// Archive as a runtime anchored record with a JSON payload. The payload is the deposit
+    /// state with its profile flattened to the top level (`primary_commodity`, `grade`,
+    /// `products`, `scores`, `body`, `top_depth_m`, `bottom_depth_m`, ...), plus
+    /// `deposit_kind` (the same value as `kind`) and `remaining_tonnage_kg`.
     pub fn to_anchored_record(&self) -> DeepTimeResult<AnchoredRecord> {
         validate_header(&self.header)?;
-        let value = serde_json::to_value(&self.deposit)
+        let mut state = self.deposit.clone();
+        let profile = state.profile.take();
+        let mut value = serde_json::to_value(&state)
             .map_err(|e| DeepTimeError::invalid_config(format!("mineral payload: {e}")))?;
+        let serde_json::Value::Object(map) = &mut value else {
+            return Err(DeepTimeError::invalid_config(
+                "mineral payload is not an object",
+            ));
+        };
+        map.insert("deposit_kind".into(), self.deposit.kind.slug().into());
+        map.insert("remaining_tonnage_kg".into(), self.remaining_kg().into());
+        if let Some(p) = profile {
+            let serde_json::Value::Object(fields) = serde_json::to_value(&p)? else {
+                return Err(DeepTimeError::invalid_config(
+                    "mineral profile is not an object",
+                ));
+            };
+            map.extend(fields);
+        }
         Ok(AnchoredRecord {
             header: self.header.clone(),
             payload: AnchoredPayload::Json(value),
@@ -224,18 +488,34 @@ impl MineralBody {
                 "expected a JSON mineral record",
             ));
         };
-        let deposit: DepositState = serde_json::from_value(value.clone())
+        let mut deposit: DepositState = serde_json::from_value(value.clone())
             .map_err(|e| DeepTimeError::invalid_config(format!("mineral payload: {e}")))?;
+        // A published payload carries its profile flattened; a checkpointed state nests it.
+        if deposit.profile.is_none() && value.get("primary_commodity").is_some() {
+            let mut fields = serde_json::Map::new();
+            for k in PROFILE_KEYS {
+                if let Some(v) = value.get(k) {
+                    fields.insert(k.to_string(), v.clone());
+                }
+            }
+            deposit.profile = Some(
+                serde_json::from_value(serde_json::Value::Object(fields))
+                    .map_err(|e| DeepTimeError::invalid_config(format!("mineral profile: {e}")))?,
+            );
+        }
         deposit.provenance.validate()?;
         positive(deposit.original_tonnage_kg, "invalid archived mass")?;
+        let spent = deposit.irreversible_eroded_kg + deposit.transferred_kg;
         require(
-            (0.0..=deposit.original_tonnage_kg).contains(&deposit.irreversible_eroded_kg)
-                && (deposit.original_tonnage_kg != deposit.irreversible_eroded_kg
-                    || record.header.death_time_s.is_some()),
+            deposit.irreversible_eroded_kg >= 0.0
+                && deposit.transferred_kg >= 0.0
+                && spent <= deposit.original_tonnage_kg
+                && (deposit.original_tonnage_kg != spent || record.header.death_time_s.is_some()),
             "invalid erosion ledger",
         )?;
         require(
-            (deposit.kind == DepositKind::PaleoPlacer) == deposit.parent_deposit_id.is_some()
+            (!deposit.kind.requires_parent() || deposit.parent_deposit_id.is_some())
+                && (deposit.kind.accepts_parent() || deposit.parent_deposit_id.is_none())
                 && deposit
                     .parent_deposit_id
                     .is_none_or(|id| id != StableId::ZERO && id != record.header.stable_id),
@@ -260,7 +540,22 @@ impl MineralBody {
         self.deposit.irreversible_eroded_kg
     }
     pub fn remaining_kg(&self) -> f64 {
-        self.deposit.original_tonnage_kg - self.deposit.irreversible_eroded_kg
+        (self.deposit.original_tonnage_kg
+            - self.deposit.irreversible_eroded_kg
+            - self.deposit.transferred_kg)
+            .max(0.0)
+    }
+
+    /// Mass moved into child bodies.
+    pub fn transferred_kg(&self) -> f64 {
+        self.deposit.transferred_kg
+    }
+
+    /// Whether erosion and transfers have spent the whole mass (to rounding: `(o - t) + t` need
+    /// not equal `o` in floating point).
+    fn exhausted(&self) -> bool {
+        self.deposit.irreversible_eroded_kg + self.deposit.transferred_kg
+            >= self.deposit.original_tonnage_kg * (1.0 - 1e-12)
     }
 
     /// Depth to the top of surviving mineralization. A tombstone has no physical depth.
@@ -292,11 +587,15 @@ impl MineralBody {
                 / self.deposit.lens.thickness_m)
                 .clamp(0.0, 1.0);
             let cumulative = self.deposit.original_tonnage_kg * (1.0 - fraction_left);
-            removed = (cumulative - self.deposit.irreversible_eroded_kg).max(0.0);
-            self.deposit.irreversible_eroded_kg =
-                self.deposit.irreversible_eroded_kg.max(cumulative);
-            if self.remaining_kg() == 0.0 {
+            // Mass already moved into children cannot be eroded from this body.
+            let target =
+                cumulative.min(self.deposit.original_tonnage_kg - self.deposit.transferred_kg);
+            let eroded = self.deposit.irreversible_eroded_kg.max(target);
+            removed = eroded - self.deposit.irreversible_eroded_kg;
+            self.deposit.irreversible_eroded_kg = eroded;
+            if self.exhausted() {
                 self.header.death_time_s = Some(time_s);
+                self.deposit.fate = Some(DepositFate::Eroded);
             }
         }
         Ok(ErosionTransfer {
@@ -514,6 +813,52 @@ pub enum MineralSystem {
         wet_area_m2: f64,
         density_kg_m3: f64,
     },
+    /// Supergene chalcocite enrichment: copper leached from the oxidized top of an exhumed
+    /// sulfide body (first-order sulfide oxidation) reprecipitates below the water table. Active
+    /// while the body's top lies above the water table and the water table descends at least as
+    /// fast as erosion strips the blanket (Sillitoe 2005).
+    SupergeneBlanket {
+        /// Copper in the part of the parent above the water table (kg).
+        leachable_cu_kg: f64,
+        oxidation_rate_s_inv: f64,
+        /// Share of the leached copper caught in the blanket.
+        efficiency: f64,
+        water_table_depth_m: f64,
+        burial_depth_m: f64,
+        drawdown_m_s: f64,
+        erosion_m_s: f64,
+    },
+    /// Shock transformation of target carbon to diamond inside an impact's melt and breccia
+    /// volume. Instantaneous: the yield does not depend on the interval.
+    ImpactShock {
+        target_carbon_kg: f64,
+        conversion: f64,
+        peak_pressure_pa: f64,
+        transformation_pressure_pa: f64,
+    },
+    /// Post-impact hydrothermal system: the melt sheet's heat drives groundwater through the
+    /// fractured crater floor, which precipitates its metal load. Instantaneous in the epoch
+    /// clock (the system lives for 10^4 to 10^5 years).
+    ImpactHydrothermal {
+        melt_mass_kg: f64,
+        melt_heat_j_kg: f64,
+        fluid_heat_j_kg: f64,
+        fluid_density_kg_m3: f64,
+        metal_kg_m3: f64,
+        water_present: bool,
+    },
+    /// Uranium roll front in crater-fill sediment: oxidized groundwater leaches uranium from a
+    /// felsic basement and drops it where it meets reduced (carbonaceous) sediment. Needs an
+    /// atmosphere oxidizing enough to keep U6+ dissolved.
+    ImpactRollFront {
+        darcy_flux_m_s: f64,
+        cross_section_m2: f64,
+        uranium_kg_m3: f64,
+        felsic_basement: bool,
+        reduced_trap: bool,
+        oxygen_pa: f64,
+        mobility_oxygen_pa: f64,
+    },
 }
 
 impl MineralSystem {
@@ -684,6 +1029,81 @@ impl MineralSystem {
                     carbonate_host && slope_break && temperature_k > TRAVERTINE_MIN_TEMPERATURE_K,
                 )
             }
+            Self::SupergeneBlanket {
+                leachable_cu_kg,
+                oxidation_rate_s_inv,
+                efficiency,
+                water_table_depth_m,
+                burial_depth_m,
+                drawdown_m_s,
+                erosion_m_s,
+            } => {
+                let available = nonnegative(leachable_cu_kg, "invalid leachable copper")?;
+                let rate = nonnegative(oxidation_rate_s_inv, "invalid oxidation rate")?;
+                let eff = fraction(efficiency, "invalid supergene efficiency")?;
+                nonnegative(water_table_depth_m, "invalid water table depth")?;
+                nonnegative(burial_depth_m, "invalid burial depth")?;
+                require(drawdown_m_s.is_finite(), "invalid drawdown")?;
+                nonnegative(erosion_m_s, "invalid erosion rate")?;
+                (
+                    DepositKind::SupergeneCuBlanket,
+                    available * eff * -(-rate * dt_s).exp_m1(),
+                    burial_depth_m < water_table_depth_m && drawdown_m_s >= erosion_m_s,
+                )
+            }
+            Self::ImpactShock {
+                target_carbon_kg,
+                conversion,
+                peak_pressure_pa,
+                transformation_pressure_pa,
+            } => (
+                DepositKind::ImpactDiamond,
+                nonnegative(target_carbon_kg, "invalid target carbon")?
+                    * fraction(conversion, "invalid diamond conversion")?,
+                nonnegative(peak_pressure_pa, "invalid shock pressure")?
+                    >= positive(
+                        transformation_pressure_pa,
+                        "invalid transformation pressure",
+                    )?,
+            ),
+            Self::ImpactHydrothermal {
+                melt_mass_kg,
+                melt_heat_j_kg,
+                fluid_heat_j_kg,
+                fluid_density_kg_m3,
+                metal_kg_m3,
+                water_present,
+            } => {
+                let heat = nonnegative(melt_mass_kg, "invalid melt mass")?
+                    * nonnegative(melt_heat_j_kg, "invalid melt heat")?;
+                let fluid_m3 = heat
+                    / positive(fluid_heat_j_kg, "invalid fluid heat")?
+                    / positive(fluid_density_kg_m3, "invalid fluid density")?;
+                (
+                    DepositKind::ImpactHydrothermalCuZnAu,
+                    fluid_m3 * nonnegative(metal_kg_m3, "invalid fluid metal load")?,
+                    water_present,
+                )
+            }
+            Self::ImpactRollFront {
+                darcy_flux_m_s,
+                cross_section_m2,
+                uranium_kg_m3,
+                felsic_basement,
+                reduced_trap,
+                oxygen_pa,
+                mobility_oxygen_pa,
+            } => (
+                DepositKind::ImpactBasinU,
+                nonnegative(darcy_flux_m_s, "invalid groundwater flux")?
+                    * nonnegative(cross_section_m2, "invalid aquifer section")?
+                    * nonnegative(uranium_kg_m3, "invalid uranium load")?
+                    * dt_s,
+                felsic_basement
+                    && reduced_trap
+                    && nonnegative(oxygen_pa, "invalid oxygen pressure")?
+                        >= nonnegative(mobility_oxygen_pa, "invalid mobility threshold")?,
+            ),
         };
         nonnegative(mass, "mineral yield overflow")?;
         Ok((kind, if active { mass } else { 0.0 }))

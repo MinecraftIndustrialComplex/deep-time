@@ -80,6 +80,22 @@ pub enum LandformMetrics {
         terrace_area_m2: f64,
         rim_height_m: f64,
     },
+    /// A volcanic edifice built by eruption (arc stratovolcano or hotspot shield). Records the
+    /// formation link for "why here?"; no wonder class of its own.
+    VolcanicConstruction {
+        edifice_height_m: f64,
+        base_radius_m: f64,
+    },
+    /// An impact crater excavated by a hypervelocity strike. Formation link only.
+    ImpactExcavation {
+        rim_diameter_m: f64,
+        depth_m: f64,
+    },
+    /// A dune erg accumulated by wind over a sand supply. Formation link only.
+    AeolianAccumulation {
+        erg_area_m2: f64,
+        dune_height_m: f64,
+    },
 }
 
 impl LandformMetrics {
@@ -204,6 +220,23 @@ impl LandformMetrics {
                 rim_height_m,
                 terrace_area_m2 >= 100.0 && rim_height_m >= 0.05,
             ),
+            // Processes that carry a formation link but no wonder class of their own.
+            M::VolcanicConstruction {
+                edifice_height_m: first,
+                base_radius_m: second,
+            }
+            | M::ImpactExcavation {
+                rim_diameter_m: first,
+                depth_m: second,
+            }
+            | M::AeolianAccumulation {
+                erg_area_m2: first,
+                dune_height_m: second,
+            } => {
+                nonnegative(first, "invalid landform measurement")?;
+                nonnegative(second, "invalid landform measurement")?;
+                return Ok(None);
+            }
         };
         nonnegative(first, "invalid landform measurement")?;
         nonnegative(second, "invalid landform measurement")?;

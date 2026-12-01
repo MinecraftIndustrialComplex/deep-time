@@ -6,7 +6,7 @@ use super::presets::{AETHER_CHANNEL, FIELD_AETHER_FLUX, europa_catalog};
 use super::*;
 use deeptime_kernel::column::ColumnInput;
 use deeptime_model::{
-    ErrorCode, FieldBuffer, NoopObserver, PlanetId, ReadModel, RecordingObserver,
+    ErrorCode, FieldBuffer, NoopObserver, PlanetId, ReadModel, RecordingObserver, StableId,
 };
 use deeptime_physics::landforms::KIND_VOLCANO;
 use deeptime_physics::landforms::volcanoes::max_edifice_height_m;
@@ -851,4 +851,252 @@ fn checkpoint_rejects_raw_non_finite_floats_and_keeps_encoded_infinities() {
         serde_json::to_vec(&back.state).unwrap(),
         serde_json::to_vec(&env.state).unwrap()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave 1B export contracts: plates and motion, drainage graph, structural history, positioned
+// tectonic events, formation links, metamorphic strata, dip domains, intrusive contacts, the
+// unified mineral payload and the deposit census.
+// ---------------------------------------------------------------------------------------------
+
+/// Counts measured by [`assert_export_contracts`].
+#[derive(Debug, Default)]
+struct ExportCounts {
+    plates: usize,
+    boundary_events: usize,
+    linked_landforms: usize,
+    metamorphosed_units: usize,
+    dip_domains: usize,
+    intrusive_contacts: usize,
+    mineral_bodies: usize,
+    census_events: usize,
+    deposit_kinds: BTreeSet<String>,
+    land_cells_draining: usize,
+}
+
+fn plane<'a>(m: &'a ReadModel, name: &str) -> &'a FieldBuffer {
+    let id = m.field_catalog.get_by_name(name).unwrap().id;
+    &m.fields
+        .get(&id)
+        .unwrap_or_else(|| panic!("{name} not exported"))
+        .buffer
+}
+
+/// Asserts every Wave 1B contract on one snapshot and returns what it counted.
+fn assert_export_contracts(model: &ReadModel, st: &CoupledState) -> ExportCounts {
+    use super::deformation::{KIND_DIP_DOMAIN, KIND_INTRUSIVE_CONTACT};
+    let n = model.cell_count();
+    let mut out = ExportCounts::default();
+    // Plate identity and motion.
+    let FieldBuffer::U16(plates) = plane(model, "tectonics.plate_id") else {
+        panic!("plate_id is not U16")
+    };
+    assert_eq!(plates.len(), n);
+    out.plates = plates.iter().collect::<BTreeSet<_>>().len();
+    let (FieldBuffer::F32(ve), FieldBuffer::F32(vn), FieldBuffer::F32(speed)) = (
+        plane(model, "tectonics.velocity_east_m_s"),
+        plane(model, "tectonics.velocity_north_m_s"),
+        plane(model, "tectonics.speed_m_s"),
+    ) else {
+        panic!("velocity planes are not F32")
+    };
+    for c in 0..n {
+        let s = f64::from(ve[c]).hypot(f64::from(vn[c]));
+        assert!((s - f64::from(speed[c])).abs() <= 1e-6 * f64::from(speed[c]).max(1e-12));
+    }
+    // Drainage graph.
+    let FieldBuffer::F64(down) = plane(model, "hydrology.downstream_cell") else {
+        panic!("downstream_cell is not F64")
+    };
+    for (c, &d) in down.iter().enumerate() {
+        assert!(d == -1.0 || (d >= 0.0 && d < n as f64 && d.fract() == 0.0 && d as usize != c));
+        if st.surface.ocean[c] {
+            assert_eq!(d, -1.0, "ocean cell {c} drains");
+        } else if d >= 0.0 {
+            out.land_cells_draining += 1;
+        }
+    }
+    // Structural history planes.
+    for name in [
+        "structure.fold_amplitude_m",
+        "structure.fault_throw_m",
+        "structure.deformation_events",
+    ] {
+        let FieldBuffer::F32(v) = plane(model, name) else {
+            panic!("{name} is not F32")
+        };
+        assert!(v.iter().all(|x| x.is_finite() && *x >= 0.0), "{name}");
+    }
+    // Every boundary event is positioned on the sphere.
+    let events: BTreeMap<StableId, &deeptime_model::CausalEvent> =
+        model.events.iter().map(|e| (e.stable_id, e)).collect();
+    for e in &model.events {
+        if e.kind.starts_with("tectonics.boundary_born.")
+            || e.kind.starts_with("tectonics.boundary_ended.")
+            || e.kind == "tectonics.segment_identity"
+        {
+            let p = e
+                .pos_unit
+                .unwrap_or_else(|| panic!("unpositioned {} {}", e.kind, e.stable_id));
+            assert!(((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0).abs() < 1e-9);
+            out.boundary_events += 1;
+        }
+        if e.kind == deeptime_physics::minerals::census::EVENT_DEPOSIT_CENSUS {
+            out.census_events += 1;
+            assert!(e.payload["kinds"].get("impact_basin_u").is_some());
+        }
+    }
+    // Every volcano, crater and erg links to its formation event.
+    use deeptime_physics::landforms::{KIND_DUNE_ERG, KIND_IMPACT_CRATER};
+    for h in &model.anchored_headers {
+        if [KIND_VOLCANO, KIND_IMPACT_CRATER, KIND_DUNE_ERG].contains(&h.kind_id) {
+            let p = &model.anchored_payloads[&h.stable_id];
+            let id = p["landform_observation"]["formation_event"]
+                .as_u64()
+                .unwrap_or_else(|| {
+                    panic!("record {} of kind {:x} unlinked", h.stable_id, h.kind_id.0)
+                });
+            assert!(
+                events.contains_key(&StableId(id)),
+                "formation event {id} missing"
+            );
+            out.linked_landforms += 1;
+        }
+    }
+    // Metamorphosed strata carry metamorphic rock ids: compare the published units with the
+    // carrier's depositional units of the same formation.
+    for c in 0..n {
+        let deposited: BTreeMap<StableId, deeptime_model::MaterialId> = st.carriers.strata[c]
+            .units
+            .iter()
+            .map(|u| (u.formation_id, u.material_id))
+            .collect();
+        for u in &model.strata[c].units {
+            if let Some(&m0) = deposited.get(&u.formation_id)
+                && m0 != u.material_id
+            {
+                assert!(u.attained_pt.is_some());
+                let fam = &model.material_catalog.get(u.material_id).unwrap().family;
+                assert!(
+                    fam == "metamorphic" || fam == "chemical_sedimentary",
+                    "unit {} became {}",
+                    u.formation_id,
+                    model.material_catalog.get(u.material_id).unwrap().key
+                );
+                out.metamorphosed_units += 1;
+            }
+        }
+    }
+    // Dip domains and intrusive contacts satisfy the evaluator's payload contract.
+    for h in &model.anchored_headers {
+        let p = &model.anchored_payloads[&h.stable_id];
+        if h.kind_id == KIND_DIP_DOMAIN {
+            let dip = p["dip_deg"].as_f64().unwrap();
+            assert!((0.0..89.0).contains(&dip), "dip {dip}");
+            assert!(p["azimuth_deg"].as_f64().unwrap().is_finite());
+            assert!(h.footprint_radius_m > 0.0);
+            assert!(events.contains_key(&StableId(p["formation_event"].as_u64().unwrap())));
+            out.dip_domains += 1;
+        }
+        if h.kind_id == KIND_INTRUSIVE_CONTACT {
+            model
+                .material_catalog
+                .resolve(p["material"].as_str().unwrap())
+                .unwrap();
+            let top = p["top_depth_m"].as_f64().unwrap();
+            assert!(top.is_finite() && top >= 0.0);
+            assert!(p["bottom_depth_m"].as_f64().unwrap() > top);
+            assert!(h.footprint_radius_m > 0.0);
+            assert!(events.contains_key(&StableId(p["formation_event"].as_u64().unwrap())));
+            out.intrusive_contacts += 1;
+        }
+        if h.kind_id == MINERAL_BODY_KIND {
+            for key in [
+                "kind",
+                "deposit_kind",
+                "host_formation_id",
+                "offset_m",
+                "thickness_m",
+                "original_tonnage_kg",
+                "remaining_tonnage_kg",
+                "parent_deposit_id",
+                "provenance",
+                "top_depth_m",
+                "bottom_depth_m",
+                "primary_commodity",
+                "grade",
+                "products",
+                "scores",
+                "body",
+            ] {
+                assert!(
+                    p.get(key).is_some(),
+                    "mineral body {} lacks {key}",
+                    h.stable_id
+                );
+            }
+            let grade = p["grade"].as_f64().unwrap();
+            assert!(grade > 0.0 && grade <= 1.0);
+            assert!(p["bottom_depth_m"].as_f64().unwrap() > p["top_depth_m"].as_f64().unwrap());
+            assert!(p["products"].as_array().is_some_and(|a| !a.is_empty()));
+            assert!(p["body"]["rz_m"].as_f64().unwrap() > 0.0);
+            out.deposit_kinds
+                .insert(p["deposit_kind"].as_str().unwrap().to_string());
+            out.mineral_bodies += 1;
+        }
+    }
+    out
+}
+
+/// The standing Earth run satisfies every export contract.
+#[test]
+fn standing_run_satisfies_the_wave1b_export_contracts() {
+    let mut eng = CoupledEngine::new(
+        recipe(PresetKind::Earthlike, 2026, 10.0, 1),
+        rayon(4),
+        Arc::new(NoopObserver),
+        None,
+    )
+    .unwrap();
+    eng.run_to_completion().unwrap();
+    let model = eng.last_read_model().unwrap().clone();
+    let counts = assert_export_contracts(&model, eng.state());
+    eprintln!("wave1b standing: {counts:?}");
+    assert!(counts.plates >= 2, "{counts:?}");
+    assert!(counts.boundary_events > 0);
+    assert!(counts.linked_landforms > 0);
+    assert!(counts.mineral_bodies > 0);
+    assert!(counts.census_events >= 2);
+    assert!(counts.land_cells_draining > 0);
+}
+
+/// Over 60 Myr the collisions, arcs and burial of a mobile lid fold belts into dip domains,
+/// emplace plutons behind intrusive contacts and metamorphose deep strata; every contract holds
+/// at every epoch.
+#[test]
+fn sixty_myr_run_builds_structures_metamorphism_and_deposit_families() {
+    let mut eng = CoupledEngine::new(
+        recipe(PresetKind::Earthlike, 2026, 60.0, 1),
+        rayon(4),
+        Arc::new(NoopObserver),
+        None,
+    )
+    .unwrap();
+    let mut last = ExportCounts::default();
+    loop {
+        match eng.step().unwrap() {
+            StepOutcome::Finished => break,
+            StepOutcome::Accepted(_) => {
+                let model = eng.last_read_model().unwrap().clone();
+                last = assert_export_contracts(&model, eng.state());
+            }
+        }
+    }
+    eprintln!("wave1b 60 Myr: {last:?}");
+    assert!(last.plates >= 2, "{last:?}");
+    assert!(last.dip_domains > 0, "{last:?}");
+    assert!(last.intrusive_contacts > 0, "{last:?}");
+    assert!(last.metamorphosed_units > 0, "{last:?}");
+    assert!(last.deposit_kinds.len() >= 3, "{last:?}");
+    assert_eq!(last.census_events, 12);
 }

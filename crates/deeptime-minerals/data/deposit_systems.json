@@ -1,0 +1,205 @@
+{
+  "schema_version": 1,
+  "about": "Binds deeptime-minerals DepositKind to the deposit types of data/earthlike/deposits.json, adds the four v2 deposit types that file lacks (orogenic gold, Cyprus-type VMS, iron gossan, geothermal travertine) in the same schema, the unified body shape names, the stoichiometric grade ceilings, and the physical constants of the child and impact systems. Values marked estimate are design values with the reasoning in their note; they belong in data/earthlike/ once reviewed.",
+  "kinds": {
+    "porphyry_cu_au": { "type": "deeptime:porphyry_cu_mo_au", "emplacement": "epigenetic", "sulfide_fe_fraction": 0.02 },
+    "orogenic_au": { "type": "deeptime:orogenic_au", "emplacement": "epigenetic" },
+    "vms": { "type": "deeptime:vms_cu_zn", "emplacement": "syngenetic", "sulfide_fe_fraction": 0.3 },
+    "mvt_pb_zn": { "type": "deeptime:mvt_zn_pb", "emplacement": "epigenetic", "sulfide_fe_fraction": 0.02 },
+    "sedex": { "type": "deeptime:sedex_zn_pb", "emplacement": "syngenetic", "sulfide_fe_fraction": 0.1 },
+    "bif": { "type": "deeptime:bif_fe", "emplacement": "syngenetic" },
+    "coal": { "type": "deeptime:coal_seam", "emplacement": "syngenetic" },
+    "petroleum_trap": { "type": "deeptime:petroleum_trap", "emplacement": "epigenetic" },
+    "paleo_placer": { "type": "deeptime:placer_au", "emplacement": "syngenetic" },
+    "impact_ni_cu": { "type": "deeptime:impact_ni_cu_pge", "emplacement": "epigenetic", "sulfide_fe_fraction": 0.25 },
+    "geothermal_travertine": { "type": "deeptime:geothermal_travertine", "emplacement": "syngenetic" },
+    "iron_gossan": { "type": "deeptime:iron_gossan", "emplacement": "syngenetic" },
+    "supergene_cu_blanket": { "type": "deeptime:supergene_cu_blanket", "emplacement": "syngenetic" },
+    "impact_diamond": { "type": "deeptime:impact_diamond", "emplacement": "syngenetic" },
+    "impact_hydrothermal_cu_zn_au": { "type": "deeptime:impact_hydrothermal_cu_zn_au", "emplacement": "syngenetic" },
+    "impact_basin_u": { "type": "deeptime:impact_basin_u", "emplacement": "syngenetic" }
+  },
+  "shapes": {
+    "stockwork_shell": "porphyry_stock",
+    "sheet": "stratiform_blanket",
+    "seam": "stratiform_blanket",
+    "blanket": "stratiform_blanket",
+    "lens": "lens",
+    "mound": "lens",
+    "channel": "placer_channel",
+    "dome": "reservoir",
+    "vein_swarm": "vein_swarm",
+    "pipe": "pipe",
+    "aureole": "pluton_aureole"
+  },
+  "max_mass_fraction": {
+    "iron": { "value": 0.724, "note": "Fe in magnetite Fe3O4" },
+    "copper": { "value": 0.798, "note": "Cu in chalcocite Cu2S" },
+    "zinc": { "value": 0.671, "note": "Zn in sphalerite ZnS" },
+    "lead": { "value": 0.866, "note": "Pb in galena PbS" },
+    "nickel": { "value": 0.34, "note": "Ni in pentlandite (Fe,Ni)9S8" },
+    "molybdenum": { "value": 0.599, "note": "Mo in molybdenite MoS2" },
+    "uranium": { "value": 0.881, "note": "U in uraninite UO2" },
+    "silver": { "value": 1.0, "note": "native silver" },
+    "gold": { "value": 1.0, "note": "native gold" },
+    "platinum": { "value": 1.0, "note": "native platinum-group metals" },
+    "diamond": { "value": 1.0, "note": "carbon" },
+    "coal": { "value": 1.0, "note": "the ore is the commodity" },
+    "crude_oil": { "value": 1.0, "note": "the fluid is the commodity" },
+    "travertine": { "value": 1.0, "note": "the rock is the commodity" }
+  },
+  "systems": {
+    "sulfide_oxidation_rate_s": { "value": 3.17e-14, "note": "estimate: e-folding time of sulfide oxidation in the vadose zone of 1 Myr; supergene profiles mature over 1 to 10 Myr (Sillitoe 2005, Economic Geology 100th Anniversary Volume, p. 723-768)" },
+    "supergene_leach_efficiency": { "value": 0.5, "note": "estimate: share of the copper leached from the oxidized cap that reprecipitates in the chalcocite blanket below the water table rather than leaving in groundwater" },
+    "impact_diamond_shock_pa": { "value": 3.0e10, "note": "shock pressure of the graphite-to-diamond transformation, about 30 GPa (DeCarli 1995, in Shock Compression of Condensed Matter; Masaitis 1998 for Popigai)" },
+    "impact_diamond_conversion": { "value": 0.01, "note": "estimate: share of the target carbon inside the melt and breccia volume converted to diamond" },
+    "target_carbon_mass_fraction": {
+      "value": { "coal": 0.7, "black_shale": 0.05, "gneiss": 0.005, "schist": 0.005 },
+      "note": "carbon mass fraction of carbon-bearing impact targets: coal, organic-rich shale, and graphite-bearing high-grade metamorphic basement (Popigai targets graphite gneiss)"
+    },
+    "melt_heat_j_kg": { "value": 1.6e6, "note": "heat a crystallizing impact melt releases: c_p 1,200 J/kg/K over 1,000 K plus 4e5 J/kg latent heat" },
+    "fluid_heat_j_kg": { "value": 1.05e6, "note": "heat taken up by circulating groundwater warmed by 250 K (c_p 4,200 J/kg/K)" },
+    "hydrothermal_metal_kg_m3": { "value": 0.01, "note": "metal load of post-impact hydrothermal fluid, the same as the vent fluid of the VMS system" },
+    "groundwater_darcy_m_s": { "value": 1.0e-9, "note": "estimate: Darcy flux through permeable crater-fill sediment" },
+    "groundwater_uranium_kg_m3": { "value": 1.0e-4, "note": "about 100 micrograms per litre of uranium in oxidized groundwater leaching felsic basement" },
+    "uranium_mobility_oxygen_pa": { "value": 212.0, "note": "oxygen partial pressure (1 percent of present atmospheric level) above which U6+ stays dissolved in groundwater: uranium roll fronts post-date the Great Oxidation Event" },
+    "basement_felsic_m": { "value": 15000.0, "note": "felsic crust thickness of a granitic basement that sources uranium" }
+  },
+  "deposits": [
+    {
+      "id": "deeptime:orogenic_au",
+      "family": "metamorphic_hydrothermal",
+      "description": "Orogenic (mesozonal) gold quartz veins from metamorphic devolatilization fluids in transpressional shear zones of collisional belts.",
+      "products": [
+        { "material": "c:gold", "grade_key": "au_gpt", "role": "primary" },
+        { "material": "c:silver", "grade_key": "ag_gpt", "role": "byproduct" }
+      ],
+      "hosts": { "any_of": ["greenstone", "schist", "slate", "phyllite", "amphibolite", "gneiss", "granodiorite"] },
+      "sizing": {
+        "grade_tonnage": "estimate:orogenic_au",
+        "tonnage_mt": { "p90": 0.001, "p50": 0.03, "p10": 0.91 },
+        "grades": {
+          "au_gpt": { "p90": 6.0, "p50": 15.0, "p10": 43.0, "presence": 1.0 },
+          "ag_gpt": { "p90": 0.0, "p50": 1.0, "p10": 10.0, "presence": 0.6 }
+        },
+        "correlations": [["au_gpt", "ag_gpt", 0.4]],
+        "ore_density_t_m3": 2.7,
+        "basis_note": "estimate after the low-sulfide Au-quartz vein grade-tonnage model 36a in Cox and Singer 1986 (USGS Bulletin 1693); no USGS file in data/earthlike/usgs"
+      },
+      "preservation": { "formation_depth_m": 6000, "vertical_extent_m": 1500 },
+      "geometry": {
+        "shape": "vein_swarm",
+        "aspect": [1.0, 0.8, 0.1],
+        "dip_deg": [60, 89],
+        "rock_class": "greenstone",
+        "zoning": [
+          { "zone": "quartz_vein_core", "d": [0.0, 0.4], "material": "c:gold", "grade_mult": 1.5 },
+          { "zone": "vein_stockwork", "d": [0.4, 0.8], "material": "c:gold", "grade_mult": 0.8 },
+          { "zone": "carbonate_sericite_halo", "d": [0.8, 1.0], "rock_class": "greenstone" }
+        ],
+        "extra_bodies": [],
+        "children": [{ "type_id": "deeptime:placer_au", "relation": "downstream" }]
+      }
+    },
+    {
+      "id": "deeptime:vms_cu_zn",
+      "family": "submarine_hydrothermal",
+      "description": "Cyprus-type volcanogenic massive sulfide: copper-rich sulfide mounds over chloritized stringer zones at oceanic spreading ridges.",
+      "products": [
+        { "material": "c:copper", "grade_key": "cu_pct", "role": "primary" },
+        { "material": "c:zinc", "grade_key": "zn_pct", "role": "coproduct" },
+        { "material": "c:gold", "grade_key": "au_gpt", "role": "byproduct" }
+      ],
+      "hosts": { "any_of": ["basalt", "greenstone", "gabbro"] },
+      "sizing": {
+        "grade_tonnage": "estimate:vms_cyprus",
+        "tonnage_mt": { "p90": 0.1, "p50": 1.6, "p10": 17.0 },
+        "grades": {
+          "cu_pct": { "p90": 0.8, "p50": 1.7, "p10": 3.9, "presence": 1.0 },
+          "zn_pct": { "p90": 0.0, "p50": 0.0, "p10": 2.1, "presence": 0.45 },
+          "au_gpt": { "p90": 0.0, "p50": 0.0, "p10": 1.9, "presence": 0.35 }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 4.0,
+        "basis_note": "estimate after the Cyprus massive sulfide grade-tonnage model 24a (Singer and Mosier 1986, USGS Bulletin 1693); no USGS file in data/earthlike/usgs"
+      },
+      "preservation": { "formation_depth_m": 0, "vertical_extent_m": 100 },
+      "geometry": {
+        "shape": "mound",
+        "aspect": [1.0, 0.3, 0.6],
+        "dip_deg": [0, 10],
+        "rock_class": "basalt",
+        "zoning": [
+          { "zone": "massive_sulfide_mound", "d": [0.0, 0.6], "material": "c:copper", "grade_mult": 1.3 },
+          { "zone": "massive_sulfide_zinc", "d": [0.3, 0.6], "material": "c:zinc", "grade_mult": 1.0 },
+          { "zone": "chloritic_stringer_zone", "d": [0.6, 1.0], "material": "c:copper", "rock_class": "greenstone", "grade_mult": 0.5 }
+        ],
+        "extra_bodies": [{ "role": "gossan", "shape": "blanket", "when": "exposed", "rock_class": "ironstone" }],
+        "children": [{ "type_id": "deeptime:supergene_cu_blanket", "relation": "above_watertable" }]
+      }
+    },
+    {
+      "id": "deeptime:iron_gossan",
+      "family": "residual",
+      "child_only": true,
+      "description": "Iron-oxide gossan cap: goethite and hematite left where the sulfides of an exhumed body oxidized above the water table.",
+      "products": [
+        { "material": "c:iron", "grade_key": "fe_pct", "role": "primary" },
+        { "material": "c:gold", "grade_key": "au_gpt", "role": "byproduct" }
+      ],
+      "hosts": { "any_of": [] },
+      "sizing": {
+        "grade_tonnage": "estimate:iron_gossan",
+        "tonnage_mt": { "p90": 0.1, "p50": 1.0, "p10": 10.0 },
+        "grades": {
+          "fe_pct": { "p90": 35.0, "p50": 45.0, "p10": 55.0, "presence": 1.0 },
+          "au_gpt": { "p90": 0.0, "p50": 0.0, "p10": 1.0, "presence": 0.3 }
+        },
+        "correlations": [],
+        "ore_density_t_m3": 3.0,
+        "basis_note": "estimate: goethite-hematite gossans run 35 to 55 percent Fe; residual gold is common over gold-bearing sulfide bodies"
+      },
+      "preservation": { "formation_depth_m": 0, "vertical_extent_m": 40 },
+      "geometry": {
+        "shape": "blanket",
+        "aspect": [1.0, 0.04, 1.0],
+        "dip_deg": [0, 0],
+        "rock_class": "ironstone",
+        "zoning": [
+          { "zone": "gossan", "v": [0.0, 1.0], "material": "c:iron", "rock_class": "ironstone", "grade_mult": 1.0 }
+        ],
+        "extra_bodies": [],
+        "children": []
+      }
+    },
+    {
+      "id": "deeptime:geothermal_travertine",
+      "family": "spring_carbonate",
+      "description": "Thermogene travertine terraces precipitated by CO2 degassing of warm springs on carbonate-hosted volcanic margins.",
+      "products": [
+        { "material": "c:travertine", "role": "primary" }
+      ],
+      "hosts": { "any_of": ["limestone", "dolostone", "chalk", "travertine", "marble"] },
+      "sizing": {
+        "grade_tonnage": "bulk:travertine",
+        "tonnage_mt": { "p90": 0.1, "p50": 5.0, "p10": 100.0 },
+        "grades": {},
+        "correlations": [],
+        "ore_density_t_m3": 2.4,
+        "basis_note": "bulk commodity: the precipitated rock is the product"
+      },
+      "preservation": { "formation_depth_m": 0, "vertical_extent_m": 50 },
+      "geometry": {
+        "shape": "mound",
+        "aspect": [1.0, 0.1, 1.0],
+        "dip_deg": [0, 5],
+        "rock_class": "travertine",
+        "zoning": [
+          { "zone": "terraced_travertine", "d": [0.0, 1.0], "material": "c:travertine", "rock_class": "travertine", "grade_mult": 1.0 }
+        ],
+        "extra_bodies": [],
+        "children": []
+      }
+    }
+  ]
+}
