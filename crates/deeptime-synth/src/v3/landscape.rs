@@ -14,7 +14,11 @@
 //!   metres per block are not).
 //! * Inland water: lakes at their Fill-Spill-Merge level with a contained shore, glacial ice
 //!   sheets on the bed, noise-warped incised rivers with hydraulic-geometry width and depth,
-//!   and flattened playas with an evaporite cap.
+//!   and flattened playas with an evaporite cap. The ice surface obeys the same realized slope
+//!   cap as the relief octaves: it climbs from the ice margin and from the shore no faster than
+//!   `MAX_APPARENT_SLOPE` blocks per block, so a sheet thinner than its published thickness
+//!   stands on a small world and no ice wall stands on any coast ([`Landscape::realized_ice_m`]).
+//!   A lake whose shore berm cannot be built under that cap is not realized on that world.
 //!
 //! Everything uses [`super::math`] only (D-07).
 
@@ -156,6 +160,12 @@ const ICE_MIN_M: f64 = 0.5;
 const RIVER_MIN_Q: f64 = 150.0;
 /// Playas need at least this evaporite thickness (m).
 const PLAYA_MIN_M: f64 = 0.1;
+/// Width (cells) of the shore band a lake's berm spans: lake presence 0.5 down to 0.15.
+const LAKE_BERM_BAND_CELLS: f64 = 0.35;
+/// Margin distance (cells) recorded for an ice sheet with no margin at all (a frozen-over world).
+const NO_ICE_MARGIN_CELLS: f32 = 1.0e6;
+/// Margin distances (cells) over which the shore limit on the ice thickness lets go.
+const SHORE_ICE_BAND_CELLS: (f64, f64) = (1.0, 3.0);
 /// Deepest river channel (blocks), for envelopes.
 pub(super) const RIVER_MAX_DEPTH_BLOCKS: f64 = 6.0;
 
@@ -173,6 +183,13 @@ pub(super) struct DerivedPlanes {
 /// Per-cell inland water inputs (masked lake level and depth).
 pub(super) struct WaterPlanes {
     pub ice_m: Option<Vec<f32>>,
+    /// Edge-neighbour steps from each ice cell to the nearest cell without ice or under the sea
+    /// (0 outside the ice).
+    pub ice_margin_cells: Option<Vec<f32>>,
+    /// Ice thickness allowed per metre of bed elevation next to the margin: the gain that keeps
+    /// the ice surface under the realized slope cap on the cell's own macro gradient and on the
+    /// block-to-block detail relief.
+    pub ice_shore_gain: Option<Vec<f32>>,
     pub lake_mask: Option<Vec<f32>>,
     pub lake_level_m: Option<Vec<f32>>,
     pub lake_depth_m: Option<Vec<f32>>,
@@ -196,6 +213,8 @@ pub(super) struct ColumnProcess {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ColumnWater {
     pub ice_m: f64,
+    pub ice_margin_cells: f64,
+    pub ice_shore_gain: f64,
     pub lake_presence: f64,
     pub lake_level_m: f64,
     pub lake_depth_m: f64,
@@ -294,6 +313,8 @@ pub(super) struct Landscape {
     gully_cap: f64,
     scarp_cap: f64,
     river_wavelength_m: f64,
+    /// Realized width of one macro cell (blocks).
+    cell_blocks: f64,
     pub cell_angle: f64,
     pub halite: Option<MaterialId>,
     pub cave_classes: Vec<CaveClass>,
@@ -305,6 +326,18 @@ fn slope_cap(wavelength_m: f64, amp_m: f64, m_nominal: f64, land_m: f64) -> f64 
     let half_blocks = 0.5 * wavelength_m / m_nominal;
     let amp_blocks = amp_m / land_m;
     (MAX_APPARENT_SLOPE * half_blocks / amp_blocks).min(1.0)
+}
+
+/// [`Landscape::realized_ice_m`] for a world where one macro cell of ice-margin distance allows
+/// `run_m` metres of ice (the slope cap times the realized cell width).
+fn ice_thickness_m(w: &ColumnWater, bed_m: f64, run_m: f64, has_sea: bool) -> f64 {
+    let ice = w.ice_m.min(run_m * w.ice_margin_cells);
+    if !has_sea {
+        return ice;
+    }
+    let (near, far) = SHORE_ICE_BAND_CELLS;
+    let inland = smoothstep(near, far, w.ice_margin_cells);
+    ice.min(w.ice_shore_gain * bed_m.max(0.0) + ice * inland)
 }
 
 impl Landscape {
@@ -422,11 +455,62 @@ impl Landscape {
             }
         });
 
+        let cell_m = std::f64::consts::FRAC_PI_2 * radius_m / n;
+        let cell_blocks = cell_m / m_nominal;
         let water = if config.inland_water {
+            let ice = f32_plane(ICE);
+            let has_sea = model.spec.ocean_water_mass_kg > 0.0;
+            let (ice_margin_cells, ice_shore_gain) = match &ice {
+                Some(ice) => {
+                    // Breadth-first steps from every cell without ice, or under the sea.
+                    let mut dist = vec![NO_ICE_MARGIN_CELLS; cells];
+                    let mut frontier: Vec<usize> = (0..cells)
+                        .filter(|&c| f64::from(ice[c]) <= ICE_MIN_M || (has_sea && elev(c) <= 0.0))
+                        .collect();
+                    for &c in &frontier {
+                        dist[c] = 0.0;
+                    }
+                    let mut steps = 0.0f32;
+                    while !frontier.is_empty() {
+                        steps += 1.0;
+                        let mut next = Vec::new();
+                        for c in frontier {
+                            for k in neighbours(c) {
+                                if dist[k] == NO_ICE_MARGIN_CELLS {
+                                    dist[k] = steps;
+                                    next.push(k);
+                                }
+                            }
+                        }
+                        frontier = next;
+                    }
+                    // The bed climbs from the shore by the cell's macro gradient and, block to
+                    // block, by the sub-cell detail relief. The ice may add the slope cap on top
+                    // of whichever is steeper.
+                    let run_m = MAX_APPARENT_SLOPE * cell_blocks * land_m;
+                    let detail_m = super::evaluator::DETAIL_AMPLITUDE_M
+                        * (std::f64::consts::TAU * m_nominal
+                            / super::evaluator::DETAIL_WAVELENGTH_M)
+                            .min(1.0);
+                    let rough_gain = MAX_APPARENT_SLOPE * land_m / detail_m;
+                    let gain = (0..cells)
+                        .map(|c| {
+                            let e = elev(c);
+                            let relief = neighbours(c)
+                                .iter()
+                                .map(|&k| (elev(k) - e).abs())
+                                .fold(1.0, f64::max);
+                            (run_m / relief).min(rough_gain) as f32
+                        })
+                        .collect();
+                    (Some(dist), Some(gain))
+                }
+                None => (None, None),
+            };
             let lake = f32_plane(LAKE);
             let (lake_mask, lake_level_m, lake_depth_m) = match &lake {
                 Some(d) => {
-                    let mask: Vec<f32> = d
+                    let mut mask: Vec<f32> = d
                         .iter()
                         .map(|&x| {
                             if f64::from(x) > LAKE_MIN_DEPTH_M {
@@ -436,6 +520,32 @@ impl Landscape {
                             }
                         })
                         .collect();
+                    // A lake stands behind a shore berm that climbs from the natural ground,
+                    // about halfway to each neighbour without a lake, up to the water level
+                    // across `LAKE_BERM_BAND_CELLS`. Where that berm would have to be steeper
+                    // than the realized slope cap (a lake perched kilometres above a neighbour
+                    // on a world whose cells are a few blocks wide) the lake cannot be held, and
+                    // it would stand as a tower of water. Such a cell keeps its ground and loses
+                    // its lake; dropping it can expose its lake neighbours, so repeat.
+                    let berm_m = MAX_APPARENT_SLOPE * LAKE_BERM_BAND_CELLS * cell_blocks * land_m;
+                    loop {
+                        let dropped: Vec<usize> = (0..cells)
+                            .filter(|&c| {
+                                mask[c] > 0.0 && {
+                                    let level = elev(c) + f64::from(d[c]);
+                                    neighbours(c).iter().any(|&k| {
+                                        mask[k] == 0.0 && level - 0.5 * (elev(c) + elev(k)) > berm_m
+                                    })
+                                }
+                            })
+                            .collect();
+                        if dropped.is_empty() {
+                            break;
+                        }
+                        for c in dropped {
+                            mask[c] = 0.0;
+                        }
+                    }
                     let level = (0..cells)
                         .map(|c| ((elev(c) + f64::from(d[c])) * f64::from(mask[c])) as f32)
                         .collect();
@@ -445,7 +555,9 @@ impl Landscape {
                 None => (None, None, None),
             };
             WaterPlanes {
-                ice_m: f32_plane(ICE),
+                ice_m: ice,
+                ice_margin_cells,
+                ice_shore_gain,
                 lake_mask,
                 lake_level_m,
                 lake_depth_m,
@@ -455,6 +567,8 @@ impl Landscape {
         } else {
             WaterPlanes {
                 ice_m: None,
+                ice_margin_cells: None,
+                ice_shore_gain: None,
                 lake_mask: None,
                 lake_level_m: None,
                 lake_depth_m: None,
@@ -470,7 +584,6 @@ impl Landscape {
             alpine_octaves += 1;
             w *= 0.5;
         }
-        let cell_m = std::f64::consts::FRAC_PI_2 * radius_m / n;
         Self {
             config,
             derived,
@@ -486,6 +599,7 @@ impl Landscape {
             gully_cap: slope_cap(GULLY_WAVELENGTH_M, GULLY_AMP_M, m_nominal, land_m),
             scarp_cap: slope_cap(SCARP_WAVELENGTH_M, SCARP_AMP_M, m_nominal, land_m),
             river_wavelength_m: (1.4 * cell_m).max(30_000.0),
+            cell_blocks,
             cell_angle: std::f64::consts::FRAC_PI_2 / n,
             halite: catalog
                 .resolve("halite")
@@ -586,8 +700,28 @@ impl Landscape {
         a
     }
 
-    /// Shapes the bed and inland fill of one column. `e_pre` is the smooth macro surface,
-    /// `bed_m` the amplified bed with landforms, `cenote_level_m` a landform pit-lake level.
+    /// Realized thickness (m) of the ice sheet on a bed at `bed_m`. The published thickness is
+    /// bilinear between macro cells, which says nothing about the ice margin inside a cell, and
+    /// on a small world one cell is a handful of blocks wide while the sheet is a hundred blocks
+    /// thick. Two limits keep the ice surface under the realized slope cap:
+    ///
+    /// * from the margin: the thickness grows at most `MAX_APPARENT_SLOPE` blocks per block of
+    ///   distance to the nearest cell without ice or under the sea;
+    /// * at the shore: within `SHORE_ICE_BAND_CELLS` of that margin, on a world with a sea, the
+    ///   ice is at most `ice_shore_gain` times the bed's own height above the sea, so it thins to
+    ///   nothing exactly where the bed meets the water.
+    ///
+    /// Both limits lie far above the published thickness wherever a block is small against a
+    /// cell, so a large world keeps its ice, except on low ground beside the sea, where the sheet
+    /// thins toward the waterline.
+    fn realized_ice_m(&self, w: &ColumnWater, bed_m: f64, has_fluid: bool) -> f64 {
+        let run_m = MAX_APPARENT_SLOPE * self.cell_blocks * self.land_m;
+        ice_thickness_m(w, bed_m, run_m, has_fluid)
+    }
+
+    /// Shapes the bed and inland fill of one column. `e_pre` is the smooth surface (the macro
+    /// field with landforms, before the amplified relief), `bed_m` the amplified bed with
+    /// landforms, `cenote_level_m` a landform pit-lake level.
     /// Precedence: glacier, cenote, lake (with its shore), then playa and rivers.
     #[allow(clippy::too_many_arguments)]
     pub fn shape_water(
@@ -608,9 +742,12 @@ impl Landscape {
         let above_sea = |e: f64| !has_fluid || e > 0.0;
         // Glacial ice sheet on the bed.
         if w.ice_m > ICE_MIN_M && above_sea(bed_m) {
-            out.fill_m = Some(bed_m + w.ice_m);
-            out.kind = Some(InlandWater::Glacier);
-            return out;
+            let ice_m = self.realized_ice_m(w, bed_m, has_fluid);
+            if ice_m > ICE_MIN_M {
+                out.fill_m = Some(bed_m + ice_m);
+                out.kind = Some(InlandWater::Glacier);
+                return out;
+            }
         }
         // Cenote pit lake.
         if let Some(level) = cenote_level_m
@@ -643,7 +780,7 @@ impl Landscape {
             }
             return out;
         }
-        // Playas: flatten toward the macro surface and cap with evaporite.
+        // Playas: flatten the amplified relief away and cap with evaporite.
         if w.evaporite_m > PLAYA_MIN_M && above_sea(e_pre) {
             let f = smoothstep(PLAYA_MIN_M, 1.0, w.evaporite_m);
             out.bed_m = bed_m + (e_pre - bed_m) * f;
@@ -699,5 +836,89 @@ impl Landscape {
             break;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(ice_m: f64, margin_cells: f64, shore_gain: f64) -> ColumnWater {
+        ColumnWater {
+            ice_m,
+            ice_margin_cells: margin_cells,
+            ice_shore_gain: shore_gain,
+            ..ColumnWater::default()
+        }
+    }
+
+    /// A 512-block face of an Earth-sized planet at face resolution 32: one cell is 16 blocks,
+    /// one block 38 m tall, so a cell of margin distance carries 675 m of ice.
+    const SMALL_RUN_M: f64 = MAX_APPARENT_SLOPE * 16.0 * 38.333;
+
+    #[test]
+    fn ice_meets_the_sea_at_zero_thickness_and_never_exceeds_the_published_sheet() {
+        // 4.5 km of published ice half a cell from the sea, on a steep coast (gain 0.13).
+        let coast = column(4_500.0, 0.5, 0.13);
+        assert_eq!(ice_thickness_m(&coast, 0.0, SMALL_RUN_M, true), 0.0);
+        assert_eq!(ice_thickness_m(&coast, -50.0, SMALL_RUN_M, true), 0.0);
+        // One voxel of bed carries an eighth of a voxel of ice: no wall on the first land block.
+        let first = ice_thickness_m(&coast, 38.333, SMALL_RUN_M, true);
+        assert!(
+            first > 0.0 && first < 6.0,
+            "ice on the first land voxel: {first} m"
+        );
+        // The thickness never falls as the bed rises, and stops at the margin slope cap.
+        let mut last = 0.0;
+        for bed in (0..=6_000).step_by(25) {
+            let ice = ice_thickness_m(&coast, f64::from(bed), SMALL_RUN_M, true);
+            assert!(ice >= last && ice <= 0.5 * SMALL_RUN_M + 1e-9);
+            assert!(ice <= 0.13 * f64::from(bed) + 1e-9);
+            last = ice;
+        }
+        assert!((last - 0.5 * SMALL_RUN_M).abs() < 1e-9);
+        // Whatever the inputs, the realized sheet is no thicker than the published one.
+        for margin in [0.0, 0.3, 1.0, 2.0, 5.0, 40.0] {
+            for gain in [0.05, 1.0, 30.0] {
+                for bed in [0.0, 10.0, 400.0, 3_000.0] {
+                    let w = column(1_800.0, margin, gain);
+                    for sea in [false, true] {
+                        let ice = ice_thickness_m(&w, bed, SMALL_RUN_M, sea);
+                        assert!((0.0..=1_800.0).contains(&ice));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inland_ice_keeps_its_published_thickness_and_a_dry_world_has_no_shore_limit() {
+        // Seven cells from any margin the slope cap is above the sheet and the shore lets go,
+        // even over a bed at sea level.
+        let inland = column(4_500.0, 7.0, 0.13);
+        assert_eq!(ice_thickness_m(&inland, 0.0, SMALL_RUN_M, true), 4_500.0);
+        // Between one and three cells the shore limit hands over smoothly.
+        let mut last = 0.0;
+        for k in 0..=40 {
+            let cells = 1.0 + f64::from(k) / 20.0;
+            let ice = ice_thickness_m(&column(900.0, cells, 0.0), 0.0, SMALL_RUN_M, true);
+            assert!(
+                ice >= last && ice - last <= 0.08 * 900.0,
+                "jump at {cells} cells"
+            );
+            last = ice;
+        }
+        assert_eq!(last, 900.0);
+        // No sea: only the distance from the ice margin limits the sheet.
+        assert_eq!(
+            ice_thickness_m(&column(4_500.0, 0.5, 0.13), 0.0, SMALL_RUN_M, false),
+            0.5 * SMALL_RUN_M
+        );
+        // A large world (16,000 blocks per cell, 10.5 m voxels): the sheet is published ice
+        // everywhere but the last metres of bed at the shore.
+        let big_run = MAX_APPARENT_SLOPE * 16_000.0 * 10.5;
+        let w = column(2_000.0, 0.2, big_run / 3_000.0);
+        assert_eq!(ice_thickness_m(&w, 0.0, big_run, true), 0.0);
+        assert_eq!(ice_thickness_m(&w, 40.0, big_run, true), 2_000.0);
     }
 }

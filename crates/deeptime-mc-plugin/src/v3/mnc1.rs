@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::biomes::{BiomeColumn, BiomeKey};
 use super::registry::LeasedPlanetView;
-use deeptime_model::{CatalogDigest, DeepTimeError, DeepTimeResult, FieldBuffer, ReadModel};
+use deeptime_model::{CatalogDigest, DeepTimeError, DeepTimeResult, ReadModel};
 use deeptime_synth::v3::{
-    CompiledChunk, OreCommodity, SectionContent, VoxelKind, VoxelMaterial,
-    projection::dir_to_face_xi_eta,
+    BaseColumnSample, CompiledChunk, OreCommodity, SectionContent, VoxelKind, VoxelMaterial,
 };
 use mic_native_bridge::{
     BridgeError, CHUNK_COLUMNS, ChunkColumnWriter, ChunkHeader, DecodedBiomes, KIND_BIOME,
@@ -271,10 +270,12 @@ enum SurfaceCover {
     Sand,
 }
 
+/// Climate surface cover of every column. `columns` are the chunk's compiled base columns
+/// (`x + 16 * z`); each carries its categorical climate cell, the same one the biome classifier
+/// reads, so cover and biome borders coincide.
 fn column_surface_covers(
     view: &LeasedPlanetView,
-    cx: i64,
-    cz: i64,
+    columns: &[BaseColumnSample],
     surface_y: &[i32; CHUNK_COLUMNS],
     ocean_floor_y: &[i32; CHUNK_COLUMNS],
 ) -> [SurfaceCover; CHUNK_COLUMNS] {
@@ -282,18 +283,6 @@ fn column_surface_covers(
     let vb = view.evaluator.projection().vertical();
     let sea_y = vb.sea_level_y;
     let alpine_blocks = ((2200.0 / vb.land_m_per_unit.max(1.0)).round() as i32).max(24);
-    let koppen_plane = view
-        .model
-        .field_catalog
-        .get_by_name("climate.koppen_class")
-        .ok()
-        .and_then(|desc| view.model.fields.get(&desc.id))
-        .and_then(|f| match &f.buffer {
-            FieldBuffer::U16(v) => Some(v.as_slice()),
-            _ => None,
-        });
-    let n = view.model.face_res as usize;
-    let nf = n as f64;
 
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -315,18 +304,7 @@ fn column_surface_covers(
             if max_drop >= 4 {
                 continue;
             }
-            let koppen = koppen_plane.and_then(|plane| {
-                let bx = cx * 16 + lx as i64;
-                let bz = cz * 16 + lz as i64;
-                let pt = view.evaluator.projection().block_to_sphere(bx, bz).ok()?;
-                let (face, xi, eta) = dir_to_face_xi_eta(pt.dir_unit);
-                let ix =
-                    (((xi + 1.0) * 0.5 * nf).floor() as isize).clamp(0, n as isize - 1) as usize;
-                let iy =
-                    (((eta + 1.0) * 0.5 * nf).floor() as isize).clamp(0, n as isize - 1) as usize;
-                plane.get((face * n + iy) * n + ix).copied()
-            });
-            out[idx] = match koppen {
+            out[idx] = match view.evaluator.koppen_at(&columns[idx]) {
                 // BWh (3), BWk (4): arid desert
                 Some(3 | 4) => SurfaceCover::Sand,
                 // ET (28), EF (29), Ocean (30): polar/ice/bare
@@ -399,21 +377,20 @@ mod frame_size {
     pub const DENSE_BIOME_EXTRA: usize = 1 + 2 * super::SECTION_BIOMES - BIOME;
 }
 
-/// Per-column inputs of the dense biome classifier for one chunk: one column per 4x4 cell.
+/// Per-column inputs of the dense biome classifier for one chunk: one column per 4x4 cell,
+/// read from the chunk's compiled base columns (`x + 16 * z`) at each cell's `(2, 2)` block.
 fn chunk_biome_columns(
     view: &LeasedPlanetView,
-    cx: i64,
-    cz: i64,
+    columns: &[BaseColumnSample],
     chunk: &CompiledChunk,
-) -> DeepTimeResult<[(BiomeColumn, BiomeKey); 16]> {
+) -> [(BiomeColumn, BiomeKey); 16] {
     let eval = &view.evaluator;
     let vb = eval.projection().vertical();
     let catalog = &view.model.material_catalog;
     let mut out = Vec::with_capacity(16);
     for qz in 0..4 {
         for qx in 0..4 {
-            let (bx, bz) = (cx * 16 + 4 * qx as i64 + 2, cz * 16 + 4 * qz as i64 + 2);
-            let base = eval.evaluate_base_column(bx, bz)?;
+            let base = columns[(4 * qx + 2) + 16 * (4 * qz + 2)];
             let climate = eval.column_climate(&base, base.surface_y);
             let (mut lo, mut hi) = (i32::MAX, i32::MIN);
             for z in 4 * qz..4 * qz + 4 {
@@ -434,7 +411,7 @@ fn chunk_biome_columns(
             out.push((column, column.surface_key()));
         }
     }
-    Ok(out.try_into().expect("sixteen biome cells"))
+    out.try_into().expect("sixteen biome cells")
 }
 
 /// Dense 4x4x4 biome IDs of the section at `y_base`.
@@ -485,9 +462,9 @@ pub fn encode_chunk_mnc1(
         planet_tick: view.pin.overlay_epoch,
         flags: 0,
     };
-    let chunk = view
-        .evaluator
-        .compile_chunk_sections(cx, cz, Some(&view.overlay))?;
+    let (chunk, columns) =
+        view.evaluator
+            .compile_chunk_with_columns(cx, cz, Some(&view.overlay))?;
     let mut surface = [0i16; CHUNK_COLUMNS];
     let mut ocean = [0i16; CHUNK_COLUMNS];
     for i in 0..CHUNK_COLUMNS {
@@ -496,7 +473,7 @@ pub fn encode_chunk_mnc1(
     }
     let covers = palette
         .has_surface_cover()
-        .then(|| column_surface_covers(view, cx, cz, &chunk.surface_y, &chunk.ocean_floor_y));
+        .then(|| column_surface_covers(view, &columns, &chunk.surface_y, &chunk.ocean_floor_y));
     let section_needs_cover = |y_base: i32| -> bool {
         let Some(ref covers) = covers else {
             return false;
@@ -511,8 +488,7 @@ pub fn encode_chunk_mnc1(
     };
     let biome_columns = palette
         .dense_biomes()
-        .then(|| chunk_biome_columns(view, cx, cz, &chunk))
-        .transpose()?;
+        .then(|| chunk_biome_columns(view, &columns, &chunk));
     let dense_extra = if biome_columns.is_some() {
         frame_size::DENSE_BIOME_EXTRA * chunk.sections.len()
     } else {

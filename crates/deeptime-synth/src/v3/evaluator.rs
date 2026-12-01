@@ -526,6 +526,12 @@ fn cell_neighbours(n: i64, c: usize) -> [usize; 4] {
 
 /// Largest realized slope of a landform flank (blocks up per block across).
 const MAX_LANDFORM_SLOPE: f64 = 1.2;
+/// Widest support the flank slope may ask for, as a share of the world's circumference (5.6
+/// degrees of arc, a sixteenth of a cube face). A record's own footprint and the `wonders`
+/// minimum may exceed it; the slope widening may not, and the relief is lowered to fit instead.
+/// Without it a 4 km edifice on a 512-block face spreads over a fifth of the face, and the
+/// world's volcanoes together bury the planet.
+const MAX_SLOPE_SUPPORT_SHARE: f64 = 1.0 / 64.0;
 /// Smallest half-thickness of a rendered mineral body, in land voxels.
 const MIN_BODY_HALF_THICKNESS_VOXELS: f64 = 1.5;
 
@@ -663,6 +669,9 @@ impl MaterialEvaluator {
         let policy = projection.realization().scale_policy;
         let m_nominal = projection.meters_per_unit_nominal();
         let land_m = projection.vertical().land_m_per_unit;
+        let has_fluid = model.spec.ocean_water_mass_kg > 0.0;
+        let widest_slope_support =
+            MAX_SLOPE_SUPPORT_SHARE * projection.circumference_units() as f64;
         let mut features = Vec::new();
         for h in &model.anchored_headers {
             let shape_kind = h.kind_id;
@@ -715,7 +724,7 @@ impl MaterialEvaluator {
                     },
                 )
             } else if is_landform_kind(shape_kind) {
-                let Some(spec) = LandformSpec::parse(
+                let Some(mut spec) = LandformSpec::parse(
                     shape_kind,
                     payload,
                     id,
@@ -725,8 +734,20 @@ impl MaterialEvaluator {
                 else {
                     continue;
                 };
+                if has_fluid {
+                    // The basement is the macro cell under the vent, as the engine tracks it.
+                    let basement = plane_f64(&model.fields[&elevation].buffer, locate_cell(n, pos));
+                    spec = spec.on_basement(basement, model.spec.gravity_m_s2);
+                }
                 footprint_m = spec.outer_m;
                 slope_blocks = spec.slope_footprint_blocks(land_m, MAX_LANDFORM_SLOPE);
+                let widest = (footprint_m / m_nominal)
+                    .max(policy.wonders.min_footprint_units)
+                    .max(widest_slope_support);
+                if slope_blocks > widest {
+                    spec = spec.scaled(widest / slope_blocks);
+                    slope_blocks = widest;
+                }
                 (policy.wonders, FeatureShape::Landform { spec })
             } else if shape_kind == ANCHORED_KIND_ORE_DEPOSIT {
                 let material = if payload.get("material").is_some() {
@@ -868,7 +889,7 @@ impl MaterialEvaluator {
         let koppen = check_plane(super::landscape::KOPPEN, false)?
             .filter(|id| matches!(model.fields[id].buffer, FieldBuffer::U16(_)));
         let mut evaluator = Self {
-            has_fluid: model.spec.ocean_water_mass_kg > 0.0,
+            has_fluid,
             detail_seed: splitmix64(run ^ 0x5EED_DE7A_11ED),
             cave_seed: splitmix64(run ^ 0xCA7E_5EED),
             model,
@@ -1461,6 +1482,7 @@ impl MaterialEvaluator {
                         r,
                         macro_elevation_m,
                         vb.land_m_per_unit,
+                        self.has_fluid,
                         &mut landform,
                     );
                     any_landform = true;
@@ -1526,6 +1548,8 @@ impl MaterialEvaluator {
             let presence = b(&w.lake_mask);
             let water = ColumnWater {
                 ice_m: b(&w.ice_m),
+                ice_margin_cells: b(&w.ice_margin_cells),
+                ice_shore_gain: b(&w.ice_shore_gain),
                 lake_presence: presence,
                 lake_level_m: if presence > 0.0 {
                     b(&w.lake_level_m) / presence
@@ -1540,9 +1564,18 @@ impl MaterialEvaluator {
                 discharge: b(&w.discharge).max(0.0),
                 evaporite_m: b(&w.evaporite_m).max(0.0),
             };
+            // The surface without the amplified relief: what a playa floor flattens to. It keeps
+            // the landforms, so a salt pan does not slice a cone or a dome off at its edge.
+            let mut smooth_m = macro_elevation_m;
+            if landform.offset_m != 0.0 {
+                smooth_m += landform.offset_m;
+            }
+            if elevation_offset_m != 0.0 {
+                smooth_m += elevation_offset_m;
+            }
             let shaped = self.landscape.shape_water(
                 dir,
-                macro_elevation_m,
+                smooth_m,
                 elevation_m,
                 &water,
                 self.has_fluid,
@@ -1844,14 +1877,18 @@ impl MaterialEvaluator {
     }
 
     pub(super) fn voxel_in_column(&self, col: &ColumnSample, by: i32) -> VoxelMaterial {
-        self.voxel_with_host(col, by, None)
+        self.voxel_with_host(col, by, None, true)
     }
 
+    /// The reference voxel function. `compiled` hands in a crust host and cave bit already
+    /// proven for this voxel. `voids` must be `true` unless the caller has proven that no
+    /// landform void's bounds reach this voxel; then the void scan is skipped.
     pub(super) fn voxel_with_host(
         &self,
         col: &ColumnSample,
         by: i32,
         compiled: Option<(CrustHost, bool)>,
+        voids: bool,
     ) -> VoxelMaterial {
         let base = &col.base;
         let air_t = col.overlay.map_or(base.surface_temp_k, |o| o.temp_k);
@@ -1894,10 +1931,10 @@ impl MaterialEvaluator {
         let y = by as f64 + 0.5;
         let depth = base.radial.depth_below_surface_m(y).max(0.0);
         let r = self.model.body_params.radius_m;
-        let sample = base.interior.sample_at_depth(depth, r);
-        let v = match sample.layer {
+        let (layer, interior_k) = base.interior.layer_and_temperature_at_depth(depth, r);
+        let v = match layer {
             InteriorLayerKind::Crust => {
-                let temp = base.crust_temperature(depth, sample.temperature_k);
+                let temp = base.crust_temperature(depth, interior_k);
                 let (host, cave) = compiled.unwrap_or_else(|| {
                     let host = self.crust_host(base, depth);
                     let below = base.radial.surface_y - y;
@@ -1947,7 +1984,7 @@ impl MaterialEvaluator {
                         temperature_k: temp,
                         fallout_kg_m2: 0.0,
                     };
-                    if self.landform_sdf.is_empty() {
+                    if !voids || self.landform_sdf.is_empty() {
                         rock
                     } else {
                         self.apply_landform_sdf(base, by, rock)
@@ -1965,7 +2002,7 @@ impl MaterialEvaluator {
                 ore_grade: 0.0,
                 ore_commodity: None,
                 is_cave: false,
-                temperature_k: sample.temperature_k,
+                temperature_k: interior_k,
                 fallout_kg_m2: 0.0,
             },
         };
@@ -2094,6 +2131,22 @@ impl MaterialEvaluator {
         let view = self.view_with_overlay(overlay)?;
         let program = super::program::ChunkGeologyProgram::compile_chunk(self, cx, cz)?;
         Ok(program.execute_with_view(overlay, view))
+    }
+
+    /// [`Self::compile_chunk_sections`] together with the chunk's 256 base columns in
+    /// `x + 16 * z` order, each equal to [`Self::evaluate_base_column`] of its block. Callers
+    /// that also classify columns (biomes, surface cover) read them here instead of evaluating
+    /// the columns a second time.
+    pub fn compile_chunk_with_columns(
+        &self,
+        cx: i64,
+        cz: i64,
+        overlay: Option<&LiveOverlaySnapshot>,
+    ) -> DeepTimeResult<(CompiledChunk, Vec<BaseColumnSample>)> {
+        let view = self.view_with_overlay(overlay)?;
+        let program = super::program::ChunkGeologyProgram::compile_chunk(self, cx, cz)?;
+        let columns = program.base_columns();
+        Ok((program.execute_with_view(overlay, view), columns))
     }
 
     /// Independent point-by-point oracle for the compiled chunk, including its packed form.

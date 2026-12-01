@@ -37,6 +37,8 @@ mod tests;
 #[cfg(test)]
 mod tests_accel;
 #[cfg(test)]
+mod tests_small_world;
+#[cfg(test)]
 mod tests_w1c;
 
 pub use bvh::{DisplacedSupport, FaceSpatialBvh};

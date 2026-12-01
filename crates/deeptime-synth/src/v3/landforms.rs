@@ -12,6 +12,14 @@
 //!
 //! The evaluator scales the support with the realization's `wonders` rule and widens it so the
 //! realized flank slope stays walkable (vertical metres per block are fixed, horizontal are not).
+//! On a small world, where one block spans kilometres, that widening is bounded and the relief is
+//! lowered instead ([`LandformSpec::scaled`]), so a wonder stays a local feature.
+//!
+//! Overlapping landforms do not stack: raises combine by their upper envelope and cuts by the
+//! deepest cut ([`LandformEffect`]). Landforms that only exist on dry land (tepuis, domes, karst
+//! towers, pillars, dunes, travertine) fade out toward the shore ([`LandformSpec::eval`]), and a
+//! volcano's edifice height is fitted to the basement it stands on
+//! ([`LandformSpec::on_basement`]).
 
 use super::math::{atan2, cos, ridged3, scale3, sin, smoothstep, splitmix64, value_noise3};
 use deeptime_model::{
@@ -121,6 +129,28 @@ pub(super) enum LandformShape {
         relief_m: f64,
     },
 }
+
+/// Tallest tepui wall (m). The engine reports the plateau's stand above its neighbours, which
+/// the macro surface already carries; the mesa adds only the cliff a real tepui shows.
+const TEPUI_MAX_RELIEF_M: f64 = 900.0;
+/// Share of a dome's radius taken by its outer flank ramp.
+const DOME_FLANK: f64 = 0.3;
+/// Narrowest elevation band (m) over which a land-only landform fades in above sea level.
+const SHORE_FADE_MIN_M: f64 = 150.0;
+/// Seafloor-to-summit limit of an edifice at Earth gravity (m): the engine's
+/// `max_edifice_height_m`, `9 km * (g_E / g)`.
+const EDIFICE_LIMIT_EARTH_M: f64 = 9_000.0;
+const G_EARTH_M_S2: f64 = 9.806_65;
+/// Share of the edifice limit that may stand above sea level on a sea-level basement. The
+/// 9 km limit is calibrated on oceanic shields, which hide about half of their height under
+/// water (Mauna Kea: 4.2 km of 9 to 10 km).
+const SUBAERIAL_EDIFICE_SHARE: f64 = 0.5;
+/// Summit ceiling gained per metre of basement elevation above sea level. High-standing crust is
+/// itself a load on the lithosphere, so only half of its stand carries an edifice higher (Ojos
+/// del Salado, 6.9 km, stands on a 4.5 km plateau; Kilimanjaro rises 4.9 km from a 0.9 km plain).
+const SUMMIT_GAIN_PER_BASEMENT_M: f64 = 0.5;
+/// Smallest edifice kept on a very high basement, as a share of the edifice limit.
+const MIN_EDIFICE_SHARE: f64 = 0.1;
 
 /// Parsed landform with its support radius and offset bounds.
 #[derive(Clone, Copy, Debug)]
@@ -426,7 +456,11 @@ impl LandformSpec {
                 material(catalog, &["travertine", "limestone"]),
             ),
             KIND_TEPUI => {
-                let relief = f(&["relief_m"])?.unwrap_or(800.0).clamp(0.0, 3_000.0);
+                // The engine nests the measured relief in the landform observation.
+                let relief = f(&["relief_m"])?
+                    .or(f(&["landform_observation", "metrics", "relief_m"])?)
+                    .unwrap_or(800.0)
+                    .clamp(0.0, TEPUI_MAX_RELIEF_M);
                 (
                     LandformShape::Tepui { relief_m: relief },
                     r,
@@ -457,6 +491,126 @@ impl LandformSpec {
         }
     }
 
+    /// The same landform with every vertical dimension multiplied by `k` (`0 < k <= 1`). The
+    /// evaluator uses it when the support cannot widen enough to keep the flank slope walkable.
+    pub fn scaled(mut self, k: f64) -> Self {
+        use LandformShape as S;
+        self.shape = match self.shape {
+            S::Volcano {
+                height_m,
+                exponent,
+                crater_r,
+                crater_depth_m,
+                gullies,
+                gully_amp,
+            } => S::Volcano {
+                height_m: height_m * k,
+                exponent,
+                crater_r,
+                crater_depth_m: crater_depth_m * k,
+                gullies,
+                gully_amp,
+            },
+            S::Crater {
+                depth_m,
+                rim_m,
+                peak_r,
+                peak_m,
+            } => S::Crater {
+                depth_m: depth_m * k,
+                rim_m: rim_m * k,
+                peak_r,
+                peak_m: peak_m * k,
+            },
+            S::Karst {
+                relief_m,
+                spacing_m,
+            } => S::Karst {
+                relief_m: relief_m * k,
+                spacing_m,
+            },
+            S::Cenote { depth_m, level_m } => S::Cenote {
+                depth_m: depth_m * k,
+                level_m,
+            },
+            S::Reef => S::Reef,
+            S::Dome { height_m, exponent } => S::Dome {
+                height_m: height_m * k,
+                exponent,
+            },
+            S::Pillars {
+                relief_m,
+                spacing_m,
+            } => S::Pillars {
+                relief_m: relief_m * k,
+                spacing_m,
+            },
+            S::Dunes {
+                height_m,
+                spacing_m,
+            } => S::Dunes {
+                height_m: height_m * k,
+                spacing_m,
+            },
+            S::Canyon { depth_m } => S::Canyon {
+                depth_m: depth_m * k,
+            },
+            S::Waterfall { height_m } => S::Waterfall {
+                height_m: height_m * k,
+            },
+            S::Fjord { water_depth_m } => S::Fjord {
+                water_depth_m: water_depth_m * k,
+            },
+            S::SaltFlat { evaporite_m } => S::SaltFlat { evaporite_m },
+            S::Scabland { depth_m } => S::Scabland {
+                depth_m: depth_m * k,
+            },
+            S::Travertine { height_m } => S::Travertine {
+                height_m: height_m * k,
+            },
+            S::Tepui { relief_m } => S::Tepui {
+                relief_m: relief_m * k,
+            },
+        };
+        self.raise_m *= k;
+        self.cut_m *= k;
+        self
+    }
+
+    /// Fits a volcano to the basement it stands on, on a world with a sea. The engine grows
+    /// every edifice toward one limit above its own basement, a limit calibrated on oceanic
+    /// shields that rise from abyssal seafloor. Taken as is on a continental highland it puts a
+    /// summit 10 km above the sea. Here the summit may reach `SUBAERIAL_EDIFICE_SHARE` of the
+    /// limit plus `SUMMIT_GAIN_PER_BASEMENT_M` of the basement's stand above the sea, so a
+    /// submarine shield still rises its full height to an island, while an edifice on high
+    /// ground adds less the higher the ground already is. Other landforms are returned as is.
+    pub fn on_basement(self, basement_m: f64, gravity_m_s2: f64) -> Self {
+        let LandformShape::Volcano { height_m, .. } = self.shape else {
+            return self;
+        };
+        if !(height_m > 0.0 && gravity_m_s2 > 0.0 && basement_m.is_finite()) {
+            return self;
+        }
+        let limit = EDIFICE_LIMIT_EARTH_M * G_EARTH_M_S2 / gravity_m_s2;
+        let ceiling =
+            SUBAERIAL_EDIFICE_SHARE * limit + SUMMIT_GAIN_PER_BASEMENT_M * basement_m.max(0.0);
+        let fitted = height_m.min((ceiling - basement_m).max(MIN_EDIFICE_SHARE * limit));
+        self.scaled(fitted / height_m)
+    }
+
+    /// `true` for landforms that only exist on dry land; they fade out toward the shore.
+    fn land_only(&self) -> bool {
+        matches!(
+            self.shape,
+            LandformShape::Tepui { .. }
+                | LandformShape::Dome { .. }
+                | LandformShape::Karst { .. }
+                | LandformShape::Pillars { .. }
+                | LandformShape::Dunes { .. }
+                | LandformShape::Travertine { .. }
+        )
+    }
+
     /// Smallest realized outer radius (blocks) keeping flank slopes under `max_slope`.
     pub fn slope_footprint_blocks(&self, land_m: f64, max_slope: f64) -> f64 {
         let relief_blocks = self.raise_m.max(self.cut_m) / land_m;
@@ -465,7 +619,11 @@ impl LandformSpec {
 
     /// Evaluates the landform at normalized outer radius `rho` (< 1), local direction
     /// `(cos_t, sin_t)` from the centre in the east/north frame, planet direction `dir`, the
-    /// macro surface `e_pre` and the radius-to-metre factor `metres_per_rho`.
+    /// macro surface `e_pre` and the land voxel height `voxel_m`. `has_sea` says whether zero
+    /// elevation is a shoreline: land-only landforms then fade in over the first
+    /// `max(SHORE_FADE_MIN_M, 2 * raise)` metres of macro elevation, so no mesa, dome or tower
+    /// stands in the water and a coastal one rises with the land behind it, adding at most
+    /// three quarters of the land's own slope.
     #[allow(clippy::too_many_arguments)]
     pub fn eval(
         &self,
@@ -476,8 +634,18 @@ impl LandformSpec {
         radius_m: f64,
         e_pre: f64,
         voxel_m: f64,
+        has_sea: bool,
         acc: &mut LandformEffect,
     ) {
+        let shore = if has_sea && self.land_only() {
+            let fade = smoothstep(0.0, (2.0 * self.raise_m).max(SHORE_FADE_MIN_M), e_pre);
+            if fade <= 0.0 {
+                return;
+            }
+            fade
+        } else {
+            1.0
+        };
         let taper = smoothstep(1.0, 0.85, rho);
         let mut offset = 0.0;
         let mut suppress: f64 = 0.0;
@@ -583,8 +751,11 @@ impl LandformSpec {
             LandformShape::Dome { height_m, exponent } => {
                 let r = rho * 1.05;
                 if r < 1.0 {
+                    // A superellipse stands vertical at its rim (at exponent 6 it is a cylinder
+                    // with a rounded edge), so the outer flank is a ramp instead.
                     let inner = 1.0 - super::math::powf(r, exponent);
-                    offset = height_m * super::math::powf(inner.max(0.0), 1.0 / exponent);
+                    let dome = super::math::powf(inner.max(0.0), 1.0 / exponent);
+                    offset = height_m * dome.min((1.0 - r) / DOME_FLANK);
                     cap_m = offset + 2.0 * height_m;
                 }
                 suppress = smoothstep(1.0, 0.7, r);
@@ -647,11 +818,18 @@ impl LandformSpec {
                 cap_m = offset + voxel_m;
             }
             LandformShape::Tepui { relief_m } => {
-                offset = relief_m * smoothstep(0.72, 0.62, rho);
+                // A flat summit over the inner half and a talus ramp down to the plain.
+                offset = relief_m * smoothstep(0.85, 0.52, rho);
                 cap_m = offset + 50.0;
-                suppress = smoothstep(0.75, 0.6, rho);
+                suppress = smoothstep(0.9, 0.6, rho);
             }
         }
+        let (offset, suppress, cap_m, cave) = (
+            offset * shore,
+            suppress * shore,
+            cap_m * shore,
+            cave * shore,
+        );
         if offset > 0.0 {
             acc.raise_m = acc.raise_m.max(offset);
         } else if offset < 0.0 {
@@ -667,5 +845,196 @@ impl LandformSpec {
             acc.cap = Some(m);
             acc.cap_formation = id;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v3::fixtures::process_specimen;
+
+    fn parse(kind: AnchoredKindId, payload: serde_json::Value, footprint_m: f64) -> LandformSpec {
+        let catalog = process_specimen().unwrap().material_catalog;
+        LandformSpec::parse(kind, &payload, StableId(7), footprint_m, &catalog)
+            .unwrap()
+            .expect("landform kind")
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    /// Offset (m) of `spec` alone at radius `rho` over a macro surface at `e_pre`.
+    fn offset(spec: &LandformSpec, rho: f64, e_pre: f64, has_sea: bool) -> f64 {
+        let mut acc = LandformEffect::default();
+        spec.eval(
+            StableId(7),
+            rho,
+            (1.0, 0.0),
+            [1.0, 0.0, 0.0],
+            6_371_000.0,
+            e_pre,
+            10.5,
+            has_sea,
+            &mut acc,
+        );
+        acc.offset_m
+    }
+
+    #[test]
+    fn tepui_reads_the_nested_relief_and_is_a_bounded_mesa_with_a_ramp() {
+        let nested = serde_json::json!({
+            "landform_observation": {
+                "formation_event": 1u64,
+                "metrics": {"process": "resistant_plateau", "relief_m": 430.0, "summit_width_m": 3.0e5},
+            },
+        });
+        let t = parse(KIND_TEPUI, nested, 80_000.0);
+        assert_eq!(
+            t.raise_m, 430.0,
+            "relief comes from the landform observation"
+        );
+        let flat = parse(KIND_TEPUI, serde_json::json!({"relief_m": 610.0}), 80_000.0);
+        assert_eq!(flat.raise_m, 610.0, "a top-level relief wins");
+        let tall = parse(
+            KIND_TEPUI,
+            serde_json::json!({"relief_m": 2_700.0}),
+            80_000.0,
+        );
+        assert_eq!(tall.raise_m, TEPUI_MAX_RELIEF_M);
+        assert_eq!(
+            parse(KIND_TEPUI, serde_json::json!({}), 80_000.0).raise_m,
+            800.0
+        );
+
+        // Flat summit, then a ramp over a third of the radius: no step of the profile is
+        // steeper than one and a half times the mean ramp slope.
+        let high = 5_000.0;
+        assert_eq!(offset(&t, 0.3, high, true), 430.0);
+        assert_eq!(offset(&t, 0.5, high, true), 430.0);
+        assert_eq!(offset(&t, 0.86, high, true), 0.0);
+        let mean_slope = 430.0 / (0.85 - 0.52);
+        let mut steepest: f64 = 0.0;
+        for k in 0..1_000 {
+            let (a, b) = (k as f64 / 1_000.0, (k + 1) as f64 / 1_000.0);
+            let fall = offset(&t, a, high, true) - offset(&t, b, high, true);
+            assert!(fall >= 0.0, "the mesa only falls outward");
+            steepest = steepest.max(fall * 1_000.0);
+        }
+        assert!(
+            steepest <= 1.51 * mean_slope,
+            "ramp slope {steepest} vs mean {mean_slope}"
+        );
+    }
+
+    #[test]
+    fn land_only_landforms_fade_out_at_the_shore_and_volcanoes_do_not() {
+        let tepui = parse(KIND_TEPUI, serde_json::json!({"relief_m": 600.0}), 80_000.0);
+        let dome = parse(
+            KIND_GRANITE_DOME,
+            serde_json::json!({"inputs": {"semi_axes_m": [4_000.0, 3_000.0, 500.0], "shape_exponent": 6.0}}),
+            4_000.0,
+        );
+        for (spec, raise) in [(&tepui, 600.0), (&dome, 500.0)] {
+            // Under water and at the waterline there is nothing; the raise grows with the land.
+            assert_eq!(offset(spec, 0.0, -2_000.0, true), 0.0);
+            assert_eq!(offset(spec, 0.0, 0.0, true), 0.0);
+            let mut last = 0.0;
+            for share in [0.05, 0.2, 0.5, 0.8, 0.99] {
+                let o = offset(spec, 0.0, share * 2.0 * raise, true);
+                assert!(o > last && o < raise, "raise {o} at {share} of the fade");
+                last = o;
+            }
+            assert!(close(offset(spec, 0.0, 2.0 * raise, true), raise));
+            // A world without a sea has no shoreline at zero elevation.
+            assert!(close(offset(spec, 0.0, -2_000.0, false), raise));
+        }
+        // A volcanic island is real: the edifice keeps its height in deep water.
+        let volcano = parse(
+            KIND_VOLCANO,
+            serde_json::json!({"kind": "shield", "height_above_basement_m": 6_000.0, "base_radius_m": 60_000.0}),
+            60_000.0,
+        );
+        assert!(offset(&volcano, 0.3, -4_000.0, true) > 2_000.0);
+    }
+
+    #[test]
+    fn dome_flank_is_a_ramp_not_a_cliff() {
+        let dome = parse(
+            KIND_GRANITE_DOME,
+            serde_json::json!({"inputs": {"semi_axes_m": [4_000.0, 4_000.0, 600.0], "shape_exponent": 6.0}}),
+            4_000.0,
+        );
+        // Radii are in units of the outer support, 1.05 times the dome radius.
+        let rim = 1.0 / 1.05;
+        assert!(close(offset(&dome, 0.0, 5_000.0, false), 600.0));
+        assert_eq!(offset(&dome, rim + 1e-9, 5_000.0, false), 0.0);
+        let flank_slope = 600.0 / (DOME_FLANK * rim);
+        for k in 0..1_000 {
+            let (a, b) = (k as f64 / 1_000.0, (k + 1) as f64 / 1_000.0);
+            let fall = offset(&dome, a, 5_000.0, false) - offset(&dome, b, 5_000.0, false);
+            assert!(
+                (-1e-9..=1.001 * flank_slope / 1_000.0).contains(&fall),
+                "fall of {fall} m between rho {a} and {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn volcano_height_follows_its_basement() {
+        let volcano = |h: f64| {
+            parse(
+                KIND_VOLCANO,
+                serde_json::json!({"kind": "shield", "height_above_basement_m": h, "base_radius_m": 60_000.0}),
+                60_000.0,
+            )
+        };
+        let g = G_EARTH_M_S2;
+        let height = |spec: LandformSpec| match spec.shape {
+            LandformShape::Volcano { height_m, .. } => {
+                assert_eq!(height_m, spec.raise_m);
+                height_m
+            }
+            _ => unreachable!(),
+        };
+        // A shield on abyssal seafloor keeps its full height and makes a 4.2 km island.
+        assert_eq!(height(volcano(8_720.0).on_basement(-4_500.0, g)), 8_720.0);
+        // On a sea-level basement the summit stops at half the edifice limit.
+        assert!(close(height(volcano(6_518.0).on_basement(0.0, g)), 4_500.0));
+        // On a 3.5 km highland the same record adds 2,750 m, not 6.5 km: summit 6,250 m.
+        assert!(close(
+            height(volcano(6_518.0).on_basement(3_500.0, g)),
+            2_750.0
+        ));
+        // A small edifice is never raised to the ceiling, and a very high basement keeps a cone.
+        assert_eq!(height(volcano(1_200.0).on_basement(3_500.0, g)), 1_200.0);
+        assert!(close(
+            height(volcano(6_518.0).on_basement(8_500.0, g)),
+            900.0
+        ));
+        // The summit never falls as the basement rises, and the edifice never grows.
+        let mut last = (f64::NEG_INFINITY, f64::INFINITY);
+        for basement in (-6_000..=9_000).step_by(250) {
+            let b = f64::from(basement);
+            let h = height(volcano(8_000.0).on_basement(b, g));
+            assert!(
+                b + h >= last.0 - 1e-6 && h <= last.1 + 1e-6,
+                "basement {b}: edifice {h}"
+            );
+            last = (b + h, h);
+        }
+        // Lower gravity carries taller edifices, as in the engine's limit.
+        assert!(close(
+            height(volcano(20_000.0).on_basement(0.0, g / 2.0)),
+            9_000.0
+        ));
+        // The crater and the bounds scale with the cone.
+        let (full, fitted) = (volcano(6_000.0), volcano(6_000.0).on_basement(4_000.0, g));
+        let depth = |s: &LandformSpec| match s.shape {
+            LandformShape::Volcano { crater_depth_m, .. } => crater_depth_m,
+            _ => unreachable!(),
+        };
+        assert!(close(fitted.raise_m, 2_500.0));
+        assert!((depth(&fitted) / depth(&full) - 2_500.0 / 6_000.0).abs() < 1e-12);
     }
 }

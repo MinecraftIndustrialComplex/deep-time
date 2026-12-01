@@ -83,11 +83,17 @@ impl InteriorProfile {
         }
     }
 
-    /// Evaluates continuous physical depth properties at `depth_m` below surface on a planet of
-    /// `planet_radius_m` (used by Orbis Create bore hazards & radial-column gravity).
-    pub fn sample_at_depth(&self, depth_m: f64, planet_radius_m: f64) -> InteriorPointSample {
+    /// Layer and temperature (K) at `depth_m` below the surface: the two channels of
+    /// [`Self::sample_at_depth`] that voxel synthesis reads for every voxel, without the
+    /// pressure, gravity, melt and hardness terms. The values are the very ones
+    /// `sample_at_depth` returns, which calls this.
+    #[inline]
+    pub fn layer_and_temperature_at_depth(
+        &self,
+        depth_m: f64,
+        planet_radius_m: f64,
+    ) -> (InteriorLayerKind, f32) {
         let d = depth_m.max(0.0).min(planet_radius_m);
-        let r_frac = ((planet_radius_m - d) / planet_radius_m.max(1.0)).clamp(0.0, 1.0);
         let moho = self.moho_depth_m as f64;
         let lab = (self.lab_depth_m as f64).max(moho + 1_000.0);
         let cmb = (self.cmb_depth_m as f64).max(lab + 10_000.0);
@@ -115,6 +121,16 @@ impl InteriorProfile {
         } else {
             (t_m + 1_400.0) + 2_200.0 * ((d - cmb) / (planet_radius_m - cmb).max(1.0))
         };
+        (layer, temp_k as f32)
+    }
+
+    /// Evaluates continuous physical depth properties at `depth_m` below surface on a planet of
+    /// `planet_radius_m` (used by Orbis Create bore hazards & radial-column gravity).
+    pub fn sample_at_depth(&self, depth_m: f64, planet_radius_m: f64) -> InteriorPointSample {
+        let d = depth_m.max(0.0).min(planet_radius_m);
+        let r_frac = ((planet_radius_m - d) / planet_radius_m.max(1.0)).clamp(0.0, 1.0);
+        let moho = self.moho_depth_m as f64;
+        let (layer, temperature_k) = self.layer_and_temperature_at_depth(depth_m, planet_radius_m);
 
         // Hydrostatic pressure approximation (crust ~2800, mantle ~4200, core ~11000 kg/m^3).
         let g0 = self.surface_gravity_m_s2 as f64;
@@ -140,7 +156,7 @@ impl InteriorProfile {
 
         InteriorPointSample {
             layer,
-            temperature_k: temp_k as f32,
+            temperature_k,
             pressure_pa: pressure_pa as f32,
             gravity_m_s2: gravity_m_s2 as f32,
             melt_fraction: melt_fraction as f32,

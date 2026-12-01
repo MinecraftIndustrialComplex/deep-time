@@ -302,7 +302,7 @@ impl ColumnProgram {
         // One host and one cave state over the section, inside the crust: every voxel has the
         // identity of `y0`.
         let host = Some((run.host, caves != 0));
-        let top = eval.voxel_with_host(&self.sample, y0, host);
+        let top = eval.voxel_with_host(&self.sample, y0, host, true);
         if !top.same_block(&rep) {
             return None;
         }
@@ -318,7 +318,7 @@ impl ColumnProgram {
         let monotone =
             ext.is_finite() && (ext == 0.0 || gradient == 0.0 || (ext > 0.0) == (gradient > 0.0));
         if monotone {
-            let bottom = eval.voxel_with_host(&self.sample, y1, host);
+            let bottom = eval.voxel_with_host(&self.sample, y1, host, true);
             let (a, b) = (top.temperature_k, bottom.temperature_k);
             return Some((a.min(b), a.max(b)));
         }
@@ -584,6 +584,11 @@ impl<'eval> ChunkGeologyProgram<'eval> {
         })
     }
 
+    /// The chunk's 256 base columns in `x + 16 * z` order.
+    pub fn base_columns(&self) -> Vec<BaseColumnSample> {
+        self.columns.iter().map(|c| c.sample.base).collect()
+    }
+
     pub fn execute(&self, overlay: Option<&LiveOverlaySnapshot>) -> DeepTimeResult<CompiledChunk> {
         let view = self.evaluator.view_with_overlay(overlay)?;
         Ok(self.execute_with_view(overlay, view))
@@ -626,7 +631,7 @@ impl<'eval> ChunkGeologyProgram<'eval> {
                         SectionContent::SingleValue(uniform.voxel),
                         Some(uniform.temperature_range_k),
                     ),
-                    None => self.mixed_section(&cols, y_base),
+                    None => self.mixed_section(&cols, y_base, self.void_sections[index]),
                 }
             };
             if sdf_mixed && self.apply_sdf_section(&mut content, y_base, &mut changed) {
@@ -742,16 +747,19 @@ impl<'eval> ChunkGeologyProgram<'eval> {
 
     /// Evaluates every voxel of the section at `y0` with the reference voxel function, reusing
     /// only the compiled host runs and cave bits. Packs like the reference: `SingleValue` of
-    /// column 0 at `y0 + 8` when every identity matches, else `Mixed`.
+    /// column 0 at `y0 + 8` when every identity matches, else `Mixed`. `voids` is the section's
+    /// `void_sections` entry: where it is `false` no landform void's bounds reach a voxel of the
+    /// section in any column, so the per-voxel void scan is skipped.
     fn mixed_section(
         &self,
         cols: &[ColumnSample],
         y0: i32,
+        voids: bool,
     ) -> (SectionContent, Option<(f32, f32)>) {
         let caves: [_; 256] = std::array::from_fn(|i| self.columns[i].caves.section_bits(y0));
         let voxel_at = |i: usize, y: i32, run: Option<HostRun>| {
             let host = compiled_host(run, caves[i], y0, y);
-            self.evaluator.voxel_with_host(&cols[i], y, host)
+            self.evaluator.voxel_with_host(&cols[i], y, host, voids)
         };
         let first = self.evaluator.voxel_in_column(&cols[0], y0);
         let mut voxels = Vec::new();
