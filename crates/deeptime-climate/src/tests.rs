@@ -3,16 +3,23 @@
 
 use crate::PlanetClimate;
 use crate::carbon::{
-    CarbonFluxes, CarbonReservoir, CarbonStepConfig, WeatheringClimate, WeatheringLaw, ZonalEbm,
-    ZonalEbmParams, implicit_carbon_step, smooth_min,
+    CarbonFluxes, CarbonReservoir, CarbonStepConfig, Ebm2dClimateState, Ebm2dWeatheringClimate,
+    Ebm2dWeatheringConfig, WeatheringClimate, WeatheringLaw, ZonalEbm, ZonalEbmParams,
+    implicit_carbon_step, smooth_min,
 };
 use crate::circulation::{CirculationParams, ZonalWindProfile, hadley_extent};
-use crate::ebm::{EbmForcing, EbmOperators, EbmParams, EbmState, EbmSurface, run_year};
+use crate::ebm::{
+    EbmForcing, EbmOperators, EbmParams, EbmState, EbmSurface, HzBoundary, OlrClosure, PlanetPhase,
+    classify_phase_with_olr_model, run_year,
+};
 use crate::koppen::{KoppenClass, classify, summer_months};
 use crate::ocean::{
-    DeepOcean, GyreParams, OceanBasins, WalinInputs, WalinParams, apply_overturning_heat,
-    stommel_gyres, transport_between, walin_overturning, wind_stress,
+    CircumpolarParams, DeepOcean, EkmanUpwellingParams, GyreParams, OceanBasins, WalinInputs,
+    WalinParams, apply_overturning_heat, circumpolar_channel_transport, coastal_ekman_upwelling,
+    ekman_upwelling_cooling_w_m2, godfrey_island_rule, stommel_gyres, stommel_gyres_with_acc,
+    transport_between, walin_overturning, wind_stress,
 };
+use crate::olr::{KopparapuOlrConfig, KopparapuOlrTable, OlrModel, kopparapu_2014_seff};
 use crate::orbit::{
     InsolationCalendar, MilankovitchSeries, OrbitalElements, StellarOrbit, daily_mean_insolation,
     solve_kepler,
@@ -749,4 +756,643 @@ fn koppen_reference_climates() {
     let csa_t: [f64; 12] = std::array::from_fn(|i| if i < 6 { 25.0 } else { 11.0 });
     let csa_p: [f64; 12] = std::array::from_fn(|i| if i < 6 { 5.0 } else { 90.0 });
     assert_eq!(classify(&csa_t, &csa_p, &s), KoppenClass::Csa);
+}
+
+// ---------------------------------------------------------------- Wave 4-2 science completion
+
+#[test]
+fn kopparapu_olr_table_regimes_limits_ebm_and_d04_validation() {
+    let tbl = KopparapuOlrTable::earthlike().unwrap();
+    let bounds = tbl.bounds();
+    assert_eq!(bounds.t_min_k, 180.0);
+    assert_eq!(bounds.t_max_k, 400.0);
+
+    // Earth clear-sky and all-sky anchors at 288.15 K, 280 ppm.
+    let olr_sat = tbl.olr(288.15, 280e-6, 1.0).unwrap();
+    let olr_earth = tbl.olr(288.15, 280e-6, 0.8).unwrap();
+    let olr_dry = tbl.olr(288.15, 280e-6, 0.0).unwrap();
+    assert!(
+        (250.0..270.0).contains(&olr_sat),
+        "saturated 288 K OLR {olr_sat}"
+    );
+    assert!(
+        (258.0..278.0).contains(&olr_earth),
+        "RH=0.8 288 K OLR {olr_earth}"
+    );
+    // Water vapor greenhouse: strictly lower OLR with higher H2O relative humidity.
+    assert!(olr_dry > olr_earth && olr_earth > olr_sat);
+    let kcfg = KopparapuOlrConfig::earthlike();
+    let (olr_allsky, slope_allsky) = kcfg.evaluate(&tbl, 288.15, 280.0).unwrap();
+    assert!(
+        (230.0..248.0).contains(&olr_allsky),
+        "all-sky 288 K OLR {olr_allsky}"
+    );
+    assert!(
+        (1.0..2.8).contains(&slope_allsky),
+        "288 K slope {slope_allsky}"
+    );
+
+    // Myhre 2xCO2 forcing and high-CO2 snowball forcing.
+    let df_2x = tbl.co2_forcing(288.15, 560e-6, 280e-6, 0.8).unwrap();
+    assert!((3.0..5.0).contains(&df_2x), "2xCO2 forcing {df_2x}");
+    let df_snow_01 = tbl.co2_forcing(250.0, 0.1, 280e-6, 0.8).unwrap();
+    let df_snow_1 = tbl.co2_forcing(250.0, 1.0, 280e-6, 0.8).unwrap();
+    assert!(
+        (28.0..48.0).contains(&df_snow_01),
+        "250 K 0.1 bar forcing {df_snow_01}"
+    );
+    assert!(
+        (65.0..95.0).contains(&df_snow_1),
+        "250 K 1 bar forcing {df_snow_1}"
+    );
+
+    // Moist greenhouse flattening vs dry atmosphere.
+    let t_moist = tbl
+        .moist_greenhouse_temperature_k(280e-6, 1.0)
+        .unwrap()
+        .expect("saturated H2O enters moist greenhouse");
+    assert!(
+        (315.0..365.0).contains(&t_moist),
+        "moist greenhouse onset {t_moist} K"
+    );
+    assert!(
+        tbl.moist_greenhouse_temperature_k(280e-6, 0.0)
+            .unwrap()
+            .is_none(),
+        "dry atmosphere has no H2O moist greenhouse plateau"
+    );
+    // Dry planet OLR keeps climbing past 1000 W/m2 at 400 K; saturated hits Simpson-Nakajima limit.
+    assert!(tbl.olr(400.0, 280e-6, 0.0).unwrap() > 1100.0);
+    let lim_earth = tbl.runaway_limit_w_m2(280e-6, 1.0, 9.81).unwrap();
+    let lim_low_g = tbl.runaway_limit_w_m2(280e-6, 1.0, 3.71).unwrap();
+    let lim_high_g = tbl.runaway_limit_w_m2(280e-6, 1.0, 18.0).unwrap();
+    assert!(
+        (275.0..298.0).contains(&lim_earth),
+        "Simpson-Nakajima limit {lim_earth}"
+    );
+    assert!(lim_low_g < lim_earth && lim_earth < lim_high_g);
+
+    // Maximum greenhouse outer limit (Kopparapu 2013).
+    let max_gh = tbl.maximum_greenhouse(273.15, 1.0, 5780.0).unwrap();
+    assert!(max_gh.pco2_bar >= 4.0, "max GH pCO2 {}", max_gh.pco2_bar);
+    assert!(
+        (0.28..0.44).contains(&max_gh.s_eff),
+        "max GH S_eff {}",
+        max_gh.s_eff
+    );
+
+    // Kopparapu (2014) mass-dependent HZ boundaries.
+    let s_rv = kopparapu_2014_seff(HzBoundary::RecentVenus, 5780.0, 1.0).unwrap();
+    let s_rg_01 = kopparapu_2014_seff(HzBoundary::RunawayGreenhouse, 5780.0, 0.1).unwrap();
+    let s_rg_10 = kopparapu_2014_seff(HzBoundary::RunawayGreenhouse, 5780.0, 1.0).unwrap();
+    let s_rg_50 = kopparapu_2014_seff(HzBoundary::RunawayGreenhouse, 5780.0, 5.0).unwrap();
+    let s_mg = kopparapu_2014_seff(HzBoundary::MoistGreenhouse, 5780.0, 1.0).unwrap();
+    let s_max = kopparapu_2014_seff(HzBoundary::MaximumGreenhouse, 5780.0, 1.0).unwrap();
+    let s_em = kopparapu_2014_seff(HzBoundary::EarlyMars, 5780.0, 1.0).unwrap();
+    assert!(s_rg_01 < s_rg_10 && s_rg_10 < s_rg_50);
+    assert!(s_rv > s_rg_10 && s_rg_10 > s_mg && s_mg > s_max && s_max > s_em);
+
+    // Phase classification with Kopparapu OlrModel.
+    let phase_earth = classify_phase_with_olr_model(
+        1.0,
+        5780.0,
+        288.0,
+        0.1,
+        240.0,
+        280.0,
+        &OlrClosure::earthlike(),
+        &OlrModel::Kopparapu(kcfg),
+        Some(&tbl),
+    )
+    .unwrap();
+    assert_eq!(phase_earth, PlanetPhase::Temperate);
+    let phase_venus = classify_phase_with_olr_model(
+        1.91,
+        5780.0,
+        350.0,
+        0.0,
+        320.0,
+        280.0,
+        &OlrClosure::earthlike(),
+        &OlrModel::Kopparapu(KopparapuOlrConfig::clear_sky_saturated()),
+        Some(&tbl),
+    )
+    .unwrap();
+    assert_eq!(phase_venus, PlanetPhase::RunawaySteam);
+
+    // Strict D-04 validation: out-of-table inputs must fail explicitly (no silent clamping).
+    for (t, pc, rh) in [
+        (150.0, 280e-6, 0.8),
+        (420.0, 280e-6, 0.8),
+        (288.0, 1e-8, 0.8),
+        (288.0, 25.0, 0.8),
+        (288.0, 280e-6, -0.1),
+        (288.0, 280e-6, 1.2),
+        (f64::NAN, 280e-6, 0.8),
+    ] {
+        let err = tbl.olr(t, pc, rh).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidConfig);
+    }
+    assert_eq!(
+        kopparapu_2014_seff(HzBoundary::RunawayGreenhouse, 2000.0, 1.0)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidConfig
+    );
+    assert_eq!(
+        kopparapu_2014_seff(HzBoundary::RunawayGreenhouse, 5780.0, 10.0)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidConfig
+    );
+
+    // Real 2D seasonal EBM driven by Kopparapu OlrModel: exact energy conservation + CO2 warming.
+    let m = mesh(8);
+    let n = m.cell_count();
+    let planet = PlanetClimate::earthlike();
+    let mut p = EbmParams::earthlike();
+    p.steps_per_month = 1;
+    p.olr_model = OlrModel::Kopparapu(KopparapuOlrConfig::earthlike());
+    let land = vec![0.3; n];
+    let cal = InsolationCalendar::new(
+        &StellarOrbit::earth_present(),
+        &OrbitalElements::earth_present(),
+        12,
+    )
+    .unwrap();
+    let surface = EbmSurface::uniform(&m, 0.2);
+
+    let run_co2 = |ppm: f64| -> (f64, f64) {
+        let mut st = EbmState::uniform(
+            &m,
+            land.clone(),
+            285.0,
+            DeepOcean::new(276.0, 1e24).unwrap(),
+        )
+        .unwrap();
+        let ops = EbmOperators::build(&m, &planet, &p, &st).unwrap();
+        let forcing = EbmForcing {
+            calendar: &cal,
+            pco2_ppm: ppm,
+            year_s: crate::SECONDS_PER_YEAR,
+        };
+        let mut last = None;
+        for _ in 0..2 {
+            let c = run_year(&m, &planet, &p, &surface, &ops, &mut st, &forcing).unwrap();
+            assert!(c.ledger.rel_error < 1e-12, "{:?}", c.ledger);
+            last = Some(c);
+        }
+        let c = last.unwrap();
+        (c.global_mean_t_k, c.ledger.rel_error)
+    };
+    let (t_280, rel_280) = run_co2(280.0);
+    let (t_2800, rel_2800) = run_co2(2800.0);
+    eprintln!(
+        "Kopparapu 2D EBM: 280ppm T={t_280:.2} K (rel={rel_280:.2e}), 2800ppm T={t_2800:.2} K (rel={rel_2800:.2e})"
+    );
+    assert!(
+        t_2800 > t_280 + 1.5,
+        "10x CO2 must warm Kopparapu 2D EBM: 280ppm={t_280:.2} K vs 2800ppm={t_2800:.2} K"
+    );
+
+    // Out-of-table temperature in Kopparapu 2D EBM returns an explicit error (D-04).
+    let mut bad_st =
+        EbmState::uniform(&m, land, 420.0, DeepOcean::new(276.0, 1e24).unwrap()).unwrap();
+    let bad_ops = EbmOperators::build(&m, &planet, &p, &bad_st).unwrap();
+    let err = run_year(
+        &m,
+        &planet,
+        &p,
+        &surface,
+        &bad_ops,
+        &mut bad_st,
+        &EbmForcing {
+            calendar: &cal,
+            pco2_ppm: 280.0,
+            year_s: crate::SECONDS_PER_YEAR,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidConfig);
+}
+
+#[test]
+fn la2004_full_series_present_elements_and_500kyr_spectral_peaks() {
+    let s = MilankovitchSeries::la2004_dominant_lines();
+    let s_json = MilankovitchSeries::la2004_table().unwrap();
+    assert_eq!(s.eccentricity_modes.len(), 10);
+    assert_eq!(s.obliquity_lines.len(), 10);
+    assert_eq!(s.eccentricity_modes.len(), s_json.eccentricity_modes.len());
+    assert_eq!(s.obliquity_lines.len(), s_json.obliquity_lines.len());
+
+    // Exact J2000 elements and present decreasing trends on both constructors.
+    for series in [&s, &s_json] {
+        let el0 = series.elements_at(0.0);
+        assert!((el0.eccentricity - 0.0167).abs() < 1e-9, "{el0:?}");
+        assert!((el0.obliquity_rad.to_degrees() - 23.44).abs() < 1e-9);
+        assert!((el0.perihelion_longitude_rad.to_degrees() - 283.0).abs() < 1e-9);
+        let el_plus = series.elements_at(500.0);
+        assert!(
+            el_plus.eccentricity < el0.eccentricity,
+            "present Earth eccentricity is decreasing"
+        );
+        assert!(
+            el_plus.obliquity_rad < el0.obliquity_rad,
+            "present Earth obliquity is decreasing"
+        );
+    }
+
+    // DFT amplitude at period_kyr for a 1 kyr-sampled series.
+    let dft_amp = |vals: &[f64], period_kyr: f64| -> f64 {
+        let n = vals.len() as f64;
+        let mean = vals.iter().sum::<f64>() / n;
+        let omega = 2.0 * PI / period_kyr;
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, &v) in vals.iter().enumerate() {
+            let x = v - mean;
+            let (si, co) = (omega * i as f64).sin_cos();
+            re += x * co;
+            im += x * si;
+        }
+        (re * re + im * im).sqrt() / n
+    };
+
+    // 500 kyr window at 1 kyr step: verify dominant peaks.
+    let n500 = 500usize;
+    let mut e500 = Vec::with_capacity(n500);
+    let mut o500 = Vec::with_capacity(n500);
+    let mut p500 = Vec::with_capacity(n500);
+    for k in 0..n500 {
+        let t = -1_000.0 * k as f64;
+        let el = s.elements_at(t);
+        e500.push(el.eccentricity);
+        o500.push(el.obliquity_rad.to_degrees());
+        p500.push(s.climatic_precession_at(t));
+    }
+    // Eccentricity: 405 kyr and ~95/99/124/131 kyr bands far above 50/70 kyr background.
+    let bg_e = dft_amp(&e500, 50.0).max(dft_amp(&e500, 70.0));
+    for &per in &[405.0, 131.0, 124.0, 99.0, 95.0] {
+        let amp = dft_amp(&e500, per);
+        assert!(
+            amp > 3.5 * bg_e,
+            "500 kyr eccentricity peak at {per} kyr ({amp:.5}) not well above background ({bg_e:.5})"
+        );
+    }
+    // Obliquity: 41.0, 53.7, and 28.9 kyr (29 kyr) peaks well above 20 kyr background.
+    let bg_o = dft_amp(&o500, 20.0);
+    for &per in &[41.0, 53.7, 28.9] {
+        let amp = dft_amp(&o500, per);
+        assert!(
+            amp > 5.0 * bg_o,
+            "500 kyr obliquity peak at {per} kyr ({amp:.5}) not well above background ({bg_o:.5})"
+        );
+    }
+    // Precession: 23.7, 22.4, and 19.0 kyr peaks far above 15/30 kyr background.
+    let bg_p = dft_amp(&p500, 15.0).max(dft_amp(&p500, 30.0));
+    for &per in &[23.7, 22.4, 19.0] {
+        let amp = dft_amp(&p500, per);
+        assert!(
+            amp > 12.0 * bg_p,
+            "500 kyr precession peak at {per} kyr ({amp:.5}) not well above background ({bg_p:.5})"
+        );
+    }
+    // D-04: non-finite phases rejected.
+    let mut bad_ep = vec![0.0; s.eccentricity_modes.len()];
+    bad_ep[0] = f64::NAN;
+    let ok_op = vec![0.0; s.obliquity_lines.len()];
+    assert_eq!(
+        s.with_phases(&bad_ep, &ok_op, 1.0).unwrap_err().code,
+        ErrorCode::InvalidConfig
+    );
+}
+
+#[test]
+fn ebm2d_weathering_climate_closes_carbon_ledger_and_stabilizes_co2() {
+    let m = mesh(8);
+    let n = m.cell_count();
+    let planet = PlanetClimate::earthlike();
+    let mut p = EbmParams::earthlike();
+    p.steps_per_month = 1;
+    p.mixed_layer_m = 30.0;
+    p.olr_model = OlrModel::Kopparapu(KopparapuOlrConfig::earthlike());
+    // Tropical + mid-latitude continents in a global ocean.
+    let land: Vec<f64> = (0..n)
+        .map(|c| {
+            let (la, lo) = latlon_deg(&m, c);
+            if (-35.0..55.0).contains(&la) && (-20.0..70.0).contains(&lo) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let warm_ebm = EbmState::uniform(
+        &m,
+        land.clone(),
+        288.0,
+        DeepOcean::new(276.0, 1e24).unwrap(),
+    )
+    .unwrap();
+    let ops = EbmOperators::build(&m, &planet, &p, &warm_ebm).unwrap();
+    let cal = InsolationCalendar::new(
+        &StellarOrbit::earth_present(),
+        &OrbitalElements::earth_present(),
+        12,
+    )
+    .unwrap();
+    let surface = EbmSurface::uniform(&m, 0.2);
+    let law = WeatheringLaw::earthlike();
+    let cfg_2d = Ebm2dWeatheringConfig {
+        max_years: 3,
+        tol_k: 0.05,
+        ..Ebm2dWeatheringConfig::default()
+    };
+    let mut clim = Ebm2dWeatheringClimate::new(
+        m.clone(),
+        planet,
+        p,
+        surface,
+        ops,
+        cal,
+        crate::SECONDS_PER_YEAR,
+        law,
+        vec![1.0; n],
+        vec![1e-4; n],
+        vec![law.q0_m_yr; n],
+        2700.0,
+        cfg_2d,
+    )
+    .unwrap();
+
+    let res = CarbonReservoir::earthlike();
+    let warm_start = Ebm2dClimateState::from_ebm_state(warm_ebm);
+    let st_ref = clim.calibrate_kinetics(280.0, &warm_start, F_V0).unwrap();
+    assert!(!clim.is_frozen(&st_ref));
+
+    // High CO2 perturbation: 2D EBM silicate weathering draws CO2 down and closes ledger < 1e-9.
+    let fluxes = CarbonFluxes {
+        ridge_mol_yr: 0.8 * F_V0,
+        arc_mol_yr: 0.2 * F_V0,
+        ..Default::default()
+    };
+    let step_cfg = CarbonStepConfig {
+        ln_pco2_min: 100.0_f64.ln(),
+        ln_pco2_max: 2_500.0_f64.ln(),
+        ln_pco2_tol: 1e-10,
+        closure_tol: 1e-9,
+        max_root_iters: 80,
+        max_branch_changes: 4,
+    };
+    let p_high = 1200.0;
+    let m_high = res.inventory_mol(p_high);
+    let st_high = clim.equilibrate(p_high, &st_ref).unwrap();
+    let t_high = st_high.annual.as_ref().unwrap().global_mean_t_k;
+    let r_draw =
+        implicit_carbon_step(&res, &clim, &st_high, m_high, &fluxes, 1.0e6, &step_cfg).unwrap();
+    assert!(!r_draw.frozen);
+    for e in &r_draw.ledger {
+        assert!(e.rel_residual < 1e-9, "2D ledger residual {e:?}");
+        let lhs = e.inventory_after_mol - e.inventory_before_mol;
+        let rhs = e.dt_yr * (e.degassing_mol_yr - e.organic_net_mol_yr - e.silicate_mol_yr);
+        assert!((lhs - rhs).abs() <= 1e-9 * e.inventory_before_mol.abs());
+    }
+    assert!(
+        r_draw.pco2_ppm < 600.0 && r_draw.pco2_ppm < p_high,
+        "2D EBM silicate thermostat must draw CO2 down from {p_high}, got {}",
+        r_draw.pco2_ppm
+    );
+    assert!(
+        r_draw.global_mean_t_k < t_high,
+        "drawdown must cool 2D climate: {} vs {}",
+        r_draw.global_mean_t_k,
+        t_high
+    );
+
+    // Doubled degassing drives higher equilibrium CO2 and warmer 2D temperature.
+    let high_degas = CarbonFluxes {
+        ridge_mol_yr: 1.6 * F_V0,
+        arc_mol_yr: 0.4 * F_V0,
+        ..Default::default()
+    };
+    let m_ref = res.inventory_mol(280.0);
+    let r_warm =
+        implicit_carbon_step(&res, &clim, &st_ref, m_ref, &high_degas, 1.0e6, &step_cfg).unwrap();
+    for e in &r_warm.ledger {
+        assert!(e.rel_residual < 1e-9, "2D high-degas ledger {e:?}");
+    }
+    assert!(
+        r_warm.pco2_ppm > 350.0,
+        "doubled degassing must raise pCO2 above 280 ppm, got {}",
+        r_warm.pco2_ppm
+    );
+    assert!(
+        r_warm.global_mean_t_k > st_ref.annual.as_ref().unwrap().global_mean_t_k,
+        "doubled degassing must warm the 2D EBM"
+    );
+    eprintln!(
+        "2D EBM WeatheringClimate: ref(280ppm) T={:.2} K, high(1200ppm) T={t_high:.2} K -> \
+         drawdown pCO2={:.1} ppm T={:.2} K (max_res={:.2e}); 2x degas pCO2={:.1} ppm T={:.2} K (max_res={:.2e})",
+        st_ref.annual.as_ref().unwrap().global_mean_t_k,
+        r_draw.pco2_ppm,
+        r_draw.global_mean_t_k,
+        r_draw
+            .ledger
+            .iter()
+            .map(|e| e.rel_residual)
+            .fold(0.0f64, f64::max),
+        r_warm.pco2_ppm,
+        r_warm.global_mean_t_k,
+        r_warm
+            .ledger
+            .iter()
+            .map(|e| e.rel_residual)
+            .fold(0.0f64, f64::max),
+    );
+
+    // Frozen snowball state has zero weathering on the 2D seam.
+    let cold_ebm =
+        EbmState::uniform(&m, land, 220.0, DeepOcean::new(270.0, 1e24).unwrap()).unwrap();
+    let cold_st = Ebm2dClimateState::from_ebm_state(cold_ebm);
+    assert!(clim.is_frozen(&cold_st));
+}
+
+#[test]
+fn ekman_coastal_upwelling_and_acc_drake_passage_island_rule() {
+    let m = mesh(16);
+    let n = m.cell_count();
+    let planet = PlanetClimate::earthlike();
+
+    // Part A: Ekman coastal upwelling on eastern vs western basin boundaries in NH and SH.
+    let sea_basin: Vec<f64> = (0..n)
+        .map(|c| {
+            let (la, lo) = latlon_deg(&m, c);
+            if (-45.0..45.0).contains(&la) && (-65.0..-5.0).contains(&lo) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let ocean_b = OceanBasins::from_sea_fraction(&m, &sea_basin, 0.5).unwrap();
+    // Equatorward alongshore wind stress (0.10 Pa): southward in NH, northward in SH.
+    let tau_eq: Vec<[f64; 3]> = (0..n)
+        .map(|c| {
+            let la = latlon_deg(&m, c).0;
+            let v_n = if la >= 0.0 { -0.10 } else { 0.10 };
+            m.tangent_to_3d(c, [0.0, v_n])
+        })
+        .collect();
+    let ek_params = EkmanUpwellingParams::earthlike();
+    let ek = coastal_ekman_upwelling(&m, &planet, &ocean_b, &tau_eq, &ek_params).unwrap();
+
+    let mean_w = |pred: &dyn Fn(usize) -> bool| -> (f64, usize) {
+        let cells: Vec<usize> = (0..n).filter(|&c| pred(c)).collect();
+        let s: f64 = cells.iter().map(|&c| ek.w_ekman_m_s[c]).sum();
+        (s / cells.len().max(1) as f64, cells.len())
+    };
+    let (w_east_nh, n_enh) =
+        mean_w(&|c| ek.is_eastern_boundary[c] && (12.0..38.0).contains(&latlon_deg(&m, c).0));
+    let (w_east_sh, n_esh) =
+        mean_w(&|c| ek.is_eastern_boundary[c] && (-38.0..-12.0).contains(&latlon_deg(&m, c).0));
+    let (w_west_nh, n_wnh) = mean_w(&|c| {
+        ek.is_coastal[c]
+            && !ek.is_eastern_boundary[c]
+            && (12.0..38.0).contains(&latlon_deg(&m, c).0)
+            && latlon_deg(&m, c).1 < -50.0
+    });
+    assert!(n_enh > 0 && n_esh > 0 && n_wnh > 0);
+    assert!(
+        w_east_nh > 0.0 && w_east_sh > 0.0,
+        "equatorward winds must drive eastern-boundary upwelling in both hemispheres: NH={w_east_nh:e}, SH={w_east_sh:e}"
+    );
+    assert!(
+        w_west_nh < 0.0,
+        "equatorward winds on NH western boundary must downwell: {w_west_nh:e}"
+    );
+    // Reversing wind stress flips coastal w_ekman sign identically.
+    let tau_rev: Vec<[f64; 3]> = tau_eq.iter().map(|t| [-t[0], -t[1], -t[2]]).collect();
+    let ek_rev = coastal_ekman_upwelling(&m, &planet, &ocean_b, &tau_rev, &ek_params).unwrap();
+    for c in 0..n {
+        assert!((ek.w_ekman_m_s[c] + ek_rev.w_ekman_m_s[c]).abs() < 1e-18);
+    }
+    // Cooling heat sink is strictly non-positive and active on upwelling coasts.
+    let t_slab = vec![295.0; n];
+    let cool = ekman_upwelling_cooling_w_m2(&m, &ek, &t_slab, 276.0, &ek_params).unwrap();
+    assert!(cool.iter().all(|&q| q <= 0.0));
+    assert!(
+        (0..n)
+            .filter(|&c| ek.is_eastern_boundary[c] && latlon_deg(&m, c).0.abs() > 12.0)
+            .any(|c| cool[c] < -1.0)
+    );
+    // D-04 check on invalid rho_0.
+    let mut bad_ek = ek_params;
+    bad_ek.rho_0 = -10.0;
+    assert_eq!(
+        coastal_ekman_upwelling(&m, &planet, &ocean_b, &tau_eq, &bad_ek)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidConfig
+    );
+
+    // Part B: Drake Passage open vs closed -> ACC transport & Godfrey's Island Rule.
+    let make_southern_world = |drake_open: bool| -> Vec<f64> {
+        (0..n)
+            .map(|c| {
+                let (la, lo) = latlon_deg(&m, c);
+                let antarctica = la < -65.0;
+                let americas =
+                    (-80.0..-45.0).contains(&lo) && la > if drake_open { -50.0 } else { -70.0 };
+                let australia = (-38.0..-14.0).contains(&la) && (112.0..152.0).contains(&lo);
+                if antarctica || americas || australia {
+                    0.0
+                } else {
+                    1.0
+                }
+            })
+            .collect()
+    };
+    let prof = ZonalWindProfile::new(
+        hadley_extent(&planet, R_EARTH, 288.0, 1.0 / 3.0),
+        &CirculationParams::earthlike(),
+    )
+    .unwrap();
+    let tau_zonal = wind_stress(&m, &planet, &prof.cell_winds(&m), 288.0, 3.0).unwrap();
+    let circ_params = CircumpolarParams::earthlike();
+
+    let sea_open = make_southern_world(true);
+    let ocean_open = OceanBasins::from_sea_fraction(&m, &sea_open, 0.5).unwrap();
+    let acc_open =
+        circumpolar_channel_transport(&m, &planet, &ocean_open, &tau_zonal, &circ_params).unwrap();
+    let sh_passage = acc_open
+        .passages
+        .iter()
+        .find(|p| p.mean_lat_rad < -30.0_f64.to_radians())
+        .expect("open Drake Passage must produce a Southern Ocean circumpolar passage");
+    let acc_sv = sh_passage.transport_m3_s / 1e6;
+    assert!(
+        (40.0..300.0).contains(&acc_sv),
+        "open Drake Passage ACC transport {acc_sv:.1} Sv outside realistic 40..300 Sv band"
+    );
+
+    // Godfrey's Island Rule diagnoses both isolated Antarctica (ACC) and Australia-like island.
+    let islands = godfrey_island_rule(&m, &planet, &ocean_open, &tau_zonal, &circ_params).unwrap();
+    let ant = islands
+        .iter()
+        .find(|i| i.is_polar_cap && i.lat_min_rad < -70.0_f64.to_radians())
+        .expect("Antarctica polar cap island");
+    assert!(ant.is_isolated);
+    assert!((ant.psi_m3_s - sh_passage.transport_m3_s).abs() < 1e-6);
+    let aus = islands
+        .iter()
+        .find(|i| !i.is_polar_cap && i.lat_min_rad > -45.0_f64.to_radians() && i.lat_max_rad < 0.0)
+        .expect("Australia-like mid-latitude island");
+    assert!(aus.is_isolated && aus.psi_m3_s.abs() > 1e6);
+    eprintln!(
+        "Ekman+ACC: w_east_NH={:.2e} m/s, w_east_SH={:.2e} m/s, w_west_NH={:.2e} m/s; \
+         Drake open ACC={acc_sv:.1} Sv, Australia Island Rule={:.1} Sv",
+        w_east_nh,
+        w_east_sh,
+        w_west_nh,
+        aus.psi_m3_s / 1e6
+    );
+
+    // Stommel gyres + ACC superposition preserves zero divergence and zero cross-coast flux.
+    let (gyre_acc, _) = stommel_gyres_with_acc(
+        &m,
+        &planet,
+        &ocean_open,
+        &tau_zonal,
+        &GyreParams::earthlike(),
+        &circ_params,
+    )
+    .unwrap();
+    for (e, edge) in m.edges.iter().enumerate() {
+        if !ocean_open.wet[edge.cells[0] as usize] || !ocean_open.wet[edge.cells[1] as usize] {
+            assert_eq!(
+                gyre_acc.edge_flux_m3_s[e], 0.0,
+                "coastal edge {e} leaked flux"
+            );
+        }
+    }
+    let net = cell_net_outflow(&m, &gyre_acc.edge_flux_m3_s).unwrap();
+    let qmax = gyre_acc
+        .edge_flux_m3_s
+        .iter()
+        .fold(0.0f64, |a, v| a.max(v.abs()));
+    assert!(net.iter().all(|v| v.abs() < 1e-9 * qmax));
+
+    // Close Drake Passage: Southern Ocean circumpolar transport vanishes!
+    let sea_closed = make_southern_world(false);
+    let ocean_closed = OceanBasins::from_sea_fraction(&m, &sea_closed, 0.5).unwrap();
+    let acc_closed =
+        circumpolar_channel_transport(&m, &planet, &ocean_closed, &tau_zonal, &circ_params)
+            .unwrap();
+    assert!(
+        acc_closed
+            .passages
+            .iter()
+            .all(|p| p.mean_lat_rad > -30.0_f64.to_radians()),
+        "closed Drake Passage must block Southern Ocean circumpolar transport: {:?}",
+        acc_closed.passages
+    );
 }
