@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-// Schema-driven client for the read-only v3 Studio API.
+// Schema-driven client for the v3 Studio API.
 //
 // The client bootstraps from GET /api/v3/schema and refuses to call anything the schema does not
-// publish: every request is matched to an EndpointDoc by its path template, query parameters
-// are checked against the documented ParamDoc list (unknown or missing required ones are a
-// client-side error, never silently dropped), and every JSON response is checked to carry
-// exactly the top-level keys the schema lists for its response type.
+// publish: every request is matched to an EndpointDoc by its method and path template, query
+// parameters are checked against the documented ParamDoc list (unknown or missing required ones
+// are a client-side error, never silently dropped), POST bodies must carry exactly the fields of
+// the documented request type, and every JSON response is checked to carry exactly the top-level
+// keys the schema lists for its response type.
+//
+// The only state-changing calls are the job calls (launchJob, cancelJob). They are same-origin
+// fetches; the server refuses any POST whose Origin is not its own loopback origin.
 
 import { decodeDtva } from "./dtva_decoder.js";
 
@@ -38,15 +42,15 @@ export class ApiClient {
       if (!(k in schema)) throw new ApiError(0, "Schema", `schema lacks '${k}'`, "/api/v3/schema");
     }
     this.schema = schema;
-    for (const e of schema.endpoints) this.endpoints.set(e.path, e);
+    for (const e of schema.endpoints) this.endpoints.set(`${e.method} ${e.path}`, e);
     for (const t of schema.types) this.types.set(t.name, t);
     for (const c of schema.voxel_wire_codes) this.wireCodes.set(c.code, c);
     return schema;
   }
 
-  /** True when the schema publishes an endpoint with this path template. */
-  has(path) {
-    return this.endpoints.has(path);
+  /** True when the schema publishes an endpoint with this method and path template. */
+  has(path, method = "GET") {
+    return this.endpoints.has(`${method} ${path}`);
   }
 
   /** Field names of a published type. */
@@ -55,9 +59,9 @@ export class ApiClient {
     return t ? t.fields.map((f) => f.name) : null;
   }
 
-  url(template, pathParams = {}, query = {}) {
-    const doc = this.endpoints.get(template);
-    if (!doc) throw new ApiError(0, "Contract", `schema publishes no endpoint '${template}'`, template);
+  url(template, pathParams = {}, query = {}, method = "GET") {
+    const doc = this.endpoints.get(`${method} ${template}`);
+    if (!doc) throw new ApiError(0, "Contract", `schema publishes no endpoint '${method} ${template}'`, template);
     const path = template.replace(/\{(\w+)\}/g, (_, k) => {
       if (!(k in pathParams)) throw new ApiError(0, "Contract", `missing path parameter '${k}'`, template);
       return encodeURIComponent(String(pathParams[k]));
@@ -80,11 +84,37 @@ export class ApiClient {
     return { doc, target: s ? `${path}?${s}` : path };
   }
 
-  async request(template, pathParams, query) {
-    const { doc, target } = this.url(template, pathParams, query);
+  /** Request body check: exactly the fields of the documented request type. */
+  checkBody(doc, body, target) {
+    if (!doc.request_type) {
+      if (body !== undefined) throw new ApiError(0, "Contract", `${doc.method} ${doc.path} takes no body`, target);
+      return undefined;
+    }
+    const want = this.fieldsOf(doc.request_type);
+    if (!want || body === null || typeof body !== "object") {
+      throw new ApiError(0, "Contract", `${doc.method} ${doc.path} needs a ${doc.request_type} object`, target);
+    }
+    const got = Object.keys(body).sort();
+    const exp = [...want].sort();
+    if (got.join(",") !== exp.join(",")) {
+      throw new ApiError(0, "Contract", `${doc.request_type} keys [${got}] differ from schema [${exp}]`, target);
+    }
+    return JSON.stringify(body);
+  }
+
+  async request(template, pathParams, query, method = "GET", body = undefined) {
+    const { doc, target } = this.url(template, pathParams, query, method);
+    const init = { cache: "no-store", method };
+    if (method !== "GET") {
+      const payload = this.checkBody(doc, body, target);
+      if (payload !== undefined) {
+        init.body = payload;
+        init.headers = { "Content-Type": "application/json" };
+      }
+    }
     let res;
     try {
-      res = await fetch(`${this.base}${target}`, { cache: "no-store" });
+      res = await fetch(`${this.base}${target}`, init);
     } catch (e) {
       throw new ApiError(0, "Network", `request failed: ${e.message}`, target);
     }
@@ -103,8 +133,8 @@ export class ApiClient {
     return { doc, res, target };
   }
 
-  async json(template, pathParams = {}, query = {}) {
-    const { doc, res, target } = await this.request(template, pathParams, query);
+  async json(template, pathParams = {}, query = {}, method = "GET", requestBody = undefined) {
+    const { doc, res, target } = await this.request(template, pathParams, query, method, requestBody);
     const body = await res.json();
     const want = this.fieldsOf(doc.response_type);
     if (want) {
@@ -162,6 +192,22 @@ export class ApiClient {
   }
   failures(runId) {
     return this.json("/api/v3/runs/{run_id}/failures", { run_id: runId });
+  }
+
+  /** Launched simulation jobs; { enabled: false, jobs: [] } on a read-only server. */
+  jobs() {
+    return this.json("/api/v3/jobs");
+  }
+  /**
+   * Starts an isolated `deeptime-cli v3 run` child. req = { run_id, preset, seed, face_res,
+   * duration_myr, dt_myr, finisher_steps, threads }; resolves to the created JobDto.
+   */
+  launchJob(req) {
+    return this.json("/api/v3/jobs", {}, {}, "POST", req);
+  }
+  /** Cancels a running job; resolves to its updated JobDto. */
+  cancelJob(jobId) {
+    return this.json("/api/v3/jobs/{job_id}/cancel", { job_id: jobId }, {}, "POST");
   }
 
   /** Display name of a voxel material code. */

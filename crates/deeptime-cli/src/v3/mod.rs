@@ -113,7 +113,7 @@ Deep Time v3 subcommands:
   deeptime-cli v3 run         --store <dir> --resume [--stop-after <epoch>] [--threads <n>]
   deeptime-cli v3 fork        --from-store <dir> --epoch <u64> --out-store <dir> [--seed <u64>] [--co2-ppm <f64>] [--duration-myr <f64>] [--threads <n>]
   deeptime-cli v3 scorecard   --store <dir> [--epoch <u64>]
-  deeptime-cli v3 serve       --runs-root <dir> [--bind 127.0.0.1] [--port 8643] [--max-cache-mb 512] [--allow-non-loopback] [--once-check]
+  deeptime-cli v3 serve       --runs-root <dir> [--bind 127.0.0.1] [--port 8643] [--max-cache-mb 512] [--log-dir <dir>] [--read-only] [--allow-non-loopback] [--once-check]
   deeptime-cli v3 experiment  --manifest <file.json> [--out-dir <dir>]
   deeptime-cli v3 select-seed --require <wonder_class>[,...] --seed-start <u64> --max-seeds <usize> --out-store <dir> [--runner fixture-wonders|coupled-preset] [--profile planet|run] [--preset <name> [--face-res 16] [--duration-myr 50]]";
 

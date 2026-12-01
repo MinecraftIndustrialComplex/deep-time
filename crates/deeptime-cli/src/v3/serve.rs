@@ -7,12 +7,19 @@
 //! binds the server, verifies `GET /api/v3/runs` and `GET /api/v3/layers` over loopback TCP
 //! (including D-10 absence of CORS headers), shuts down cleanly, prints the JSON report, and
 //! exits 0.
+//!
+//! By default the server is interactive: it attaches a `ChildRunLauncher` whose program is this
+//! very `deeptime-cli` binary, so Studio's "+ New Run" button (`POST /api/v3/jobs`) spawns
+//! `deeptime-cli v3 run ... --store <runs_root>/<run_id>` as an isolated child process (D-10).
+//! Child logs go to `--log-dir` (default: a per-process directory under the system temp dir), so
+//! `runs_root` only ever holds run stores. `--read-only` serves the strictly `GET`-only API.
 
 use super::args::Args;
 use super::{CliError, CliResult, Output, to_json};
 use deeptime_studio::v3::server::DEFAULT_PORT;
 use deeptime_studio::v3::{
-    StudioServerConfig, StudioStoreConfig, StudioStoreService, StudioV3Server,
+    ChildRunLauncher, ChildRunLauncherConfig, StudioServerConfig, StudioStoreConfig,
+    StudioStoreService, StudioV3Server,
 };
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -28,8 +35,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn run(raw: &[String]) -> CliResult<Output> {
     let a = Args::parse(
         raw,
-        &["--runs-root", "--bind", "--port", "--max-cache-mb"],
-        &["--allow-non-loopback", "--once-check"],
+        &[
+            "--runs-root",
+            "--bind",
+            "--port",
+            "--max-cache-mb",
+            "--log-dir",
+        ],
+        &["--allow-non-loopback", "--once-check", "--read-only"],
     )?;
 
     let runs_root = PathBuf::from(a.require("--runs-root")?);
@@ -51,6 +64,16 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
         .ok_or_else(|| CliError::new("--max-cache-mb overflows u64 byte count"))?;
     let allow_non_loopback = a.flag("--allow-non-loopback");
     let once_check = a.flag("--once-check");
+    let read_only = a.flag("--read-only");
+    if read_only && a.get("--log-dir").is_some() {
+        return Err(CliError::new(
+            "--log-dir has no effect with --read-only (no runs can be launched)",
+        ));
+    }
+    let log_dir_given = a.get("--log-dir").is_some();
+    let log_dir = a.get("--log-dir").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("deeptime-studio-logs-{}", std::process::id()))
+    });
 
     let bind = SocketAddr::new(bind_ip, port);
     if !bind.ip().is_loopback() && !allow_non_loopback {
@@ -66,13 +89,20 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
     ))?);
     let discovery = service.discover()?;
 
-    let server = StudioV3Server::start(
-        StudioServerConfig {
-            bind,
-            allow_non_loopback,
-        },
-        service.clone(),
-    )?;
+    let config = StudioServerConfig {
+        bind,
+        allow_non_loopback,
+    };
+    let server = if read_only {
+        StudioV3Server::start(config, service.clone())?
+    } else {
+        let launcher = Arc::new(ChildRunLauncher::new(ChildRunLauncherConfig {
+            program: std::env::current_exe()?,
+            runs_root: runs_root.clone(),
+            log_dir: log_dir.clone(),
+        })?);
+        StudioV3Server::start_with_launcher(config, service.clone(), launcher)?
+    };
     let local_addr = server.local_addr();
     let url = format_http_url(local_addr);
 
@@ -110,6 +140,10 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
         "runs": runs_json,
         "rejected": rejected_json,
         "once_check": once_check,
+        "launcher": {
+            "enabled": !read_only,
+            "log_dir": (!read_only).then(|| log_dir.display().to_string()),
+        },
     });
 
     if once_check {
@@ -155,7 +189,25 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
                 CliError::new("once-check /api/v3/layers response missing 'layer_count'")
             })?;
 
+        let jobs_resp = http_get(probe_addr, "/api/v3/jobs")?;
+        let jobs_enabled = serde_json::from_slice::<Value>(&jobs_resp.body)
+            .ok()
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool));
+        if jobs_resp.status != 200 || jobs_enabled != Some(!read_only) {
+            server.shutdown();
+            return Err(CliError::new(format!(
+                "once-check GET /api/v3/jobs returned HTTP {} with enabled {jobs_enabled:?} \
+                 (expected {})",
+                jobs_resp.status, !read_only
+            )));
+        }
+
         server.shutdown();
+        if !read_only && !log_dir_given {
+            // A health check launches nothing: drop the empty default log directory again
+            // (`remove_dir` never removes a directory that holds anything).
+            let _ = std::fs::remove_dir(&log_dir);
+        }
         report["health_check"] = json!({
             "runs_endpoint": "/api/v3/runs",
             "runs_status": runs_resp.status,
@@ -163,7 +215,11 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
             "layers_endpoint": "/api/v3/layers",
             "layers_status": layers_resp.status,
             "layer_count": layer_count,
-            "cors_headers_absent": runs_cors_absent && !layers_resp.has_cors_headers(),
+            "jobs_endpoint": "/api/v3/jobs",
+            "jobs_enabled": !read_only,
+            "cors_headers_absent": runs_cors_absent
+                && !layers_resp.has_cors_headers()
+                && !jobs_resp.has_cors_headers(),
         });
         return Ok(Output::Json(report));
     }

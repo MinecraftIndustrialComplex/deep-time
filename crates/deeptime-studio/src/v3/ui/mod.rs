@@ -93,6 +93,16 @@ pub const ASSETS: &[Asset] = &[
         content_type: JS,
         body: include_str!("diff_and_failures.js"),
     },
+    Asset {
+        name: "time_player.js",
+        content_type: JS,
+        body: include_str!("time_player.js"),
+    },
+    Asset {
+        name: "run_launcher.js",
+        content_type: JS,
+        body: include_str!("run_launcher.js"),
+    },
 ];
 
 /// Looks up an allowlisted asset by its exact file name.

@@ -20,6 +20,12 @@
     </label>
     <div id="epoch-info" class="readout mono"></div>
     <div class="spacer"></div>
+    <button id="new-run" class="primary" disabled title="launching runs needs an interactive server (v3 serve without --read-only)">+ New Run</button>
+    <div id="job-pill" class="jobpill" hidden>
+      <span class="live-dot"></span>
+      <span id="job-text" class="mono"></span>
+      <button id="job-cancel" class="icon" title="cancel this run (signals the child process)">Cancel</button>
+    </div>
     <div class="seg" id="view-mode" role="group" aria-label="map projection">
       <button data-mode="globe" class="on">Globe</button>
       <button data-mode="net">Cube net 4s x 3s</button>
@@ -64,22 +70,45 @@
     </aside>
 
     <section class="stage">
-      <div class="hud top">
-        <div>
-          <div id="layer-title" class="title">no layer</div>
-          <div id="layer-sub" class="dim mono"></div>
+      <div class="view">
+        <div class="hud top">
+          <div>
+            <div id="layer-title" class="title">no layer</div>
+            <div id="layer-sub" class="dim mono"></div>
+          </div>
+          <div id="layer-note" class="note" hidden></div>
         </div>
-        <div id="layer-note" class="note" hidden></div>
+        <canvas id="map" class="map"></canvas>
+        <div class="hud bottom">
+          <div class="legend">
+            <span id="cb-lo" class="mono"></span>
+            <canvas id="colorbar" width="320" height="12"></canvas>
+            <span id="cb-hi" class="mono"></span>
+            <span id="cb-meta" class="dim mono"></span>
+          </div>
+          <div id="cursor" class="readout mono">move over the map</div>
+        </div>
       </div>
-      <canvas id="map" class="map"></canvas>
-      <div class="hud bottom">
-        <div class="legend">
-          <span id="cb-lo" class="mono"></span>
-          <canvas id="colorbar" width="320" height="12"></canvas>
-          <span id="cb-hi" class="mono"></span>
-          <span id="cb-meta" class="dim mono"></span>
+      <div id="player" class="player empty" role="group" aria-label="geological time player">
+        <button id="tp-back" class="icon" title="step back (&lt; or ,)">&lt;</button>
+        <button id="tp-play" class="tp-play" title="play / pause (Space)">Play</button>
+        <button id="tp-fwd" class="icon" title="step forward (&gt; or .)">&gt;</button>
+        <select id="tp-speed" title="playback speed (1x = one epoch per second)">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="4">4x</option>
+        </select>
+        <label class="chk" title="restart from the first epoch at the end"><input id="tp-loop" type="checkbox"> Loop</label>
+        <label class="chk tp-live" title="jump to each new epoch as the run commits it"><input id="tp-live" type="checkbox"> Follow Live</label>
+        <label class="chk" title="keep the color scale of the first frame so changes over time stay comparable"><input id="tp-lock" type="checkbox"> Lock range</label>
+        <input id="tp-slider" type="range" min="0" max="0" step="1" value="0" aria-label="epoch">
+        <div class="tp-readout">
+          <span id="tp-epoch" class="mono tp-epoch">Epoch -</span>
+          <span id="tp-age" class="mono tp-age">- Myr</span>
+          <span id="tp-era" class="badge">-</span>
+          <span id="tp-growth" class="dim mono"></span>
         </div>
-        <div id="cursor" class="readout mono">move over the map</div>
       </div>
     </section>
 
@@ -96,5 +125,7 @@
       <div id="tab-failures" class="tab"></div>
     </aside>
   </main>
+
+  <div id="new-run-modal" class="modal-backdrop" hidden></div>
 </body>
 </html>

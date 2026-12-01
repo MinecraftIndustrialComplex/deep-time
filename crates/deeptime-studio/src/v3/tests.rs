@@ -1528,6 +1528,9 @@ out.unknownParam = await refusal(() => api.json("/api/v3/runs/{run_id}/epochs/{e
 out.missingParam = await refusal(() => api.json("/api/v3/diff", {}, { run_a: "two-age" }));
 out.unpublished = await refusal(() => api.json("/api/v3/secret"));
 out.missingPlane = await refusal(() => api.plane("two-age", 1, "carrier.age_s"));
+out.jobs = await api.jobs();
+out.launchReadOnly = await refusal(() => api.launchJob({ run_id: "x", preset: "earthlike", seed: 1, face_res: 8,
+  duration_myr: 10, dt_myr: 5, finisher_steps: 0, threads: 1 }));
 console.log(JSON.stringify(out));
 "#;
 
@@ -1639,6 +1642,700 @@ fn js_api_client_drives_every_endpoint_against_the_live_server() {
     assert_eq!(
         got["missingPlane"],
         serde_json::json!([400, "UnknownField"])
+    );
+    assert_eq!(
+        got["jobs"],
+        serde_json::json!({ "enabled": false, "jobs": [] })
+    );
+    assert_eq!(got["launchReadOnly"][0], 405, "{}", got["launchReadOnly"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interactive run launching (jobs API)
+// ---------------------------------------------------------------------------------------------
+
+/// Stand-in for `deeptime-cli`: records its argument list next to itself, fails like a
+/// diverged engine for the `marslike` preset, and otherwise runs until cancelled.
+const FAKE_CLI: &str = r#"#!/bin/sh
+store=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--store" ]; then store="$a"; fi
+  prev="$a"
+done
+printf '%s\n' "$@" > "$(dirname "$0")/args-$(basename "$store").txt"
+case " $* " in
+  *" marslike "*) echo "engine diverged: residual 1e9 at epoch 3" >&2; exit 2 ;;
+esac
+exec sleep 30
+"#;
+
+/// One raw HTTP/1.1 exchange with explicit headers and body (no implicit `Origin`).
+fn exchange(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> Resp {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut head = format!("{method} {target} HTTP/1.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(raw[..split].to_vec()).unwrap();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .map(|l| {
+            let (k, v) = l.split_once(':').unwrap();
+            (k.trim().to_ascii_lowercase(), v.trim().to_string())
+        })
+        .collect();
+    Resp {
+        status,
+        headers,
+        body: raw[split + 4..].to_vec(),
+    }
+}
+
+struct JobsEnv {
+    root: PathBuf,
+    runs_root: PathBuf,
+    bin_dir: PathBuf,
+    server: Option<StudioV3Server>,
+    read_only: Option<StudioV3Server>,
+}
+
+impl JobsEnv {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root(tag);
+        let runs_root = root.join("runs");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&runs_root).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let store = ContainerStore::create(runs_root.join(RUN)).unwrap();
+        store
+            .save_read_model(ContainerProfile::Run, &two_age_specimen(1).unwrap())
+            .unwrap();
+        let program = bin_dir.join("fake-deeptime-cli");
+        fs::write(&program, FAKE_CLI).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let svc = Arc::new(
+            StudioStoreService::new(StudioStoreConfig::new(&runs_root, 64 * 1024 * 1024)).unwrap(),
+        );
+        let launcher = Arc::new(
+            ChildRunLauncher::new(ChildRunLauncherConfig {
+                program,
+                runs_root: runs_root.clone(),
+                log_dir: root.join("logs"),
+            })
+            .unwrap(),
+        );
+        let server = StudioV3Server::start_with_launcher(
+            StudioServerConfig::loopback(0),
+            svc.clone(),
+            launcher,
+        )
+        .unwrap();
+        assert!(server.local_addr().ip().is_loopback());
+        let read_only = StudioV3Server::start(StudioServerConfig::loopback(0), svc).unwrap();
+        Self {
+            root,
+            runs_root,
+            bin_dir,
+            server: Some(server),
+            read_only: Some(read_only),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.server.as_ref().unwrap().local_addr()
+    }
+
+    fn same_origin(&self) -> Vec<(&'static str, String)> {
+        let host = format!("127.0.0.1:{}", self.addr().port());
+        vec![
+            ("Host", host.clone()),
+            ("Origin", format!("http://{host}")),
+            ("Sec-Fetch-Site", "same-origin".to_string()),
+            ("Content-Type", "application/json".to_string()),
+        ]
+    }
+
+    fn post(&self, target: &str, body: &Value) -> Resp {
+        let body = serde_json::to_vec(body).unwrap();
+        let mut h = self.same_origin();
+        h.push(("Content-Length", body.len().to_string()));
+        exchange(self.addr(), "POST", target, &h, &body)
+    }
+
+    fn jobs(&self) -> JobsResponse {
+        let r = request(self.addr(), "GET", "/api/v3/jobs");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_keys::<JobsResponse>(&v);
+        for j in v["jobs"].as_array().unwrap() {
+            assert_keys::<JobDto>(j);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn wait_status(&self, job_id: u64, status: &str) -> JobDto {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let job = self
+                .jobs()
+                .jobs
+                .into_iter()
+                .find(|j| j.job_id == job_id)
+                .unwrap();
+            if job.status == status || std::time::Instant::now() > deadline {
+                assert_eq!(job.status, status, "{job:?}");
+                return job;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for JobsEnv {
+    fn drop(&mut self) {
+        for s in [self.server.take(), self.read_only.take()]
+            .into_iter()
+            .flatten()
+        {
+            s.shutdown();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn launch_body(run_id: &str) -> Value {
+    serde_json::json!({
+        "run_id": run_id,
+        "preset": "earthlike",
+        "seed": 42,
+        "face_res": 8,
+        "duration_myr": 50.0,
+        "dt_myr": 5.0,
+        "finisher_steps": 3,
+        "threads": 2,
+    })
+}
+
+fn assert_no_cors(r: &Resp, what: &str) {
+    assert!(
+        r.headers
+            .iter()
+            .all(|(k, _)| !k.starts_with("access-control-")),
+        "{what} sent a CORS header: {:?}",
+        r.headers
+    );
+}
+
+#[test]
+fn jobs_api_launches_lists_and_cancels_isolated_children_same_origin_only() {
+    let env = JobsEnv::new("jobs");
+    assert_eq!(
+        env.jobs(),
+        JobsResponse {
+            enabled: true,
+            jobs: vec![]
+        }
+    );
+
+    // Launch: 202 with the created job; the child gets exactly the `v3 run` contract.
+    let r = env.post("/api/v3/jobs", &launch_body("live-earth"));
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    assert_no_cors(&r, "POST /api/v3/jobs");
+    let v: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_keys::<JobDto>(&v);
+    let job: JobDto = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        (
+            job.run_id.as_str(),
+            job.status.as_str(),
+            job.expected_epochs,
+            job.committed_epochs
+        ),
+        ("live-earth", "running", 13, 0)
+    );
+    assert_eq!(
+        (job.exit_code, job.signal, job.error_tail.clone()),
+        (None, None, None)
+    );
+    assert_eq!(
+        (job.preset.as_str(), job.seed, job.face_res, job.threads),
+        ("earthlike", 42, 8, 2)
+    );
+    let args_file = env.bin_dir.join("args-live-earth.txt");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !args_file.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let store = env.runs_root.join("live-earth");
+    let mut want: Vec<String> = [
+        "v3",
+        "run",
+        "--preset",
+        "earthlike",
+        "--seed",
+        "42",
+        "--face-res",
+        "8",
+        "--duration-myr",
+        "50",
+        "--dt-myr",
+        "5",
+        "--finisher-steps",
+        "3",
+        "--threads",
+        "2",
+        "--store",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    want.push(store.display().to_string());
+    let got: Vec<String> = fs::read_to_string(&args_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(got, want);
+    // Child logs never land inside runs_root.
+    assert!(
+        fs::read_dir(&store).unwrap().next().is_none(),
+        "store holds only what the child writes"
+    );
+    let listed = env.jobs();
+    assert_eq!(listed.jobs.len(), 1);
+    assert_eq!(listed.jobs[0].status, "running");
+
+    // A second job into the same run, or into an existing store, is refused.
+    let dup = env.post("/api/v3/jobs", &launch_body("live-earth"));
+    assert_eq!(dup.status, 400, "{}", String::from_utf8_lossy(&dup.body));
+    let exists = env.post("/api/v3/jobs", &launch_body(RUN));
+    assert_eq!(exists.status, 400);
+    assert!(String::from_utf8_lossy(&exists.body).contains("manifest.json"));
+
+    // Every field is validated strictly.
+    let base = launch_body("v");
+    let with = |k: &str, val: Value| {
+        let mut b = base.clone();
+        b[k] = val;
+        b
+    };
+    let mut missing = base.clone();
+    missing.as_object_mut().unwrap().remove("threads");
+    let mut extra = base.clone();
+    extra["typo_seed"] = Value::from(1);
+    for (why, body) in [
+        ("run id traversal", with("run_id", Value::from("../escape"))),
+        ("hidden run id", with("run_id", Value::from(".hidden"))),
+        ("preset", with("preset", Value::from("jupiterlike"))),
+        ("face_res", with("face_res", Value::from(12))),
+        ("face_res 48 not offered", with("face_res", Value::from(48))),
+        ("duration 0", with("duration_myr", Value::from(0.0))),
+        ("dt negative", with("dt_myr", Value::from(-5.0))),
+        ("non-integer epochs", with("dt_myr", Value::from(7.0))),
+        ("finisher", with("finisher_steps", Value::from(201))),
+        ("threads 0", with("threads", Value::from(0))),
+        ("threads 17", with("threads", Value::from(17))),
+        ("seed negative", with("seed", Value::from(-1))),
+        ("missing field", missing),
+        ("unknown field", extra),
+        ("not an object", Value::from(5)),
+    ] {
+        let r = env.post("/api/v3/jobs", &body);
+        assert_eq!(r.status, 400, "{why}: {}", String::from_utf8_lossy(&r.body));
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_keys::<ErrorBody>(&v);
+    }
+    let mut h = env.same_origin();
+    h.push(("Content-Length", "9".to_string()));
+    assert_eq!(
+        exchange(env.addr(), "POST", "/api/v3/jobs", &h, b"not json!").status,
+        400
+    );
+    assert_eq!(
+        env.jobs().jobs.len(),
+        1,
+        "no rejected request spawned a child"
+    );
+    assert!(
+        !env.runs_root.join("v").exists(),
+        "no rejected request created a store"
+    );
+
+    // Same-origin guard: foreign Origin, cross-site fetch metadata and DNS-rebinding Host.
+    let port = env.addr().port();
+    let body = serde_json::to_vec(&launch_body("csrf")).unwrap();
+    let len = ("Content-Length", body.len().to_string());
+    let ct = ("Content-Type", "application/json".to_string());
+    let host = ("Host", format!("127.0.0.1:{port}"));
+    for (why, headers) in [
+        (
+            "foreign origin",
+            vec![host.clone(), ("Origin", "https://evil.example".to_string())],
+        ),
+        (
+            "other port",
+            vec![
+                host.clone(),
+                (
+                    "Origin",
+                    format!("http://127.0.0.1:{}", port.wrapping_add(1)),
+                ),
+            ],
+        ),
+        (
+            "https origin",
+            vec![
+                host.clone(),
+                ("Origin", format!("https://127.0.0.1:{port}")),
+            ],
+        ),
+        (
+            "null origin",
+            vec![host.clone(), ("Origin", "null".to_string())],
+        ),
+        (
+            "cross-site",
+            vec![host.clone(), ("Sec-Fetch-Site", "cross-site".to_string())],
+        ),
+        (
+            "same-site",
+            vec![host.clone(), ("Sec-Fetch-Site", "same-site".to_string())],
+        ),
+        (
+            "rebinding host",
+            vec![
+                ("Host", format!("evil.example:{port}")),
+                ("Origin", format!("http://evil.example:{port}")),
+            ],
+        ),
+        ("no host", vec![]),
+    ] {
+        let mut h = headers;
+        h.push(ct.clone());
+        h.push(len.clone());
+        let r = exchange(env.addr(), "POST", "/api/v3/jobs", &h, &body);
+        assert_eq!(r.status, 403, "{why}: {}", String::from_utf8_lossy(&r.body));
+        assert_no_cors(&r, why);
+        assert!(r.headers.iter().all(|(_, v)| !v.contains("evil.example")));
+    }
+    assert!(!env.runs_root.join("csrf").exists());
+    // localhost spellings of the own origin are accepted.
+    let mut h = vec![
+        ("Host", format!("localhost:{port}")),
+        ("Origin", format!("http://localhost:{port}")),
+        ("Sec-Fetch-Site", "same-origin".to_string()),
+        ct.clone(),
+        len.clone(),
+    ];
+    let ok = exchange(env.addr(), "POST", "/api/v3/jobs", &h, &body);
+    assert_eq!(ok.status, 202, "{}", String::from_utf8_lossy(&ok.body));
+    let csrf_job: JobDto = serde_json::from_slice(&ok.body).unwrap();
+
+    // Body bounds and media type.
+    h = env.same_origin();
+    h.push(("Content-Length", (16 * 1024 + 1).to_string()));
+    assert_eq!(
+        exchange(
+            env.addr(),
+            "POST",
+            "/api/v3/jobs",
+            &h,
+            &[b' '; 16 * 1024 + 1]
+        )
+        .status,
+        413
+    );
+    let mut h = env.same_origin();
+    h.retain(|(k, _)| *k != "Content-Type");
+    h.push(("Content-Type", "text/plain".to_string()));
+    h.push(("Content-Length", body.len().to_string()));
+    assert_eq!(
+        exchange(env.addr(), "POST", "/api/v3/jobs", &h, &body).status,
+        415
+    );
+    let mut h = env.same_origin();
+    h.push(("Transfer-Encoding", "chunked".to_string()));
+    assert_eq!(
+        exchange(env.addr(), "POST", "/api/v3/jobs", &h, b"0\r\n\r\n").status,
+        411
+    );
+
+    // Only the job endpoints accept POST; other methods stay 405.
+    let r = env.post("/api/v3/runs", &Value::Null);
+    assert_eq!(r.status, 405);
+    for method in ["PUT", "DELETE", "OPTIONS", "PATCH"] {
+        let r = request(env.addr(), method, "/api/v3/jobs");
+        assert_eq!(r.status, 405, "{method}");
+        assert_eq!(r.header("allow"), Some("GET, POST"));
+        assert_no_cors(&r, method);
+    }
+
+    // Cancellation signals the child; unknown and malformed ids are refused.
+    let r = env.post(&format!("/api/v3/jobs/{}/cancel", job.job_id), &Value::Null);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let cancelled: JobDto = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(
+        (cancelled.status.as_str(), cancelled.exit_code),
+        ("cancelled", None)
+    );
+    let r = env.post(
+        &format!("/api/v3/jobs/{}/cancel", csrf_job.job_id),
+        &Value::Null,
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        env.post("/api/v3/jobs/999/cancel", &Value::Null).status,
+        404
+    );
+    assert_eq!(
+        env.post("/api/v3/jobs/abc/cancel", &Value::Null).status,
+        400
+    );
+    let mut h = env.same_origin();
+    h[1].1 = "https://evil.example".to_string();
+    assert_eq!(
+        exchange(env.addr(), "POST", "/api/v3/jobs/1/cancel", &h, b"").status,
+        403
+    );
+
+    // A failing child is a job status with its diagnostics, not a Studio failure.
+    let mut mars = launch_body("mars-fail");
+    mars["preset"] = Value::from("marslike");
+    let r = env.post("/api/v3/jobs", &mars);
+    assert_eq!(r.status, 202);
+    let failed_id = serde_json::from_slice::<JobDto>(&r.body).unwrap().job_id;
+    let failed = env.wait_status(failed_id, "failed");
+    assert_eq!(failed.exit_code, Some(2));
+    assert!(
+        failed
+            .error_tail
+            .as_deref()
+            .unwrap_or("")
+            .contains("engine diverged"),
+        "{failed:?}"
+    );
+    // A cancelled run may be relaunched under a fresh id, and the old job list survives.
+    let statuses: Vec<String> = env.jobs().jobs.into_iter().map(|j| j.status).collect();
+    assert_eq!(statuses, ["cancelled", "cancelled", "failed"]);
+
+    // The schema publishes the job endpoints and types.
+    let s = schema();
+    for (method, path, req) in [
+        ("GET", "/api/v3/jobs", None),
+        ("POST", "/api/v3/jobs", Some("LaunchJobRequest")),
+        ("POST", "/api/v3/jobs/{job_id}/cancel", None),
+    ] {
+        let e = s
+            .endpoints
+            .iter()
+            .find(|e| e.method == method && e.path == path)
+            .unwrap_or_else(|| panic!("{method} {path} unpublished"));
+        assert_eq!(e.request_type.as_deref(), req);
+    }
+    for t in ["JobDto", "JobsResponse", "LaunchJobRequest"] {
+        assert!(s.types.iter().any(|x| x.name == t), "{t}");
+    }
+
+    // Without a launcher the same API is strictly read-only.
+    let ro = env.read_only.as_ref().unwrap().local_addr();
+    let r = request(ro, "GET", "/api/v3/jobs");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r.body).unwrap(),
+        serde_json::json!({ "enabled": false, "jobs": [] })
+    );
+    let mut h = env.same_origin();
+    h[0].1 = format!("127.0.0.1:{}", ro.port());
+    h[1].1 = format!("http://127.0.0.1:{}", ro.port());
+    h.push(("Content-Length", body.len().to_string()));
+    let r = exchange(ro, "POST", "/api/v3/jobs", &h, &body);
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow"), Some("GET"));
+    assert_no_cors(&r, "read-only POST");
+    assert!(!env.runs_root.join("csrf-2").exists());
+}
+
+#[test]
+fn launcher_reports_log_tails_and_cleans_up_after_a_failed_spawn() {
+    let root = temp_root("launcher-extra");
+    let runs_root = root.join("runs");
+    fs::create_dir_all(&runs_root).unwrap();
+    let missing = ChildRunLauncher::new(ChildRunLauncherConfig {
+        program: root.join("no-such-binary"),
+        runs_root: runs_root.clone(),
+        log_dir: root.join("logs"),
+    })
+    .unwrap();
+    let err = missing.launch("never", &[]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ExecutorFailure);
+    assert!(
+        !runs_root.join("never").exists(),
+        "no empty store left behind"
+    );
+
+    let sh = ChildRunLauncher::new(ChildRunLauncherConfig {
+        program: PathBuf::from("sh"),
+        runs_root: runs_root.clone(),
+        log_dir: root.join("logs"),
+    })
+    .unwrap();
+    let script =
+        "i=0; while [ $i -lt 400 ]; do echo line-$i; i=$((i+1)); done; echo last-words >&2; exit 4";
+    let id = sh
+        .launch(
+            "tail-run",
+            &["-c".to_string(), script.to_string(), "sh".to_string()],
+        )
+        .unwrap();
+    assert_eq!(
+        sh.wait_timeout(id, Duration::from_secs(10)).unwrap(),
+        ChildRunStatus::Exited { code: 4 }
+    );
+    assert_eq!(sh.log_tail(id, 2048).unwrap(), "last-words");
+    let quiet = sh
+        .launch(
+            "tail-out",
+            &[
+                "-c".to_string(),
+                "i=0; while [ $i -lt 400 ]; do echo line-$i; i=$((i+1)); done".to_string(),
+            ],
+        )
+        .unwrap();
+    sh.wait_timeout(quiet, Duration::from_secs(10)).unwrap();
+    let tail = sh.log_tail(quiet, 64).unwrap();
+    assert!(tail.len() <= 64 && tail.ends_with("line-399"), "{tail:?}");
+    let info = sh.info(quiet).unwrap();
+    assert!(info.started_unix_s > 1_700_000_000);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+const JOBS_HARNESS: &str = r#"
+import { ApiClient, ApiError } from "./api_client.js";
+import { ageMyr, cachedLoad, eraLabel, LruCache } from "./time_player.js";
+import { expectedEpochs, QUICK_STARTS, slugRunId, validateLaunch } from "./run_launcher.js";
+const [, , base] = process.argv;
+const api = new ApiClient(base);
+await api.bootstrap();
+const out = {};
+const refusal = async (fn) => { try { await fn(); return "accepted"; } catch (e) { return e instanceof ApiError ? [e.status, e.code] : String(e); } };
+out.before = await api.jobs();
+const req = { run_id: "js-run", preset: "earthlike", seed: 7, face_res: 8, duration_myr: 50, dt_myr: 5, finisher_steps: 3, threads: 2 };
+out.clientCheck = validateLaunch(req);
+out.expected = expectedEpochs(req);
+const job = await api.launchJob(req);
+out.launched = [job.status, job.run_id, job.expected_epochs];
+out.listed = (await api.jobs()).jobs.map((j) => [j.run_id, j.status]);
+out.cancelled = (await api.cancelJob(job.job_id)).status;
+out.extraField = await refusal(() => api.launchJob({ ...req, extra: 1 }));
+out.serverReject = await refusal(() => api.launchJob({ ...req, run_id: "js-run2", face_res: 12 }));
+out.cancelWithBody = await refusal(() => api.json("/api/v3/jobs/{job_id}/cancel", { job_id: 1 }, {}, "POST", { x: 1 }));
+out.unknownCancel = await refusal(() => api.cancelJob(999));
+out.clientInvalid = [
+  validateLaunch({ ...req, run_id: "../x" }) !== null,
+  validateLaunch({ ...req, dt_myr: 7 }) !== null,
+  validateLaunch({ ...req, threads: 9 }) !== null,
+  validateLaunch({ ...req, finisher_steps: 131 }) !== null,
+];
+out.quick = QUICK_STARTS.map((q) => validateLaunch({ run_id: slugRunId({ ...q, seed: 3 }), preset: q.preset, seed: 3,
+  face_res: q.face_res, duration_myr: q.duration_myr, dt_myr: 5, finisher_steps: 3, threads: 2 }));
+const lru = new LruCache(2);
+lru.set("a", 1); lru.set("b", 2); lru.get("a"); lru.set("c", 3);
+out.lru = [...lru.map.keys()];
+let loads = 0;
+const cache = new LruCache(4);
+await Promise.all([cachedLoad(cache, "k", async () => ++loads), cachedLoad(cache, "k", async () => ++loads)]);
+await cachedLoad(cache, "bad", async () => { throw new Error("x"); }).catch(() => {});
+await new Promise((r) => setTimeout(r, 0));
+out.cached = [loads, cache.has("bad")];
+out.age = ageMyr(3.15576e13 * 12.5);
+out.era = [eraLabel("deep_time").text, eraLabel("recent_finisher").text];
+console.log(JSON.stringify(out));
+"#;
+
+#[test]
+fn js_api_client_launches_and_cancels_jobs_against_the_interactive_server() {
+    let env = JobsEnv::new("js-jobs");
+    let Some(node) = find_node() else {
+        eprintln!("node not on PATH: JS jobs client execution skipped");
+        return;
+    };
+    let dir = temp_root("js-jobs");
+    for a in ui::ASSETS {
+        fs::write(dir.join(a.name), a.body).unwrap();
+    }
+    fs::write(dir.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    fs::write(dir.join("jobs.mjs"), JOBS_HARNESS).unwrap();
+    let out = std::process::Command::new(&node)
+        .current_dir(&dir)
+        .arg("jobs.mjs")
+        .arg(format!("http://{}", env.addr()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "jobs harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        got["before"],
+        serde_json::json!({ "enabled": true, "jobs": [] })
+    );
+    assert_eq!(got["clientCheck"], Value::Null);
+    assert_eq!(got["expected"], 13);
+    assert_eq!(
+        got["launched"],
+        serde_json::json!(["running", "js-run", 13])
+    );
+    assert_eq!(got["listed"], serde_json::json!([["js-run", "running"]]));
+    assert_eq!(got["cancelled"], "cancelled");
+    assert_eq!(got["extraField"], serde_json::json!([0, "Contract"]));
+    assert_eq!(
+        got["serverReject"],
+        serde_json::json!([400, "InvalidConfig"])
+    );
+    assert_eq!(got["cancelWithBody"], serde_json::json!([0, "Contract"]));
+    assert_eq!(got["unknownCancel"][0], 404);
+    assert_eq!(
+        got["clientInvalid"],
+        serde_json::json!([true, true, true, true])
+    );
+    assert!(
+        got["quick"].as_array().unwrap().iter().all(Value::is_null),
+        "{}",
+        got["quick"]
+    );
+    assert_eq!(got["quick"].as_array().unwrap().len(), 7);
+    assert_eq!(got["lru"], serde_json::json!(["a", "c"]));
+    assert_eq!(got["cached"], serde_json::json!([1, false]));
+    assert_eq!(got["age"], "12.50 Myr");
+    assert_eq!(
+        got["era"],
+        serde_json::json!(["Deep Time", "Recent Finisher"])
     );
     let _ = fs::remove_dir_all(&dir);
 }

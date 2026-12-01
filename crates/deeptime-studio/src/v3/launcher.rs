@@ -14,11 +14,15 @@ use super::store::validate_run_id;
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Default byte budget of [`ChildRunLauncher::log_tail`] diagnostics shown in Studio.
+pub const DEFAULT_LOG_TAIL_BYTES: u64 = 2048;
 
 /// Launcher configuration.
 #[derive(Clone, Debug)]
@@ -71,6 +75,8 @@ pub struct ChildJobInfo {
     pub stdout_log: PathBuf,
     pub stderr_log: PathBuf,
     pub status: ChildRunStatus,
+    /// Wall-clock spawn time in seconds since the Unix epoch (`0` if the clock is before it).
+    pub started_unix_s: u64,
 }
 
 struct Job {
@@ -132,6 +138,16 @@ impl ChildRunLauncher {
         })
     }
 
+    /// Root under which each run gets its own store directory.
+    pub fn runs_root(&self) -> &Path {
+        &self.config.runs_root
+    }
+
+    /// Directory holding per-job stdout/stderr logs.
+    pub fn log_dir(&self) -> &Path {
+        &self.config.log_dir
+    }
+
     fn jobs(&self) -> DeepTimeResult<MutexGuard<'_, BTreeMap<ChildJobId, Job>>> {
         self.jobs
             .lock()
@@ -143,6 +159,7 @@ impl ChildRunLauncher {
     pub fn launch(&self, run_id: &str, args: &[String]) -> DeepTimeResult<ChildJobId> {
         validate_run_id(run_id)?;
         let store_dir = self.config.runs_root.join(run_id);
+        let created_store_dir = !store_dir.exists();
         fs::create_dir_all(&store_dir)?;
         let id = {
             let mut next = self
@@ -161,20 +178,36 @@ impl ChildRunLauncher {
             .config
             .log_dir
             .join(format!("{run_id}.job{}.stderr.log", id.0));
-        let child = Command::new(&self.config.program)
-            .args(args)
-            .arg("--store")
-            .arg(&store_dir)
-            .stdin(Stdio::null())
-            .stdout(File::create(&stdout_log)?)
-            .stderr(File::create(&stderr_log)?)
-            .spawn()
-            .map_err(|e| {
-                DeepTimeError::executor_failure(format!(
+        let spawned = File::create(&stdout_log)
+            .and_then(|out| Ok((out, File::create(&stderr_log)?)))
+            .and_then(|(out, err)| {
+                Command::new(&self.config.program)
+                    .args(args)
+                    .arg("--store")
+                    .arg(&store_dir)
+                    .stdin(Stdio::null())
+                    .stdout(out)
+                    .stderr(err)
+                    .spawn()
+            });
+        let child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                // Leave no empty store directory behind for a job that never started, so
+                // discovery does not list it as a rejected entry. `remove_dir` only removes an
+                // empty directory, so nothing written by anyone else is ever deleted.
+                if created_store_dir {
+                    let _ = fs::remove_dir(&store_dir);
+                }
+                return Err(DeepTimeError::executor_failure(format!(
                     "failed to spawn {}: {e}",
                     self.config.program.display()
-                ))
-            })?;
+                )));
+            }
+        };
+        let started_unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         let pid = child.id();
         let info = ChildJobInfo {
             id,
@@ -184,6 +217,7 @@ impl ChildRunLauncher {
             stdout_log,
             stderr_log,
             status: ChildRunStatus::Running { pid },
+            started_unix_s,
         };
         self.jobs()?.insert(id, Job { info, child });
         Ok(id)
@@ -196,6 +230,34 @@ impl ChildRunLauncher {
             .get_mut(&id)
             .ok_or_else(|| DeepTimeError::invalid_config(format!("unknown child job {}", id.0)))?;
         job.refresh()
+    }
+
+    /// Refreshed public view of one job.
+    pub fn info(&self, id: ChildJobId) -> DeepTimeResult<ChildJobInfo> {
+        let mut jobs = self.jobs()?;
+        let job = jobs
+            .get_mut(&id)
+            .ok_or_else(|| DeepTimeError::invalid_config(format!("unknown child job {}", id.0)))?;
+        job.refresh()?;
+        Ok(job.info.clone())
+    }
+
+    /// The last `max_bytes` of the job's stderr log, or of its stdout log when stderr is empty,
+    /// decoded lossily as UTF-8 and trimmed. Empty when neither log has content yet. The read
+    /// happens with no lock held.
+    pub fn log_tail(&self, id: ChildJobId, max_bytes: u64) -> DeepTimeResult<String> {
+        let (stderr_log, stdout_log) = {
+            let jobs = self.jobs()?;
+            let job = jobs.get(&id).ok_or_else(|| {
+                DeepTimeError::invalid_config(format!("unknown child job {}", id.0))
+            })?;
+            (job.info.stderr_log.clone(), job.info.stdout_log.clone())
+        };
+        let err = read_tail(&stderr_log, max_bytes)?;
+        if !err.trim().is_empty() {
+            return Ok(err.trim().to_string());
+        }
+        Ok(read_tail(&stdout_log, max_bytes)?.trim().to_string())
     }
 
     /// Every job with a refreshed status.
@@ -245,4 +307,20 @@ impl ChildRunLauncher {
             thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+/// Last `max_bytes` of a file (lossy UTF-8; a split multi-byte character at the cut becomes
+/// U+FFFD). A missing file reads as empty.
+fn read_tail(path: &Path, max_bytes: u64) -> DeepTimeResult<String> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
+    f.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }

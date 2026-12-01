@@ -6,10 +6,14 @@
 //! records, so the front end and the back end read one contract that cannot drift from the
 //! structs that are actually serialized.
 //!
-//! Every endpoint is a read over immutable store snapshots: [`StudioStoreService`] for epochs,
-//! [`MaterialEvaluator`] for columns and voxels, and [`LayerCatalog::canonical_58`] for layers.
+//! Every `GET` endpoint is a read over immutable store snapshots: [`StudioStoreService`] for
+//! epochs, [`MaterialEvaluator`] for columns and voxels, and [`LayerCatalog::canonical_58`] for
+//! layers. The only state-changing endpoints are the job endpoints (`POST /api/v3/jobs` and
+//! `POST /api/v3/jobs/{job_id}/cancel`); they exist only on a server started with a
+//! [`JobService`] and only ever spawn or signal isolated `deeptime-cli` child processes.
 //! Hashes and stable IDs are hex strings so 64-bit and 256-bit identities survive JavaScript.
 
+use super::jobs::JobService;
 use super::store::{RunListing, StudioStoreService};
 use super::{ui, wire};
 use deeptime_format::v3::ContainerProfile;
@@ -428,6 +432,61 @@ api_struct! {
 }
 
 api_struct! {
+    /// One launched simulation child job and its live progress.
+    pub struct JobDto {
+        pub job_id: u64,
+        pub run_id: String,
+        /// `"running"`, `"completed"` (exit 0), `"failed"` (non-zero exit), `"cancelled"`
+        /// (Studio cancelled it) or `"signaled"` (killed by a signal Studio did not send).
+        pub status: String,
+        pub exit_code: Option<i32>,
+        pub signal: Option<i32>,
+        pub pid: u32,
+        pub preset: String,
+        pub seed: u64,
+        pub face_res: u32,
+        pub duration_myr: f64,
+        pub dt_myr: f64,
+        pub finisher_steps: u32,
+        pub threads: u32,
+        /// `duration_myr / dt_myr + finisher_steps`: the epoch the run ends on.
+        pub expected_epochs: u64,
+        /// Latest epoch published in the run store so far (`0` before the first commit).
+        pub committed_epochs: u64,
+        pub started_unix_s: u64,
+        /// Last ~2 KiB of the child's stderr (or stdout) for a failed or signaled job.
+        pub error_tail: Option<String>,
+    }
+}
+
+api_struct! {
+    pub struct JobsResponse {
+        /// `false` on a read-only server (no launcher attached); `jobs` is then empty.
+        pub enabled: bool,
+        pub jobs: Vec<JobDto>,
+    }
+}
+
+api_struct! {
+    /// Body of `POST /api/v3/jobs`. Every field is required and unknown fields are rejected.
+    pub struct LaunchJobRequest {
+        pub run_id: String,
+        /// `earthlike`, `marslike`, `venuslike`, `europa_ice` or `aether_fantasy`.
+        pub preset: String,
+        pub seed: u64,
+        /// One of 8, 16, 32, 64, 128.
+        pub face_res: u32,
+        pub duration_myr: f64,
+        /// `duration_myr / dt_myr` must be a positive integer.
+        pub dt_myr: f64,
+        /// `0..=200`; `0` drops the recent-finisher era.
+        pub finisher_steps: u32,
+        /// `1..=16` worker threads for the child.
+        pub threads: u32,
+    }
+}
+
+api_struct! {
     pub struct ParamDoc {
         pub name: String,
         pub ty: String,
@@ -441,6 +500,8 @@ api_struct! {
         pub method: String,
         pub path: String,
         pub query: Vec<ParamDoc>,
+        /// JSON request body type (`POST` only), `null` for bodiless requests.
+        pub request_type: Option<String>,
         pub content_type: String,
         pub response_type: String,
     }
@@ -533,6 +594,9 @@ pub fn type_docs() -> Vec<TypeDoc> {
         type_doc::<FailureHeaderDto>(),
         type_doc::<FailureDto>(),
         type_doc::<FailuresResponse>(),
+        type_doc::<JobDto>(),
+        type_doc::<JobsResponse>(),
+        type_doc::<LaunchJobRequest>(),
         type_doc::<ParamDoc>(),
         type_doc::<EndpointDoc>(),
         type_doc::<FieldDoc>(),
@@ -560,8 +624,17 @@ fn endpoint(path: &str, query: Vec<ParamDoc>, content_type: &str, response: &str
         method: "GET".to_string(),
         path: path.to_string(),
         query,
+        request_type: None,
         content_type: content_type.to_string(),
         response_type: response.to_string(),
+    }
+}
+
+fn post_endpoint(path: &str, request: Option<&str>, response: &str) -> EndpointDoc {
+    EndpointDoc {
+        method: "POST".to_string(),
+        request_type: request.map(str::to_string),
+        ..endpoint(path, vec![], JSON, response)
     }
 }
 
@@ -689,6 +762,9 @@ pub fn schema() -> ApiSchema {
                 JSON,
                 FailuresResponse::NAME,
             ),
+            endpoint("/api/v3/jobs", vec![], JSON, JobsResponse::NAME),
+            post_endpoint("/api/v3/jobs", Some(LaunchJobRequest::NAME), JobDto::NAME),
+            post_endpoint("/api/v3/jobs/{job_id}/cancel", None, JobDto::NAME),
         ],
         types: type_docs(),
         voxel_wire_codes: wire::RESERVED_CODES
@@ -740,12 +816,19 @@ impl From<DeepTimeError> for ApiError {
 }
 
 impl ApiError {
-    fn bad_request(msg: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(msg: impl Into<String>) -> Self {
         DeepTimeError::invalid_config(msg).into()
+    }
+
+    pub(crate) fn with_status(status: u16, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            error: DeepTimeError::invalid_config(msg),
+        }
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// HTTP status of each error category.
 pub fn status_for(code: ErrorCode) -> u16 {
@@ -757,7 +840,7 @@ pub fn status_for(code: ErrorCode) -> u16 {
     }
 }
 
-fn json_response<T: Serialize>(status: u16, value: &T) -> ApiResponse {
+pub(crate) fn json_response<T: Serialize>(status: u16, value: &T) -> ApiResponse {
     match serde_json::to_vec(value) {
         Ok(body) => ApiResponse {
             status,
@@ -1646,7 +1729,12 @@ fn failures(svc: &StudioStoreService, run_id: &str) -> ApiResult<FailuresRespons
     })
 }
 
-fn route(svc: &StudioStoreService, path: &str, q: &Query) -> ApiResult<ApiResponse> {
+fn route(
+    svc: &StudioStoreService,
+    jobs: Option<&JobService>,
+    path: &str,
+    q: &Query,
+) -> ApiResult<ApiResponse> {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let no_query = |q: &Query| q.only(&[]);
     match segs.as_slice() {
@@ -1704,6 +1792,17 @@ fn route(svc: &StudioStoreService, path: &str, q: &Query) -> ApiResult<ApiRespon
             &locate(svc, run, parse_epoch(epoch)?, q)?,
         )),
         ["api", "v3", "diff"] => Ok(json_response(200, &diff(svc, q)?)),
+        ["api", "v3", "jobs"] => {
+            no_query(q)?;
+            let resp = match jobs {
+                Some(jobs) => jobs.list(svc)?,
+                None => JobsResponse {
+                    enabled: false,
+                    jobs: Vec::new(),
+                },
+            };
+            Ok(json_response(200, &resp))
+        }
         _ => Err(ApiError {
             status: 404,
             error: DeepTimeError::invalid_config(format!("no v3 endpoint at '{path}'")),
@@ -1711,25 +1810,82 @@ fn route(svc: &StudioStoreService, path: &str, q: &Query) -> ApiResult<ApiRespon
     }
 }
 
-/// Handles one request (`target` is the raw request target, path plus optional query).
-pub fn handle(svc: &StudioStoreService, method: &str, target: &str) -> ApiResponse {
-    if method != "GET" {
-        let mut resp = error_response(&ApiError {
-            status: 405,
-            error: DeepTimeError::invalid_config(format!(
-                "method {method} not allowed; the v3 API is read-only (GET)"
-            )),
-        });
-        resp.headers.push(("Allow".to_string(), "GET".to_string()));
-        return resp;
-    }
-    let (path, raw_query) = match target.split_once('?') {
+fn method_not_allowed(method: &str, allow: &str, why: &str) -> ApiResponse {
+    let mut resp = error_response(&ApiError::with_status(
+        405,
+        format!("method {method} not allowed; {why}"),
+    ));
+    resp.headers.push(("Allow".to_string(), allow.to_string()));
+    resp
+}
+
+fn split_target(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
-    };
-    let result = Query::parse(raw_query).and_then(|q| route(svc, path, &q));
+    }
+}
+
+/// Handles one request on a read-only server (`target` is the raw request target, path plus
+/// optional query). Every method other than `GET` is `405`.
+pub fn handle(svc: &StudioStoreService, method: &str, target: &str) -> ApiResponse {
+    if method != "GET" {
+        return method_not_allowed(method, "GET", "the v3 API is read-only (GET)");
+    }
+    let (path, raw_query) = split_target(target);
+    let result = Query::parse(raw_query).and_then(|q| route(svc, None, path, &q));
     match result {
         Ok(resp) => resp,
         Err(e) => error_response(&e),
+    }
+}
+
+/// Handles one request on an interactive server with a [`JobService`]. `GET` behaves exactly as
+/// in [`handle`]; `POST` reaches only the job endpoints with the already size-bounded `body`.
+/// The caller (the HTTP server) has already applied the same-origin guard.
+pub fn handle_with_jobs(
+    svc: &StudioStoreService,
+    jobs: &JobService,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> ApiResponse {
+    let (path, raw_query) = split_target(target);
+    let result = match method {
+        "GET" => Query::parse(raw_query).and_then(|q| route(svc, Some(jobs), path, &q)),
+        "POST" => Query::parse(raw_query).and_then(|q| {
+            q.only(&[])?;
+            let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            match segs.as_slice() {
+                ["api", "v3", "jobs"] => {
+                    let job = jobs.launch_json(svc, body)?;
+                    Ok(json_response(202, &job))
+                }
+                ["api", "v3", "jobs", id, "cancel"] => {
+                    let job = jobs.cancel(svc, id)?;
+                    Ok(json_response(200, &job))
+                }
+                _ => Err(ApiError {
+                    status: 405,
+                    error: DeepTimeError::invalid_config(format!(
+                        "method POST not allowed on '{path}'; only POST /api/v3/jobs and POST \
+                         /api/v3/jobs/{{job_id}}/cancel change state"
+                    )),
+                }),
+            }
+        }),
+        other => {
+            return method_not_allowed(other, "GET, POST", "only GET and POST are served");
+        }
+    };
+    match result {
+        Ok(resp) => resp,
+        Err(e) => {
+            let mut resp = error_response(&e);
+            if e.status == 405 {
+                resp.headers.push(("Allow".to_string(), "GET".to_string()));
+            }
+            resp
+        }
     }
 }

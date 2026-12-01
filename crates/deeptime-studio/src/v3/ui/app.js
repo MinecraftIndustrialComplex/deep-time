@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 // Workbench controller: schema bootstrap, run and epoch switching, layer selection, projection
-// switching, map pick -> locate -> probe + slice synchronisation, and error banners.
+// switching, map pick -> locate -> probe + slice synchronisation, error banners, the
+// Geological Time Player, and launching / following live simulation jobs.
 
 import { ApiClient } from "./api_client.js";
 import { fmt } from "./colormaps.js";
 import { DiffPanel, FailuresPanel } from "./diff_and_failures.js";
 import { el, setChildren } from "./dom.js";
+import { jobPhrase, NewRunDialog } from "./run_launcher.js";
 import { SlicerView } from "./slicer_view.js";
+import { cachedLoad, LruCache, TimePlayer } from "./time_player.js";
 import { Viewport } from "./viewport.js";
 
 const $ = (id) => document.getElementById(id);
+
+/** Live polling period while any job is running. */
+const POLL_MS = 1200;
+/** Plane cache capacity: (run, epoch, field) planes kept in memory for smooth playback. */
+const PLANE_CACHE = 128;
+const SUMMARY_CACHE = 256;
 
 const GROUP_TITLES = {
   topography: "Topography", tectonics: "Tectonics", mantle: "Mantle", flexure: "Flexure",
@@ -27,10 +36,20 @@ class Workbench {
     this.epoch = null;
     this.summary = null;
     this.layerKey = "elevation_m";
-    this.planes = new Map();
+    this.planes = new LruCache(PLANE_CACHE);
+    this.summaries = new LruCache(SUMMARY_CACHE);
     this.pick = null;
     this.failureCells = [];
     this.seq = 0;
+    this.jobs = [];
+    this.jobsEnabled = false;
+    this.pillJobId = null;
+    this.followRunId = null;
+    this.notifiedJobs = new Set();
+    this.pollTimer = null;
+    this.polling = false;
+    this.lockedRange = null;
+    this.noRunsBanner = false;
   }
 
   // -------------------------------------------------------------------------------------------
@@ -45,10 +64,15 @@ class Workbench {
 
   error(err, context) {
     const code = err.code ? `[${err.code}${err.status ? ` ${err.status}` : ""}] ` : "";
-    $("banner-text").textContent = `${context}: ${code}${err.message}`;
-    $("banner").hidden = false;
+    this.banner(`${context}: ${code}${err.message}`);
     this.status("error", "bad");
     console.error(context, err);
+  }
+
+  banner(text) {
+    $("banner-text").textContent = text;
+    $("banner").hidden = false;
+    this.noRunsBanner = false;
   }
 
   // -------------------------------------------------------------------------------------------
@@ -67,6 +91,23 @@ class Workbench {
     this.failures = new FailuresPanel($("tab-failures"), this.api, {
       onMark: (cells) => this.markFailures(cells),
     });
+    this.player = new TimePlayer({
+      root: $("player"), back: $("tp-back"), play: $("tp-play"), fwd: $("tp-fwd"), speed: $("tp-speed"),
+      loop: $("tp-loop"), live: $("tp-live"), lock: $("tp-lock"), slider: $("tp-slider"),
+      epoch: $("tp-epoch"), age: $("tp-age"), era: $("tp-era"), growth: $("tp-growth"),
+    }, {
+      seek: (epoch, { light }) => this.selectEpoch(epoch, { light }),
+      prefetch: (epoch) => this.prefetch(epoch),
+      onLockChange: () => {
+        this.lockedRange = null;
+        if (this.summary) this.selectLayer(this.layerKey).catch((e) => this.error(e, "layer"));
+      },
+      onFollowChange: (on) => { if (!on) this.followRunId = null; },
+      onError: (e) => this.error(e, "time player"),
+    });
+    this.newRun = new NewRunDialog($("new-run-modal"), this.api, {
+      onLaunched: (job) => this.launched(job),
+    });
     this.wireControls();
     this.readHash();
     this.status("loading schema");
@@ -75,16 +116,17 @@ class Workbench {
     const [layers, runs] = await Promise.all([this.api.layers(), this.api.runs()]);
     this.layers = layers.layers;
     $("layer-count").textContent = `(${layers.layer_count})`;
-    this.runs = runs.runs;
-    this.rejected = runs.rejected;
-    this.diff.setRuns(this.runs);
-    setChildren($("run"), this.runs.map((r) => el("option", { value: r.run_id }, `${r.run_id} (${r.profile})`)));
+    this.setRuns(runs);
+    // Known before the first run is shown, so a reload during a live run shows it growing.
+    await this.loadJobs().catch((e) => this.error(e, "jobs"));
+    this.setRuns(runs);
     if (!this.runs.length) {
       this.renderLayers();
       this.status("no runs", "warn");
       this.failures.load(null, this.rejected).catch(() => {});
-      $("banner-text").textContent = `No loadable v3 runs under runs_root (${this.rejected.length} rejected directories; see Failures).`;
-      $("banner").hidden = false;
+      this.banner(`No loadable v3 runs under runs_root (${this.rejected.length} rejected directories; see Failures).` +
+        (this.api.has("/api/v3/jobs", "POST") ? " Start one with + New Run." : ""));
+      this.noRunsBanner = true;
       return;
     }
     const want = this.runs.find((r) => r.run_id === this.hashState.run) || this.runs[0];
@@ -106,17 +148,21 @@ class Workbench {
 
   wireControls() {
     $("banner-close").addEventListener("click", () => { $("banner").hidden = true; });
+    $("new-run").addEventListener("click", () => this.newRun.open());
+    $("job-cancel").addEventListener("click", () => this.cancelPillJob());
     $("run").addEventListener("change", () => {
       const r = this.runs.find((x) => x.run_id === $("run").value);
+      if (this.followRunId && this.followRunId !== r.run_id) this.player.setFollow(false);
       this.selectRun(r.run_id, r.latest_epoch).catch((e) => this.error(e, "run"));
     });
-    $("epoch").addEventListener("change", () => this.selectEpoch(Number($("epoch").value)).catch((e) => this.error(e, "epoch")));
-    const stepEpoch = (d) => {
+    $("epoch").addEventListener("change", () => {
+      this.player.pause();
+      const epoch = Number($("epoch").value);
       const r = this.runs.find((x) => x.run_id === this.runId);
-      if (!r) return;
-      const i = r.epochs.indexOf(this.epoch) + d;
-      if (i >= 0 && i < r.epochs.length) this.selectEpoch(r.epochs[i]).catch((e) => this.error(e, "epoch"));
-    };
+      if (r && epoch !== r.latest_epoch && this.player.followLive) this.player.setFollow(false);
+      this.selectEpoch(epoch).catch((e) => this.error(e, "epoch"));
+    });
+    const stepEpoch = (d) => this.player.userStep(d);
     $("epoch-prev").addEventListener("click", () => stepEpoch(-1));
     $("epoch-next").addEventListener("click", () => stepEpoch(1));
     for (const b of document.querySelectorAll("#view-mode button")) {
@@ -133,6 +179,7 @@ class Workbench {
     $("layer-filter").addEventListener("input", () => this.renderLayers());
     window.addEventListener("keydown", (ev) => {
       if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
+      if (!$("new-run-modal").hidden) return;
       if (ev.key === "[") stepEpoch(-1);
       if (ev.key === "]") stepEpoch(1);
       if (ev.key === "g") this.setMode("globe");
@@ -160,7 +207,9 @@ class Workbench {
     this.runId = runId;
     $("run").value = runId;
     const r = this.runs.find((x) => x.run_id === runId);
-    setChildren($("epoch"), r.epochs.map((e) => el("option", { value: e }, String(e))));
+    this.renderEpochOptions(r);
+    this.player.setRun(r.epochs, epoch, this.growthOf(runId));
+    this.lockedRange = null;
     this.failureCells = [];
     this.failures.load(runId, this.rejected).then(() => {
       const n = $("tab-failures").querySelectorAll(".failure").length;
@@ -169,38 +218,75 @@ class Workbench {
     await this.selectEpoch(epoch);
   }
 
-  async selectEpoch(epoch) {
+  renderEpochOptions(r) {
+    setChildren($("epoch"), r.epochs.map((e) => el("option", { value: e }, String(e))));
+    if (this.epoch !== null && r.epochs.includes(this.epoch)) $("epoch").value = String(this.epoch);
+  }
+
+  /**
+   * Shows `epoch` of the selected run. light = playback or scrubbing: the summary and the layer
+   * plane load (both cached), but the probe, slice and diff panels refresh only on a full load.
+   */
+  async selectEpoch(epoch, { light = false } = {}) {
     const seq = ++this.seq;
     this.epoch = epoch;
     $("epoch").value = String(epoch);
-    this.status(`loading epoch ${epoch}`);
-    const summary = await this.api.summary(this.runId, epoch);
+    this.player.setCurrent(epoch);
+    if (!light) this.status(`loading epoch ${epoch}`);
+    const runId = this.runId;
+    const summary = await this.summaryOf(runId, epoch);
     if (seq !== this.seq) return;
     this.summary = summary;
+    this.player.setSummary(summary);
     this.slicer.setMaterials(summary.materials);
     $("epoch-info").textContent = `${summary.era}  t ${fmt(summary.sim_time_s, "s")}  N ${summary.face_res}  ` +
       `${summary.cell_count} cells  ${summary.event_count} events  planet ${summary.planet_id.slice(0, 12)}`;
-    this.diff.setFields(summary.fields, "surface.elevation_m");
-    this.diff.preset(this.runId, epoch);
+    if (!light) {
+      this.diff.setFields(summary.fields, "surface.elevation_m");
+      this.diff.preset(runId, epoch);
+    }
     this.renderLayers();
     await this.selectLayer(this.layerKey);
-    if (this.pick) await this.probeAt(this.pick);
-    this.status(`${this.runId} @ ${epoch}`, "ok");
+    if (seq !== this.seq) return;
+    if (this.pick && !light) await this.probeAt(this.pick);
+    this.status(`${runId} @ ${epoch}`, "ok");
     this.writeHash();
+  }
+
+  summaryOf(runId, epoch) {
+    return cachedLoad(this.summaries, `${runId}|${epoch}`, () => this.api.summary(runId, epoch));
+  }
+
+  planeOf(runId, epoch, field) {
+    return cachedLoad(this.planes, `${runId}|${epoch}|${field}`, () => this.api.plane(runId, epoch, field));
+  }
+
+  /** Warms the summary and the current layer's plane of `epoch` (errors surface on display). */
+  prefetch(epoch) {
+    const runId = this.runId;
+    const layer = this.layers.find((l) => l.key === this.layerKey);
+    if (!runId || !layer) return;
+    this.summaryOf(runId, epoch)
+      .then((s) => {
+        const f = backingIn(s, layer);
+        if (f) return this.planeOf(runId, epoch, f.name);
+        return null;
+      })
+      .catch(() => {});
   }
 
   /** Stored field backing a layer in this snapshot, or null. */
   backing(layer) {
-    if (!this.summary) return null;
-    for (const dep of layer.dependencies) {
-      const f = this.summary.fields.find((x) => x.name === dep && x.present);
-      if (f) return f;
-    }
-    return null;
+    return backingIn(this.summary, layer);
   }
 
   renderLayers() {
     const q = $("layer-filter").value.trim().toLowerCase();
+    // Playback redraws every frame; rebuild the catalog only when what it shows changed.
+    const present = this.summary ? this.summary.fields.filter((f) => f.present).map((f) => f.name).join(",") : "";
+    const memo = `${q}|${this.layerKey}|${this.layers.length}|${present}`;
+    if (memo === this.layersMemo) return;
+    this.layersMemo = memo;
     const groups = new Map();
     for (const l of this.layers) {
       const hay = `${l.key} ${l.title} ${l.group} ${l.dependencies.join(" ")}`.toLowerCase();
@@ -229,18 +315,8 @@ class Workbench {
     }));
   }
 
-  async plane(field) {
-    const k = `${this.runId}|${this.epoch}|${field}`;
-    if (!this.planes.has(k)) {
-      if (this.planes.size > 24) this.planes.delete(this.planes.keys().next().value);
-      this.planes.set(k, this.api.plane(this.runId, this.epoch, field));
-    }
-    try {
-      return await this.planes.get(k);
-    } catch (e) {
-      this.planes.delete(k);
-      throw e;
-    }
+  plane(field) {
+    return this.planeOf(this.runId, this.epoch, field);
   }
 
   async selectLayer(key) {
@@ -274,6 +350,12 @@ class Workbench {
       note = "Derived in the browser from surface.elevation_m: cells at or above sea level are shown as no data.";
     } else if (!identity) {
       note = `Source field view: the ${layer.key} layer kernel is not served by the v3 API yet, so this map shows its stored source plane ${p.field} [${p.si_unit}] unchanged.`;
+    }
+    if (this.player.lockRange && kind !== "categorical" && min !== null && max !== null) {
+      const lockKey = `${this.runId}|${layer.key}|${p.field}`;
+      if (!this.lockedRange || this.lockedRange.key !== lockKey) this.lockedRange = { key: lockKey, min, max };
+      min = this.lockedRange.min;
+      max = this.lockedRange.max;
     }
     this.showSource(
       { values, faceRes: p.face_res, key: `${layer.key} ${p.field}`, unit: p.si_unit, kind, min, max, label: layer.title },
@@ -359,6 +441,171 @@ class Workbench {
     this.viewport.setMarkers(marks);
   }
 
+  // -------------------------------------------------------------------------------------------
+  // Runs list, jobs and live growth
+  // -------------------------------------------------------------------------------------------
+
+  /** Running job of a run, if any. */
+  runningJob(runId) {
+    return this.jobs.find((j) => j.run_id === runId && j.status === "running") || null;
+  }
+
+  growthOf(runId) {
+    const j = this.runningJob(runId);
+    return j ? { growing: true, expected: j.expected_epochs } : { growing: false, expected: null };
+  }
+
+  /**
+   * Applies a RunsResponse. A running job's store can fail to list for an instant while the
+   * child publishes; its last good listing is kept instead of dropping the run, and its
+   * not-yet-loadable directory is not reported as rejected.
+   */
+  setRuns(resp) {
+    const live = new Set(this.jobs.filter((j) => j.status === "running").map((j) => j.run_id));
+    const runs = [...resp.runs];
+    for (const old of this.runs) {
+      if (live.has(old.run_id) && !runs.some((r) => r.run_id === old.run_id)) runs.push(old);
+    }
+    runs.sort((a, b) => (a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0));
+    this.runs = runs;
+    this.rejected = resp.rejected.filter((x) => !live.has(x.name));
+    const labels = runs.map((r) => {
+      const job = this.runningJob(r.run_id);
+      const tag = job ? `live ${r.latest_epoch}/${job.expected_epochs}` : r.profile;
+      return `${r.run_id} (${tag})`;
+    });
+    const shown = [...$("run").options].map((o) => o.textContent);
+    if (labels.join("\n") === shown.join("\n")) return;
+    this.diff.setRuns(this.runs);
+    setChildren($("run"), runs.map((r, i) => el("option", { value: r.run_id }, labels[i])));
+    if (this.runId) $("run").value = this.runId;
+  }
+
+  async refreshRuns() {
+    const resp = await this.api.runs();
+    this.setRuns(resp);
+    const follow = this.followRunId;
+    if (follow && this.runId !== follow) {
+      const r = this.runs.find((x) => x.run_id === follow);
+      if (r) {
+        if (this.noRunsBanner) $("banner").hidden = true;
+        await this.selectRun(r.run_id, r.latest_epoch);
+        return;
+      }
+    }
+    const r = this.runs.find((x) => x.run_id === this.runId);
+    if (!r) return;
+    const prevLen = $("epoch").options.length;
+    if (prevLen !== r.epochs.length) this.renderEpochOptions(r);
+    this.player.updateEpochs(r.epochs, this.growthOf(r.run_id));
+  }
+
+  async loadJobs() {
+    if (!this.api.has("/api/v3/jobs")) return;
+    const resp = await this.api.jobs();
+    this.jobsEnabled = resp.enabled;
+    const btn = $("new-run");
+    btn.disabled = !resp.enabled;
+    btn.title = resp.enabled
+      ? "launch a new simulation run in an isolated deeptime-cli child process"
+      : "read-only server: start `deeptime-cli v3 serve` without --read-only to launch runs";
+    this.applyJobs(resp.jobs);
+  }
+
+  applyJobs(jobs) {
+    this.jobs = jobs;
+    for (const j of jobs) {
+      if ((j.status === "failed" || j.status === "signaled") && !this.notifiedJobs.has(j.job_id)) {
+        this.notifiedJobs.add(j.job_id);
+        const tail = (j.error_tail || "").trim();
+        const short = tail.length > 600 ? `...${tail.slice(-600)}` : tail;
+        this.banner(`Run ${j.run_id}: ${jobPhrase(j)}.${short ? `\n${short}` : " The child wrote no diagnostics."}`);
+      }
+    }
+    this.renderJobPill();
+    if (jobs.some((j) => j.status === "running")) this.schedulePoll();
+  }
+
+  renderJobPill() {
+    const pill = $("job-pill");
+    const running = this.jobs.filter((j) => j.status === "running");
+    const pinned = this.jobs.find((j) => j.job_id === this.pillJobId);
+    // Prefer the selected run's live job, then the newest running job, then the last one shown.
+    const job = running.find((j) => j.run_id === this.runId) || running[running.length - 1] || pinned;
+    if (!job) {
+      pill.hidden = true;
+      return;
+    }
+    this.pillJobId = job.job_id;
+    pill.hidden = false;
+    pill.className = `jobpill ${job.status === "running" ? "" : job.status === "completed" || job.status === "cancelled" ? "done" : "bad"}`;
+    const more = running.filter((j) => j.job_id !== job.job_id).length;
+    $("job-text").textContent = `${jobPhrase(job)}${more ? `  (+${more} more running)` : ""}`;
+    $("job-cancel").hidden = job.status !== "running";
+    pill.title = `${job.preset}  seed ${job.seed}  N ${job.face_res}  ${job.duration_myr} Myr / ${job.dt_myr} Myr + ${job.finisher_steps} finisher  pid ${job.pid}`;
+  }
+
+  schedulePoll() {
+    if (this.pollTimer || this.polling) return;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      this.poll();
+    }, POLL_MS);
+  }
+
+  /** One live tick: jobs and runs, then reschedule while anything is still running. */
+  async poll() {
+    this.polling = true;
+    const wasRunning = new Set(this.jobs.filter((j) => j.status === "running").map((j) => j.job_id));
+    try {
+      const resp = await this.api.jobs();
+      this.jobs = resp.jobs;
+      await this.refreshRuns();
+      const ended = resp.jobs.filter((j) => wasRunning.has(j.job_id) && j.status !== "running");
+      this.polling = false;
+      this.applyJobs(resp.jobs);
+      if (ended.length) {
+        // A finished run stops growing: refresh its player range and the failures list once.
+        await this.refreshRuns();
+        if (ended.some((j) => j.run_id === this.runId)) {
+          this.failures.load(this.runId, this.rejected).catch(() => {});
+        }
+      }
+    } catch (e) {
+      this.polling = false;
+      this.error(e, "live update");
+      // Keep following: a transient failure must not end live updates for a running job.
+      if (this.jobs.some((j) => j.status === "running")) this.schedulePoll();
+    }
+  }
+
+  launched(job) {
+    this.pillJobId = job.job_id;
+    this.jobs = [...this.jobs.filter((j) => j.job_id !== job.job_id), job];
+    // The new run has no epoch yet: arm Follow Live and switch to it when its first epoch lands.
+    this.player.setFollow(true, { seek: false });
+    this.followRunId = job.run_id;
+    this.renderJobPill();
+    this.status(`launched ${job.run_id}`, "ok");
+    this.schedulePoll();
+  }
+
+  async cancelPillJob() {
+    const id = this.pillJobId;
+    if (id === null) return;
+    $("job-cancel").disabled = true;
+    try {
+      const job = await this.api.cancelJob(id);
+      this.jobs = this.jobs.map((j) => (j.job_id === job.job_id ? job : j));
+      this.renderJobPill();
+      await this.refreshRuns();
+    } catch (e) {
+      this.error(e, "cancel");
+    } finally {
+      $("job-cancel").disabled = false;
+    }
+  }
+
   markFailures(cells) {
     this.failureCells = cells;
     this.updateMarkers();
@@ -366,6 +613,16 @@ class Workbench {
       this.viewport.lookAt(Viewport.cellDir(this.summary.face_res, cells[0]));
     }
   }
+}
+
+/** Stored field backing a layer in a snapshot summary, or null. */
+function backingIn(summary, layer) {
+  if (!summary) return null;
+  for (const dep of layer.dependencies) {
+    const f = summary.fields.find((x) => x.name === dep && x.present);
+    if (f) return f;
+  }
+  return null;
 }
 
 const wb = new Workbench();
