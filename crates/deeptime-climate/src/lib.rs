@@ -18,11 +18,14 @@
 //!
 //! **Tier 2, per-step topography sweep** (runs every macro step against current relief):
 //! - [`topography_sweep`]: moist-adiabatic lapse, LFPM two-component moisture with
-//!   Smith-Barstad upslope condensation on ordered upwind sweeps, Priestley-Taylor PET,
-//!   Budyko-Fu runoff (fluxes only; freshwater storage belongs to `deeptime-hydrology`), ELA.
+//!   Smith-Barstad upslope condensation solved by Newton-Krylov behind exact cell-local sweeps
+//!   (the private `moisture` module), Priestley-Taylor PET, Budyko-Fu runoff (fluxes only;
+//!   freshwater storage belongs to `deeptime-hydrology`), ELA, monthly and seasonal-harmonic
+//!   climate summaries.
 //! - [`koppen`]: Koppen-Geiger classification (Peel et al. 2007 criteria).
 //! - [`satellite`]: reflectance-mixture satellite RGB whose class fractions also give the
-//!   broadband land albedo fed back to the EBM, so picture and energy balance agree.
+//!   broadband land albedo fed back to the EBM, so picture and energy balance agree, plus the
+//!   categorical [`satellite::LandCoverClass`] of every cell (v1's 18 legend classes).
 //!
 //! Conventions: SI units, temperatures in kelvin, `+Y` is the north pole (`lat = asin(y)`), the
 //! kernel edge streamfunction convention `Q = psi[verts[1]] - psi[verts[0]]` (positive from
@@ -35,6 +38,7 @@ pub mod carbon;
 pub mod circulation;
 pub mod ebm;
 pub mod koppen;
+mod moisture;
 mod multigrid;
 pub mod ocean;
 pub mod olr;
@@ -44,6 +48,8 @@ pub mod topography_sweep;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_sweep;
 
 use deeptime_kernel::mesh::{CubedSphere, dot3, sub3};
 use deeptime_model::{DeepTimeError, DeepTimeResult};

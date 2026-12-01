@@ -21,6 +21,11 @@
 //! physical `K_d` shallow-bottom term, plus a weaker hill shade of the sea floor so ridges,
 //! slopes and trenches read. None of this touches the broadband albedos: `land_albedo` and
 //! `surface_albedo` depend only on land cover, open water and sea ice, exactly as before.
+//!
+//! **Categorical land cover.** Beside the picture, every cell gets one [`LandCoverClass`], the
+//! 18 legend classes of Deep Time v1's satellite view (codes, names and Land / Snow and ice /
+//! Sea groups are stable, `#[repr(u8)]`): the dominant surface of exactly the visible mixture
+//! that coloured the pixel ([`classify_land_cover`]), so the class map and the RGB agree.
 
 use crate::topography_sweep::TopographySweep;
 use crate::{KELVIN, check_field, check_fraction, smoothstep, tangent_gradient};
@@ -175,6 +180,271 @@ pub struct SatelliteComposite {
     pub surface_albedo: Vec<f64>,
     /// sRGB colour per cell.
     pub rgb: Vec<[u8; 3]>,
+    /// [`LandCoverClass`] code per cell (`LandCoverClass as u8`).
+    pub land_cover_class: Vec<u8>,
+}
+
+impl SatelliteComposite {
+    /// The picture packed as `0xRRGGBB` per cell.
+    pub fn satellite_rgb(&self) -> Vec<u32> {
+        self.rgb.iter().map(|&c| pack_rgb(c)).collect()
+    }
+}
+
+/// Packs an sRGB triple as `0xRRGGBB`.
+#[inline]
+pub fn pack_rgb(c: [u8; 3]) -> u32 {
+    (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2])
+}
+
+/// Group of a [`LandCoverClass`] (the legend's sections).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum LandCoverGroup {
+    Land = 0,
+    SnowAndIce = 1,
+    Sea = 2,
+}
+
+impl LandCoverGroup {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Land => "Land",
+            Self::SnowAndIce => "Snow and ice",
+            Self::Sea => "Sea",
+        }
+    }
+}
+
+/// Categorical satellite land cover: Deep Time v1's 18 legend classes with their v1 codes
+/// (`v1-archive:crates/deeptime-viewer/assets/ramps.json`, ramp `satellite`). Codes are stable
+/// and form the `land_cover_class` byte field.
+///
+/// `VolcanicRock` and `SaltFlat` need surface geology (rock class, playas) that the climate
+/// does not see: [`classify_land_cover`] never emits them, and geology-aware callers may
+/// refine bare-ground cells into them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum LandCoverClass {
+    TropicalRainforest = 0,
+    TemperateForest = 1,
+    BorealForest = 2,
+    SavannaShrubland = 3,
+    GrasslandSteppe = 4,
+    HotDesert = 5,
+    ColdDesert = 6,
+    Tundra = 7,
+    BareRock = 8,
+    VolcanicRock = 9,
+    SaltFlat = 10,
+    Snow = 11,
+    GlacierIce = 12,
+    SeaIce = 13,
+    ShallowSea = 14,
+    ContinentalShelf = 15,
+    Ocean = 16,
+    DeepOcean = 17,
+}
+
+impl LandCoverClass {
+    /// Every class in code order.
+    pub const ALL: [Self; 18] = [
+        Self::TropicalRainforest,
+        Self::TemperateForest,
+        Self::BorealForest,
+        Self::SavannaShrubland,
+        Self::GrasslandSteppe,
+        Self::HotDesert,
+        Self::ColdDesert,
+        Self::Tundra,
+        Self::BareRock,
+        Self::VolcanicRock,
+        Self::SaltFlat,
+        Self::Snow,
+        Self::GlacierIce,
+        Self::SeaIce,
+        Self::ShallowSea,
+        Self::ContinentalShelf,
+        Self::Ocean,
+        Self::DeepOcean,
+    ];
+
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        if (code as usize) < Self::ALL.len() {
+            Some(Self::ALL[code as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Legend label (v1's `labels`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TropicalRainforest => "Tropical rainforest",
+            Self::TemperateForest => "Temperate forest",
+            Self::BorealForest => "Boreal forest",
+            Self::SavannaShrubland => "Savanna and shrubland",
+            Self::GrasslandSteppe => "Grassland and steppe",
+            Self::HotDesert => "Hot desert",
+            Self::ColdDesert => "Cold desert",
+            Self::Tundra => "Tundra",
+            Self::BareRock => "Bare rock and high mountains",
+            Self::VolcanicRock => "Volcanic rock",
+            Self::SaltFlat => "Salt flat",
+            Self::Snow => "Snow",
+            Self::GlacierIce => "Glacier ice",
+            Self::SeaIce => "Sea ice",
+            Self::ShallowSea => "Shallow sea",
+            Self::ContinentalShelf => "Continental shelf",
+            Self::Ocean => "Ocean",
+            Self::DeepOcean => "Deep ocean",
+        }
+    }
+
+    /// Stable machine key.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::TropicalRainforest => "tropical_rainforest",
+            Self::TemperateForest => "temperate_forest",
+            Self::BorealForest => "boreal_forest",
+            Self::SavannaShrubland => "savanna_shrubland",
+            Self::GrasslandSteppe => "grassland_steppe",
+            Self::HotDesert => "hot_desert",
+            Self::ColdDesert => "cold_desert",
+            Self::Tundra => "tundra",
+            Self::BareRock => "bare_rock",
+            Self::VolcanicRock => "volcanic_rock",
+            Self::SaltFlat => "salt_flat",
+            Self::Snow => "snow",
+            Self::GlacierIce => "glacier_ice",
+            Self::SeaIce => "sea_ice",
+            Self::ShallowSea => "shallow_sea",
+            Self::ContinentalShelf => "continental_shelf",
+            Self::Ocean => "ocean",
+            Self::DeepOcean => "deep_ocean",
+        }
+    }
+
+    pub const fn group(self) -> LandCoverGroup {
+        match self as u8 {
+            0..=10 => LandCoverGroup::Land,
+            11..=13 => LandCoverGroup::SnowAndIce,
+            _ => LandCoverGroup::Sea,
+        }
+    }
+
+    /// v1's legend anchor colour (sRGB).
+    pub const fn legend_rgb(self) -> [u8; 3] {
+        match self {
+            Self::TropicalRainforest => [0x24, 0x46, 0x1b],
+            Self::TemperateForest => [0x3a, 0x5a, 0x2a],
+            Self::BorealForest => [0x2a, 0x3f, 0x26],
+            Self::SavannaShrubland => [0x7a, 0x78, 0x45],
+            Self::GrasslandSteppe => [0x9c, 0x94, 0x60],
+            Self::HotDesert => [0xd4, 0xb4, 0x83],
+            Self::ColdDesert => [0xa8, 0x9a, 0x7c],
+            Self::Tundra => [0x6f, 0x6a, 0x50],
+            Self::BareRock => [0x8a, 0x80, 0x70],
+            Self::VolcanicRock => [0x57, 0x51, 0x4b],
+            Self::SaltFlat => [0xe3, 0xdd, 0xd0],
+            Self::Snow => [0xdf, 0xe5, 0xec],
+            Self::GlacierIce => [0xf4, 0xf7, 0xfb],
+            Self::SeaIce => [0xe2, 0xea, 0xf2],
+            Self::ShallowSea => [0x3f, 0xa5, 0xb5],
+            Self::ContinentalShelf => [0x25, 0x64, 0x9a],
+            Self::Ocean => [0x11, 0x3a, 0x78],
+            Self::DeepOcean => [0x07, 0x1a, 0x42],
+        }
+    }
+}
+
+/// Depth (m) below which open water is [`LandCoverClass::ShallowSea`].
+pub const SHALLOW_SEA_MAX_DEPTH_M: f64 = 30.0;
+/// Shelf break (m): deeper water is [`LandCoverClass::Ocean`].
+pub const SHELF_MAX_DEPTH_M: f64 = 200.0;
+/// Depth (m) from which water is [`LandCoverClass::DeepOcean`] (v1's deep anchor).
+pub const DEEP_OCEAN_MIN_DEPTH_M: f64 = 5000.0;
+/// Coldest month (C) at and above which forest is tropical (Koppen group A).
+pub const TROPICAL_COLDEST_MONTH_C: f64 = 18.0;
+/// Coldest month (C) at and below which forest is boreal (Koppen group D).
+pub const BOREAL_COLDEST_MONTH_C: f64 = -3.0;
+/// Annual mean (C) at and above which a desert is hot (Koppen `BWh` / `BWk` split).
+pub const HOT_DESERT_MEAN_C: f64 = 18.0;
+/// Aridity `P / PET` at and above which herb cover reads as savanna and shrubland (v1's
+/// steppe-to-savanna tint midpoint).
+pub const SAVANNA_MIN_ARIDITY: f64 = 0.575;
+
+/// Climate summary of one cell that [`classify_land_cover`] needs besides its cover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellClimateSummary {
+    pub t_annual_c: f64,
+    pub t_coldest_c: f64,
+    /// `P / PET` (infinite where PET is 0).
+    pub aridity: f64,
+}
+
+/// Dominant [`LandCoverClass`] of a cell from its land fraction, the visible land-cover mixture
+/// `cover` of the land part, annual sea-ice cover, water depth and climate. Water cells
+/// (`land_frac < 0.5`) are sea ice (cover >= 0.5) or a depth class; land cells are glacier ice
+/// or snow when either covers at least half, otherwise the largest of forest (tropical,
+/// temperate or boreal by the coldest month), herbs (tundra when tundra leads them, else
+/// savanna or grassland by aridity) and bare ground (bare rock when rock leads, else a hot or
+/// cold desert by the annual mean). Ties go to the earlier option in that order.
+pub fn classify_land_cover(
+    land_frac: f64,
+    cover: &LandCover,
+    sea_ice_cover: f64,
+    depth_m: f64,
+    climate: &CellClimateSummary,
+) -> LandCoverClass {
+    if land_frac < 0.5 {
+        return if sea_ice_cover >= 0.5 {
+            LandCoverClass::SeaIce
+        } else if depth_m < SHALLOW_SEA_MAX_DEPTH_M {
+            LandCoverClass::ShallowSea
+        } else if depth_m < SHELF_MAX_DEPTH_M {
+            LandCoverClass::ContinentalShelf
+        } else if depth_m < DEEP_OCEAN_MIN_DEPTH_M {
+            LandCoverClass::Ocean
+        } else {
+            LandCoverClass::DeepOcean
+        };
+    }
+    if cover.glacier >= 0.5 {
+        return LandCoverClass::GlacierIce;
+    }
+    if cover.snow >= 0.5 {
+        return LandCoverClass::Snow;
+    }
+    let herbs = cover.grass + cover.steppe + cover.tundra;
+    let bare = cover.sand + cover.bare_rock;
+    if cover.forest >= herbs && cover.forest >= bare {
+        if climate.t_coldest_c >= TROPICAL_COLDEST_MONTH_C {
+            LandCoverClass::TropicalRainforest
+        } else if climate.t_coldest_c <= BOREAL_COLDEST_MONTH_C {
+            LandCoverClass::BorealForest
+        } else {
+            LandCoverClass::TemperateForest
+        }
+    } else if herbs >= bare {
+        if cover.tundra >= cover.grass + cover.steppe {
+            LandCoverClass::Tundra
+        } else if climate.aridity >= SAVANNA_MIN_ARIDITY {
+            LandCoverClass::SavannaShrubland
+        } else {
+            LandCoverClass::GrasslandSteppe
+        }
+    } else if cover.bare_rock > cover.sand {
+        LandCoverClass::BareRock
+    } else if climate.t_annual_c >= HOT_DESERT_MEAN_C {
+        LandCoverClass::HotDesert
+    } else {
+        LandCoverClass::ColdDesert
+    }
 }
 
 /// Inputs of the composite.
@@ -300,6 +570,7 @@ pub fn render_composite(
         land_albedo: Vec::with_capacity(n),
         surface_albedo: Vec::with_capacity(n),
         rgb: Vec::with_capacity(n),
+        land_cover_class: Vec::with_capacity(n),
     };
     for c in 0..n {
         let t: Vec<f64> = (0..12)
@@ -307,6 +578,7 @@ pub fn render_composite(
             .collect();
         let t_ann = t.iter().sum::<f64>() / 12.0;
         let t_hot = t.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let t_cold = t.iter().cloned().fold(f64::INFINITY, f64::min);
         let glacier = if sweep.glaciated[c] {
             1.0
         } else {
@@ -357,6 +629,18 @@ pub fn render_composite(
                 + table.haze.transmittance_loss * table.haze.sky_rgb[b];
             (srgb_oetf(table.exposure * hazed) * 255.0).round() as u8
         });
+        let class = classify_land_cover(
+            f,
+            &vis_lc,
+            ai,
+            depth,
+            &CellClimateSummary {
+                t_annual_c: t_ann,
+                t_coldest_c: t_cold,
+                aridity: sweep.aridity[c],
+            },
+        );
+        out.land_cover_class.push(class.code());
         out.land_albedo.push(lc.snow_free_albedo(table));
         out.surface_albedo.push(f * land_bb + (1.0 - f) * water_bb);
         out.land_cover.push(lc);

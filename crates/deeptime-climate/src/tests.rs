@@ -1910,6 +1910,9 @@ fn satellite_growing_season_rgb_preserves_broadband_snow_albedo() {
         },
         water_budget_rel_residual: 0.0,
         sweeps_per_month: [1; 12],
+        moisture: Default::default(),
+        monthly_t_sea_level_k: vec![vec![283.15; n]; 12],
+        monthly_lapse_rate_k_m: vec![vec![6.5e-3; n]; 12],
     };
     let elev = vec![300.0; n];
     let land = vec![1.0; n];
