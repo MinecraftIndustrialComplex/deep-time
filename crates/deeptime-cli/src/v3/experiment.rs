@@ -5,15 +5,18 @@
 //! pairs. Runs execute deterministically in declaration order, store-producing runs write valid v3
 //! containers under `<out_dir>/runs/<run_id>` (directly browsable by `deeptime-cli v3 serve`), and
 //! A/B diffs evaluate through Studio's exact `DiffSemantics` engine. `ExperimentRunKind::CoupledPreset`
-//! defines the typed extension seam for the coupled V3 planetary simulator once `deeptime-core::v3`
-//! merges (refusing explicitly rather than silently falling back, Decision D-04).
+//! runs the coupled V3 planetary engine (`deeptime_core::v3::CoupledEngine`) to completion into a
+//! run store with milestone `ReadModel`s at every produced epoch, so multi-preset and multi-seed
+//! coupled experiments diff end to end. Every coupled recipe is validated before any run starts.
 
 use super::args::Args;
 use super::bench;
-use super::{CliError, CliResult};
+use super::coupled;
+use super::{CliError, CliResult, to_json};
+use deeptime_core::v3::{CoupledEngine, PresetKind, RunRecipe, RunStore};
 use deeptime_format::v3::{ContainerProfile, ContainerStore};
 use deeptime_kernel::mesh::KERNEL_FACE_RES;
-use deeptime_model::{ContentHash, PlanetId, ReadModel};
+use deeptime_model::{ContentHash, NoopObserver, PlanetId, ReadModel, SimEra};
 use deeptime_studio::v3::api::{self, DiffResponse};
 use deeptime_studio::v3::{StudioStoreConfig, StudioStoreService, validate_run_id};
 use deeptime_synth::v3::{fantasy_channel_specimen, non_silicate_ice_specimen, two_age_specimen};
@@ -22,6 +25,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -83,7 +87,10 @@ pub enum ExperimentRunKind {
         #[serde(default = "default_bench_face_res")]
         face_res: u32,
     },
-    /// Extension point for the coupled V3 planetary engine once `deeptime-core::v3` merges.
+    /// Coupled V3 planetary engine run (`deeptime_core::v3::CoupledEngine`). `duration_myr`
+    /// defaults to 50 and `dt_myr` to 5. The finisher defaults to `RunRecipe::new` (3 steps of
+    /// 20 kyr); `finisher_duration_myr` must be a whole number of `finisher_dt_kyr` steps, and
+    /// an explicit `0` drops the `RecentFinisher` era.
     CoupledPreset {
         preset: String,
         #[serde(default = "default_coupled_face_res")]
@@ -114,12 +121,61 @@ impl ExperimentRunKind {
         !matches!(self, Self::Benchmark { .. })
     }
 
-    fn produced_epochs(&self) -> Vec<u64> {
-        match *self {
+    fn produced_epochs(&self, seed: u64) -> CliResult<Vec<u64>> {
+        Ok(match *self {
             Self::FixtureTwoAge { stop_after } => (1..=stop_after).collect(),
             Self::FixtureFantasy | Self::FixtureNonSilicateIce => vec![1],
-            Self::Benchmark { .. } | Self::CoupledPreset { .. } => Vec::new(),
+            Self::Benchmark { .. } => Vec::new(),
+            Self::CoupledPreset { .. } => coupled::milestone_epochs(&self.coupled_recipe(seed)?),
+        })
+    }
+
+    /// The validated coupled recipe of a `coupled_preset` run.
+    fn coupled_recipe(&self, seed: u64) -> CliResult<RunRecipe> {
+        let Self::CoupledPreset {
+            preset,
+            face_res,
+            duration_myr,
+            dt_myr,
+            finisher_duration_myr,
+            finisher_dt_kyr,
+        } = self
+        else {
+            return Err(CliError::new(format!(
+                "{} is not a coupled_preset run",
+                self.type_slug()
+            )));
+        };
+        let mut r = RunRecipe::new(
+            PresetKind::from_name(preset)?,
+            seed,
+            *face_res,
+            duration_myr.unwrap_or(coupled::DEFAULT_DURATION_MYR),
+        );
+        if let Some(dt) = dt_myr {
+            r.dt_myr = *dt;
         }
+        if let Some(kyr) = finisher_dt_kyr {
+            r.finisher_step_yr = kyr * 1_000.0;
+        }
+        if *finisher_duration_myr == Some(0.0) {
+            r.finisher_steps = 0;
+            r.eras.retain(|e| *e != SimEra::RecentFinisher);
+        } else if let Some(myr) = finisher_duration_myr {
+            let steps = myr * 1.0e6 / r.finisher_step_yr;
+            if (steps - steps.round()).abs() > 1e-9 || steps.round() < 1.0 {
+                return Err(CliError::new(format!(
+                    "finisher_duration_myr {myr} is not a positive whole number of {} yr \
+                     finisher steps",
+                    r.finisher_step_yr
+                )));
+            }
+            r.finisher_steps = u32::try_from(steps.round() as u64).map_err(|_| {
+                CliError::new(format!("finisher_duration_myr {myr} needs too many steps"))
+            })?;
+        }
+        r.validate()?;
+        Ok(r)
     }
 }
 
@@ -186,29 +242,15 @@ impl ExperimentManifest {
                     }
                 }
                 ExperimentRunKind::CoupledPreset {
-                    preset,
-                    face_res,
                     duration_myr,
                     dt_myr,
                     finisher_duration_myr,
                     finisher_dt_kyr,
+                    ..
                 } => {
-                    if preset.trim().is_empty() {
-                        return Err(CliError::new(format!(
-                            "run '{}': coupled_preset 'preset' must be non-empty",
-                            run.id
-                        )));
-                    }
-                    if *face_res < 8 {
-                        return Err(CliError::new(format!(
-                            "run '{}': coupled_preset face_res must be >= 8, got {face_res}",
-                            run.id
-                        )));
-                    }
                     for (fname, opt) in [
                         ("duration_myr", *duration_myr),
                         ("dt_myr", *dt_myr),
-                        ("finisher_duration_myr", *finisher_duration_myr),
                         ("finisher_dt_kyr", *finisher_dt_kyr),
                     ] {
                         if let Some(v) = opt
@@ -220,19 +262,18 @@ impl ExperimentManifest {
                             )));
                         }
                     }
-                    return Err(CliError::with_details(
-                        format!(
-                            "run '{}': coupled_preset ('{preset}') is not yet wired in this build \
-                             (awaits deeptime-core::v3 merge; no silent fallback per Decision D-04)",
+                    if let Some(v) = finisher_duration_myr
+                        && (!v.is_finite() || *v < 0.0)
+                    {
+                        return Err(CliError::new(format!(
+                            "run '{}': coupled_preset finisher_duration_myr must be finite and \
+                             >= 0",
                             run.id
-                        ),
-                        json!({
-                            "run_id": run.id,
-                            "runner": "coupled_preset",
-                            "preset": preset,
-                            "face_res": face_res,
-                        }),
-                    ));
+                        )));
+                    }
+                    run.kind.coupled_recipe(run.seed).map_err(|e| {
+                        CliError::new(format!("run '{}': coupled_preset: {e}", run.id))
+                    })?;
                 }
             }
         }
@@ -266,7 +307,7 @@ impl ExperimentManifest {
                         spec.kind.type_slug()
                     )));
                 }
-                let epochs = spec.kind.produced_epochs();
+                let epochs = spec.kind.produced_epochs(spec.seed)?;
                 if !epochs.contains(&epoch) {
                     return Err(CliError::new(format!(
                         "diff[{idx}]: {side} '{run_id}' does not produce epoch {epoch} \
@@ -490,10 +531,54 @@ fn execute_run(spec: &ExperimentRunSpec, ws: &WorkspaceDir) -> CliResult<Value> 
                 "benchmark": bench_report,
             }))
         }
-        ExperimentRunKind::CoupledPreset { preset, .. } => Err(CliError::new(format!(
-            "run '{}': coupled_preset ('{preset}') is not yet wired in this build",
-            spec.id
-        ))),
+        ExperimentRunKind::CoupledPreset { .. } => {
+            let tag = |mut e: CliError| {
+                e.message = format!("run '{}': {}", spec.id, e.message);
+                e
+            };
+            let recipe = spec.kind.coupled_recipe(spec.seed).map_err(tag)?;
+            let store_dir = ws.runs_root.join(&spec.id);
+            let store = RunStore::create(&store_dir)?;
+            let mut engine = CoupledEngine::new(
+                recipe.clone(),
+                coupled::executor(None)?,
+                Arc::new(NoopObserver),
+                Some(store),
+            )
+            .map_err(|e| tag(coupled::engine_error(e)))?;
+            let driven =
+                coupled::drive(&mut engine, None).map_err(|e| tag(coupled::engine_error(e)))?;
+            let (Some(report), Some(model)) = (&driven.report, &driven.final_model) else {
+                return Err(tag(CliError::new("coupled run did not complete")));
+            };
+            let summary = coupled::completed_json(report, model)?;
+            let mut record = store_run_record(
+                spec,
+                &store_dir,
+                ws.out_dir.is_some(),
+                report.final_planet_id,
+                model,
+                &driven.committed,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+            record["preset"] = json!(recipe.preset.name());
+            record["recipe"] = to_json!(&recipe);
+            for key in [
+                "milestones",
+                "scorecard",
+                "conservation",
+                "lid_regime",
+                "co2_ppm",
+                "mean_surface_temp_k",
+                "sea_level_m",
+                "rms_plate_speed_cm_yr",
+                "wonder_kinds",
+                "live",
+            ] {
+                record[key] = summary[key].clone();
+            }
+            Ok(record)
+        }
     }
 }
 
@@ -632,10 +717,39 @@ mod tests {
         let coupled = r#"{
             "schema_version": 1,
             "name": "coupled",
-            "runs": [{ "id": "c", "seed": 7, "kind": { "type": "coupled_preset", "preset": "earthlike" } }]
+            "runs": [{ "id": "c", "seed": 7, "kind": { "type": "coupled_preset", "preset": "earthlike", "face_res": 8, "duration_myr": 10.0, "finisher_duration_myr": 0.04 } }],
+            "diffs": [{ "run_a": "c", "epoch_a": 4, "run_b": "c", "epoch_b": 1, "field": "surface.elevation_m" }]
         }"#;
         let m: ExperimentManifest = serde_json::from_str(coupled).unwrap();
-        let err = m.validate().unwrap_err().to_string();
-        assert!(err.contains("deeptime-core::v3"), "{err}");
+        m.validate().unwrap();
+        let r = m.runs[0].kind.coupled_recipe(7).unwrap();
+        assert_eq!((r.finisher_steps, r.finisher_step_yr), (2, 20_000.0));
+        assert_eq!(m.runs[0].kind.produced_epochs(7).unwrap(), vec![1, 2, 3, 4]);
+
+        for (kind, needle) in [
+            (
+                r#"{ "type": "coupled_preset", "preset": "krypton" }"#,
+                "unknown planetary preset",
+            ),
+            (
+                r#"{ "type": "coupled_preset", "preset": "earthlike", "face_res": 12 }"#,
+                "face_res 12",
+            ),
+            (
+                r#"{ "type": "coupled_preset", "preset": "earthlike", "duration_myr": 12.0 }"#,
+                "integer multiple",
+            ),
+            (
+                r#"{ "type": "coupled_preset", "preset": "earthlike", "finisher_duration_myr": 0.03 }"#,
+                "whole number",
+            ),
+        ] {
+            let text = format!(
+                r#"{{ "schema_version": 1, "name": "x", "runs": [{{ "id": "c", "seed": 1, "kind": {kind} }}] }}"#
+            );
+            let m: ExperimentManifest = serde_json::from_str(&text).unwrap();
+            let err = m.validate().unwrap_err().to_string();
+            assert!(err.contains(needle), "{kind}: {err}");
+        }
     }
 }

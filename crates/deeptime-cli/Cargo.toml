@@ -20,3 +20,10 @@ deeptime-format.workspace = true
 deeptime-studio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Explicit opt-in wgpu solver for `v3 bench --compute gpu` (M7). Tier 1/2 only: never reachable
+# from deeptime-mc-plugin (D-10). Without this feature `--compute gpu` is an explicit error (D-04).
+deeptime-gpu = { workspace = true, optional = true }
+
+[features]
+default = []
+gpu = ["dep:deeptime-gpu"]
