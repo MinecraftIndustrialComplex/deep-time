@@ -89,6 +89,13 @@
           <div id="cursor" class="readout mono">move over the map</div>
         </div>
       </div>
+      <div id="live-bar" class="live-bar" hidden role="status" aria-live="polite">
+        <span class="live-dot"></span>
+        <span id="live-text" class="mono"></span>
+        <div class="live-track"><div id="live-fill" class="live-fill"></div></div>
+        <button id="live-view" class="icon" hidden>View</button>
+        <button id="live-cancel" class="icon">Cancel</button>
+      </div>
       <div id="player" class="player empty" role="group" aria-label="geological time player">
         <button id="tp-back" class="icon" title="step back (&lt; or ,)">&lt;</button>
         <button id="tp-play" class="tp-play" title="play / pause (Space)">Play</button>

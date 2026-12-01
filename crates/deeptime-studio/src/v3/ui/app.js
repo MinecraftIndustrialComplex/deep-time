@@ -7,7 +7,7 @@ import { ApiClient } from "./api_client.js";
 import { fmt } from "./colormaps.js";
 import { DiffPanel, FailuresPanel } from "./diff_and_failures.js";
 import { el, setChildren } from "./dom.js";
-import { jobPhrase, NewRunDialog } from "./run_launcher.js";
+import { formatElapsed, jobPhrase, NewRunDialog } from "./run_launcher.js";
 import { SlicerView } from "./slicer_view.js";
 import { cachedLoad, LruCache, TimePlayer } from "./time_player.js";
 import { Viewport } from "./viewport.js";
@@ -47,6 +47,7 @@ class Workbench {
     this.followRunId = null;
     this.notifiedJobs = new Set();
     this.pollTimer = null;
+    this.elapsedTimer = null;
     this.polling = false;
     this.lockedRange = null;
     this.noRunsBanner = false;
@@ -149,7 +150,19 @@ class Workbench {
   wireControls() {
     $("banner-close").addEventListener("click", () => { $("banner").hidden = true; });
     $("new-run").addEventListener("click", () => this.newRun.open());
-    $("job-cancel").addEventListener("click", () => this.cancelPillJob());
+    $("job-cancel").addEventListener("click", () => this.cancelJobById(this.pillJobId, $("job-cancel")));
+    $("live-cancel").addEventListener("click", () => this.cancelJobById(this.liveBarJobId ?? this.pillJobId, $("live-cancel")));
+    $("live-view").addEventListener("click", () => {
+      const running = this.jobs.find((j) => j.job_id === this.liveBarJobId && j.committed_epochs > 0)
+        || this.jobs.find((j) => j.status === "running" && j.committed_epochs > 0);
+      if (!running) return;
+      const r = this.runs.find((x) => x.run_id === running.run_id);
+      if (r) {
+        this.followRunId = r.run_id;
+        this.player.setFollow(true, { seek: false });
+        this.selectRun(r.run_id, r.latest_epoch).catch((e) => this.error(e, "run"));
+      }
+    });
     $("run").addEventListener("change", () => {
       const r = this.runs.find((x) => x.run_id === $("run").value);
       if (this.followRunId && this.followRunId !== r.run_id) this.player.setFollow(false);
@@ -528,12 +541,15 @@ class Workbench {
 
   renderJobPill() {
     const pill = $("job-pill");
+    const bar = $("live-bar");
     const running = this.jobs.filter((j) => j.status === "running");
     const pinned = this.jobs.find((j) => j.job_id === this.pillJobId);
     // Prefer the selected run's live job, then the newest running job, then the last one shown.
     const job = running.find((j) => j.run_id === this.runId) || running[running.length - 1] || pinned;
+    this.syncElapsedTimer(running.length > 0);
     if (!job) {
       pill.hidden = true;
+      if (bar) bar.hidden = true;
       return;
     }
     this.pillJobId = job.job_id;
@@ -543,6 +559,41 @@ class Workbench {
     $("job-text").textContent = `${jobPhrase(job)}${more ? `  (+${more} more running)` : ""}`;
     $("job-cancel").hidden = job.status !== "running";
     pill.title = `${job.preset}  seed ${job.seed}  N ${job.face_res}  ${job.duration_myr} Myr / ${job.dt_myr} Myr + ${job.finisher_steps} finisher  pid ${job.pid}`;
+    if (bar) {
+      const liveJob = running.find((j) => j.run_id === this.followRunId) || running.find((j) => j.run_id === this.runId) || running[running.length - 1];
+      this.liveBarJobId = liveJob ? liveJob.job_id : null;
+      if (!liveJob) {
+        bar.hidden = true;
+      } else {
+        bar.hidden = false;
+        const elap = formatElapsed(liveJob.started_unix_s);
+        const fill = $("live-fill");
+        const viewBtn = $("live-view");
+        if (liveJob.committed_epochs === 0) {
+          $("live-text").textContent =
+            `Initializing ${liveJob.run_id} (N=${liveJob.face_res}, ${elap} elapsed): computing epoch 1 of ${liveJob.expected_epochs}; view switches automatically once epoch 1 commits`;
+          fill.classList.add("indet");
+          fill.style.width = "";
+          viewBtn.hidden = true;
+        } else {
+          const pct = Math.min(100, Math.round((100 * liveJob.committed_epochs) / Math.max(1, liveJob.expected_epochs)));
+          $("live-text").textContent =
+            `Live ${liveJob.run_id} (N=${liveJob.face_res}, ${elap} elapsed): epoch ${liveJob.committed_epochs} / ${liveJob.expected_epochs} (${pct}%)`;
+          fill.classList.remove("indet");
+          fill.style.width = `${pct}%`;
+          viewBtn.hidden = this.runId === liveJob.run_id;
+        }
+      }
+    }
+  }
+
+  syncElapsedTimer(active) {
+    if (active && !this.elapsedTimer) {
+      this.elapsedTimer = setInterval(() => this.renderJobPill(), 1000);
+    } else if (!active && this.elapsedTimer) {
+      clearInterval(this.elapsedTimer);
+      this.elapsedTimer = null;
+    }
   }
 
   schedulePoll() {
@@ -590,10 +641,9 @@ class Workbench {
     this.schedulePoll();
   }
 
-  async cancelPillJob() {
-    const id = this.pillJobId;
-    if (id === null) return;
-    $("job-cancel").disabled = true;
+  async cancelJobById(id, btn) {
+    if (id === null || id === undefined) return;
+    if (btn) btn.disabled = true;
     try {
       const job = await this.api.cancelJob(id);
       this.jobs = this.jobs.map((j) => (j.job_id === job.job_id ? job : j));
@@ -602,7 +652,7 @@ class Workbench {
     } catch (e) {
       this.error(e, "cancel");
     } finally {
-      $("job-cancel").disabled = false;
+      if (btn) btn.disabled = false;
     }
   }
 

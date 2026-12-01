@@ -211,6 +211,71 @@ pub struct SurfaceCarried {
     pub albedo_offset: Vec<f64>,
 }
 
+/// Lossless JSON encoding for `Vec<f64>` fields that can hold physically valid non-finite values
+/// (e.g., aridity `P / PET = +inf` on freezing polar cells where `PET == 0`). Finite values
+/// serialize as standard JSON numbers, preserving bit-identical output for all finite states.
+mod serde_nonfinite_f64_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeSeq};
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Out {
+        Num(f64),
+        Text(&'static str),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum In {
+        Num(f64),
+        Text(String),
+    }
+
+    pub fn serialize<S>(values: &[f64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(values.len()))?;
+        for &v in values {
+            let item = if v.is_finite() {
+                Out::Num(v)
+            } else if v.is_infinite() && v.is_sign_positive() {
+                Out::Text("+inf")
+            } else if v.is_infinite() {
+                Out::Text("-inf")
+            } else {
+                Out::Text("nan")
+            };
+            seq.serialize_element(&item)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Vec::<In>::deserialize(deserializer)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for item in raw {
+            match item {
+                In::Num(v) => out.push(v),
+                In::Text(s) => match s.as_str() {
+                    "+inf" | "inf" => out.push(f64::INFINITY),
+                    "-inf" => out.push(f64::NEG_INFINITY),
+                    "nan" => out.push(f64::NAN),
+                    other => {
+                        return Err(de::Error::custom(format!(
+                            "expected finite f64 or '+inf'/'-inf'/'nan', got '{other}'"
+                        )));
+                    }
+                },
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Climate carried state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClimateCarried {
@@ -227,6 +292,7 @@ pub struct ClimateCarried {
     pub precip_m_s: Vec<f64>,
     pub runoff_m_s: Vec<f64>,
     pub pet_m_yr: Vec<f64>,
+    #[serde(with = "serde_nonfinite_f64_vec")]
     pub aridity: Vec<f64>,
     pub koppen: Vec<u16>,
     pub glaciated: Vec<bool>,

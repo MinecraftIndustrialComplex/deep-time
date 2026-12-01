@@ -18,15 +18,55 @@ export const FACE_RES = [8, 16, 32, 64];
 export const MAX_FINISHER_STEPS = 130;
 export const MAX_THREADS = 8;
 
+/** Measured local release seconds per epoch by face resolution (informational estimate only). */
+const SEC_PER_EPOCH = { 8: 0.6, 16: 2.5, 32: 13, 64: 110 };
+
+const RES_LABEL = {
+  8: "N = 8   (384 cells, ~0.6s/epoch, live)",
+  16: "N = 16  (1,536 cells, ~2.5s/epoch, interactive)",
+  32: "N = 32  (6,144 cells, ~13s/epoch, slow)",
+  64: "N = 64  (24,576 cells, ~2m/epoch, batch)",
+};
+
+/** Rough wall-time estimate in seconds (init + epochs) for user orientation; never a cap. */
+export function estimateRunSeconds(req) {
+  const per = SEC_PER_EPOCH[req.face_res] || 1;
+  const epochs = expectedEpochs(req);
+  return Math.round(per * (epochs + 1));
+}
+
+/** Formats a duration in seconds compactly, e.g. "8s", "2m 15s", "3h 10m". */
+export function formatDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS ? `${m}m ${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM ? `${h}h ${remM}m` : `${h}h`;
+}
+
+/** Live elapsed clock since `startedUnixS` formatted as "0:04" or "1:02:15". */
+export function formatElapsed(startedUnixS, nowMs = Date.now()) {
+  if (!Number.isFinite(startedUnixS) || startedUnixS <= 0) return "0:00";
+  const sec = Math.max(0, Math.floor(nowMs / 1000 - startedUnixS));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 /** One-click quick starts (dt 5 Myr, the CLI's default 3-step recent finisher). */
 export const QUICK_STARTS = [
   { label: "Earth 50 Myr", hint: "N=8, fast ~8s", preset: "earthlike", face_res: 8, duration_myr: 50 },
-  { label: "Earth 100 Myr", hint: "N=16", preset: "earthlike", face_res: 16, duration_myr: 100 },
-  { label: "Earth 250 Myr", hint: "N=8, deep history", preset: "earthlike", face_res: 8, duration_myr: 250 },
-  { label: "Mars 50 Myr", hint: "N=8", preset: "marslike", face_res: 8, duration_myr: 50 },
-  { label: "Venus 50 Myr", hint: "N=8", preset: "venuslike", face_res: 8, duration_myr: 50 },
-  { label: "Europa Ice 50 Myr", hint: "N=8", preset: "europa_ice", face_res: 8, duration_myr: 50 },
-  { label: "Aether Fantasy 50 Myr", hint: "N=8", preset: "aether_fantasy", face_res: 8, duration_myr: 50 },
+  { label: "Earth 100 Myr", hint: "N=16, ~1m", preset: "earthlike", face_res: 16, duration_myr: 100 },
+  { label: "Earth 250 Myr", hint: "N=8, ~30s deep history", preset: "earthlike", face_res: 8, duration_myr: 250 },
+  { label: "Mars 50 Myr", hint: "N=8, fast ~5s", preset: "marslike", face_res: 8, duration_myr: 50 },
+  { label: "Venus 50 Myr", hint: "N=8, fast ~5s", preset: "venuslike", face_res: 8, duration_myr: 50 },
+  { label: "Europa Ice 50 Myr", hint: "N=8, fast ~5s", preset: "europa_ice", face_res: 8, duration_myr: 50 },
+  { label: "Aether Fantasy 50 Myr", hint: "N=8, fast ~8s", preset: "aether_fantasy", face_res: 8, duration_myr: 50 },
 ];
 const QUICK_DT_MYR = 5;
 const QUICK_FINISHER_STEPS = 3;
@@ -80,10 +120,14 @@ export function validateLaunch(req) {
 }
 
 /** One-line description of a job's progress. */
-export function jobPhrase(job) {
+export function jobPhrase(job, nowMs = Date.now()) {
   const of = `${job.committed_epochs} / ${job.expected_epochs}`;
   switch (job.status) {
-    case "running": return `Running ${job.run_id}: epoch ${of}`;
+    case "running": {
+      const elap = formatElapsed(job.started_unix_s, nowMs);
+      if (job.committed_epochs === 0) return `Initializing ${job.run_id}: epoch ${of} (${elap})`;
+      return `Running ${job.run_id}: epoch ${of} (${elap})`;
+    }
     case "completed": return `Completed ${job.run_id}: ${job.committed_epochs} epochs`;
     case "cancelled": return `Cancelled ${job.run_id} at epoch ${of}`;
     case "failed": return `Failed ${job.run_id} (exit ${job.exit_code}) at epoch ${of}`;
@@ -116,7 +160,7 @@ export class NewRunDialog {
       regen: el("button", { type: "button", class: "icon", title: "new run id from the parameters" }, "auto"),
       seed: input({ type: "number", min: 0, step: 1, class: "mono" }),
       dice: el("button", { type: "button", class: "icon", title: "random seed" }, "dice"),
-      faceRes: el("select", {}, FACE_RES.map((n) => el("option", { value: n }, `N = ${n}  (${6 * n * n} cells)`))),
+      faceRes: el("select", {}, FACE_RES.map((n) => el("option", { value: n }, RES_LABEL[n] || `N = ${n}  (${6 * n * n} cells)`))),
       duration: input({ type: "number", min: 0, step: "any", class: "mono" }),
       dt: input({ type: "number", min: 0, step: "any", class: "mono" }),
       finisher: input({ type: "number", min: 0, max: MAX_FINISHER_STEPS, step: 1, class: "mono" }),
@@ -211,8 +255,14 @@ export class NewRunDialog {
       return;
     }
     const deep = Math.round(req.duration_myr / req.dt_myr);
+    const estSec = estimateRunSeconds(req);
+    const firstSec = Math.round((SEC_PER_EPOCH[req.face_res] || 1) * 2);
+    const slowTip = estSec >= 120
+      ? `\nNote: long run (~${formatDuration(estSec)} est., first epoch ~${formatDuration(firstSec)}). Use N=8 or N=16 to watch live growth quickly.`
+      : "";
     this.plan.textContent = `${deep} deep-time epochs x ${req.dt_myr} Myr + ${req.finisher_steps} finisher steps = ` +
-      `${expectedEpochs(req)} epochs on ${6 * req.face_res * req.face_res} cells, ${req.threads} thread${req.threads > 1 ? "s" : ""}`;
+      `${expectedEpochs(req)} epochs on ${6 * req.face_res * req.face_res} cells, ${req.threads} thread${req.threads > 1 ? "s" : ""} ` +
+      `(~${formatDuration(estSec)} est.)${slowTip}`;
   }
 
   showError(msg) {

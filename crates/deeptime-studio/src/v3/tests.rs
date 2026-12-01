@@ -2236,7 +2236,7 @@ fn launcher_reports_log_tails_and_cleans_up_after_a_failed_spawn() {
 const JOBS_HARNESS: &str = r#"
 import { ApiClient, ApiError } from "./api_client.js";
 import { ageMyr, cachedLoad, eraLabel, LruCache } from "./time_player.js";
-import { expectedEpochs, QUICK_STARTS, slugRunId, validateLaunch } from "./run_launcher.js";
+import { estimateRunSeconds, expectedEpochs, formatDuration, formatElapsed, QUICK_STARTS, slugRunId, validateLaunch } from "./run_launcher.js";
 const [, , base] = process.argv;
 const api = new ApiClient(base);
 await api.bootstrap();
@@ -2273,6 +2273,7 @@ await new Promise((r) => setTimeout(r, 0));
 out.cached = [loads, cache.has("bad")];
 out.age = ageMyr(3.15576e13 * 12.5);
 out.era = [eraLabel("deep_time").text, eraLabel("recent_finisher").text];
+out.est = [estimateRunSeconds(req), formatDuration(75), formatElapsed(1000, 1065 * 1000)];
 console.log(JSON.stringify(out));
 "#;
 
@@ -2337,5 +2338,6 @@ fn js_api_client_launches_and_cancels_jobs_against_the_interactive_server() {
         got["era"],
         serde_json::json!(["Deep Time", "Recent Finisher"])
     );
+    assert_eq!(got["est"], serde_json::json!([8, "1m 15s", "1:05"]));
     let _ = fs::remove_dir_all(&dir);
 }

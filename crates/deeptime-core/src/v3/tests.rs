@@ -673,3 +673,29 @@ fn marslike_finisher_checkpoints_endorheic_infinity_sills_cleanly() {
     let reloaded = store.load_read_model(report.final_epoch).unwrap();
     assert_eq!(reloaded.compute_planet_id(), report.final_planet_id);
 }
+
+#[test]
+fn checkpoint_roundtrips_infinite_polar_aridity_losslessly() {
+    let (_dir, store) = fresh_store("polar-aridity-inf");
+    let eng = CoupledEngine::new(
+        recipe(PresetKind::Earthlike, 11, 5.0, 1),
+        SerialExecutor,
+        Arc::new(NoopObserver),
+        Some(store.clone()),
+    )
+    .unwrap();
+    let mut env = store.load_checkpoint(0).unwrap();
+    assert!(!env.state.climate.aridity.is_empty());
+    env.state.climate.aridity[0] = f64::INFINITY;
+    env.state.epoch = 1;
+    let hash = store.save_checkpoint(&env).unwrap();
+    assert_eq!(store.checkpoint_hash(1).unwrap(), hash);
+    let back = store.load_checkpoint(1).unwrap();
+    assert!(back.state.climate.aridity[0].is_infinite());
+    assert!(back.state.climate.aridity[0].is_sign_positive());
+    assert_eq!(
+        back.state.climate.aridity[1..],
+        env.state.climate.aridity[1..]
+    );
+    let _ = eng;
+}
