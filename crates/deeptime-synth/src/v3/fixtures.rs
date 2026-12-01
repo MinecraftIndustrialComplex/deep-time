@@ -579,3 +579,311 @@ pub fn non_silicate_ice_specimen() -> DeepTimeResult<ReadModel> {
         Vec::new(),
     )
 }
+
+/// Planet-frame directions of the process specimen's mineral bodies and landforms (all on the
+/// `+Z` continent).
+pub const PROCESS_PORPHYRY_DIR: [f64; 3] = [0.10, 0.20, 1.0];
+pub const PROCESS_BIF_DIR: [f64; 3] = [0.20, 0.30, 1.0];
+pub const PROCESS_GOLD_DIR: [f64; 3] = [0.13, 0.33, 1.0];
+pub const PROCESS_COAL_DIR: [f64; 3] = [0.22, 0.18, 1.0];
+pub const PROCESS_VOLCANO_DIR: [f64; 3] = [0.30, 0.15, 1.0];
+pub const PROCESS_CRATER_DIR: [f64; 3] = [0.05, 0.32, 1.0];
+pub const PROCESS_KARST_DIR: [f64; 3] = [0.25, 0.25, 1.0];
+pub const PROCESS_CANYON_DIR: [f64; 3] = [0.16, 0.38, 1.0];
+pub const PROCESS_SALT_FLAT_DIR: [f64; 3] = [-1.0, -0.15, -0.4];
+/// Lake cell centre direction search anchor (the lake fills the cells nearest to it).
+pub const PROCESS_LAKE_DIR: [f64; 3] = [0.02, 0.12, 1.0];
+
+/// Two-age epoch 1 with the coupled engine's process planes (discharge, ice, lakes,
+/// evaporites, plate boundaries, precipitation, runoff, Koppen) plus engine-form mineral
+/// bodies (`0x0005_0001`) and landform records, so every process-conditioned synthesis term
+/// runs on a deterministic, fast fixture.
+pub fn process_specimen() -> DeepTimeResult<ReadModel> {
+    let mut m = two_age_specimen(1)?;
+    m.run_id = RunId(ContentHash::of_bytes(b"deeptime:fixture:process-specimen"));
+    let n = FIXTURE_FACE_RES as usize;
+    let cells = 6 * n * n;
+    let centers = cell_centers(FIXTURE_FACE_RES);
+    let elev: Vec<f64> = match &m.fields[&FIELD_ELEVATION].buffer {
+        FieldBuffer::F32(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        _ => unreachable!("fixture elevation is F32"),
+    };
+    let temp: Vec<f64> = match &m.fields[&FIELD_TEMP].buffer {
+        FieldBuffer::F32(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        _ => unreachable!("fixture temperature is F32"),
+    };
+    let register = |fc: &mut FieldCatalog, id: u32, name: &str, dtype: FieldDType| {
+        if fc.get_by_name(name).is_ok() {
+            return Ok(());
+        }
+        fc.register(FieldDesc {
+            id: FieldId(id),
+            name: name.to_string(),
+            dtype,
+            si_unit: "1".to_string(),
+            frame: FrameClass::Derived,
+            advection: AdvectionRule::None,
+            split_merge: SplitMergeRule::NotApplicable,
+            diff: DiffSemantics::ContinuousSubtract,
+            owner_stage: "fixture".to_string(),
+        })
+        .map(|_| ())
+    };
+    register(
+        &mut m.field_catalog,
+        105,
+        "tectonics.boundary_class",
+        FieldDType::U16,
+    )?;
+    register(
+        &mut m.field_catalog,
+        107,
+        "hydrology.evaporite_m",
+        FieldDType::F32,
+    )?;
+    let id_of = |m: &ReadModel, name: &str| m.field_catalog.get_by_name(name).map(|d| d.id);
+    let lake_anchor = unit3(PROCESS_LAKE_DIR);
+    let lake_cell = (0..cells)
+        .max_by(|&a, &b| dot3(centers[a], lake_anchor).total_cmp(&dot3(centers[b], lake_anchor)))
+        .expect("cells");
+    let ridge = unit3([0.35, 0.45, 1.0]);
+    let rift = unit3([-1.0, -0.2, -0.4]);
+    let wet = unit3([0.1, -0.2, 1.0]);
+    let mut discharge = vec![0f32; cells];
+    let mut ice = vec![0f32; cells];
+    let mut lake = vec![0f32; cells];
+    let mut evaporite = vec![0f32; cells];
+    let mut boundary = vec![0u16; cells];
+    let mut precip = vec![0f32; cells];
+    let mut runoff = vec![0f32; cells];
+    let mut koppen = vec![30u16; cells];
+    for c in 0..cells {
+        let d = centers[c];
+        let land = elev[c] >= 0.0;
+        let p = 1.0e-8 + 7.0e-8 * smoothstep(0.6, 0.95, dot3(d, wet));
+        precip[c] = p as f32;
+        runoff[c] = (0.35 * p) as f32;
+        if dot3(d, ridge) > 0.97 {
+            boundary[c] = 4;
+        } else if dot3(d, rift) > 0.93 && dot3(d, rift) < 0.97 {
+            boundary[c] = 5;
+        }
+        if !land {
+            continue;
+        }
+        discharge[c] = (400.0 + 9_000.0 * smoothstep(0.75, 0.98, dot3(d, wet))) as f32;
+        if d[1].abs() > 0.8 || elev[c] > 2_500.0 {
+            ice[c] = if d[1].abs() > 0.8 { 900.0 } else { 300.0 };
+        }
+        if c == lake_cell {
+            lake[c] = 45.0;
+        }
+        if dot3(d, unit3(PROCESS_SALT_FLAT_DIR)) > 0.985 {
+            evaporite[c] = 6.0;
+        }
+        let t = temp[c];
+        let annual = f64::from(precip[c]) * 3.155_76e10;
+        koppen[c] = if t < 262.0 {
+            29
+        } else if t < 271.0 {
+            28
+        } else if annual < 250.0 {
+            if t > 291.0 { 3 } else { 4 }
+        } else if t < 279.0 {
+            26
+        } else if t < 289.0 {
+            14
+        } else if annual > 1_500.0 {
+            0
+        } else {
+            2
+        };
+    }
+    let f32p = |id: FieldId, v: Vec<f32>| DenseFieldPlane {
+        field_id: id,
+        face_res: FIXTURE_FACE_RES,
+        buffer: FieldBuffer::F32(v),
+    };
+    let u16p = |id: FieldId, v: Vec<u16>| DenseFieldPlane {
+        field_id: id,
+        face_res: FIXTURE_FACE_RES,
+        buffer: FieldBuffer::U16(v),
+    };
+    for (name, plane) in [
+        ("hydrology.discharge_m3_s", 0usize),
+        ("hydrology.ice_thickness_m", 1),
+        ("hydrology.lake_depth_m", 2),
+        ("hydrology.evaporite_m", 3),
+        ("climate.precip_m_s", 4),
+        ("climate.runoff_m_s", 5),
+    ] {
+        let id = id_of(&m, name)?;
+        let values = match plane {
+            0 => discharge.clone(),
+            1 => ice.clone(),
+            2 => lake.clone(),
+            3 => evaporite.clone(),
+            4 => precip.clone(),
+            _ => runoff.clone(),
+        };
+        m.fields.insert(id, f32p(id, values));
+    }
+    for (name, values) in [
+        ("tectonics.boundary_class", boundary),
+        ("climate.koppen_class", koppen),
+    ] {
+        let id = id_of(&m, name)?;
+        m.fields.insert(id, u16p(id, values));
+    }
+
+    let t = m.sim_time_s;
+    let birth = t - 5.0 * MYR_S;
+    let shale = formation("fixture:fm", 3);
+    let gneiss = formation("fixture:fm", 1);
+    let sandstone = formation("fixture:fm", 2);
+    let event = formation("fixture:event", 77);
+    let body = AnchoredKindId(0x0005_0001);
+    let records = vec![
+        (
+            header(
+                "fixture:body",
+                1,
+                body,
+                PROCESS_PORPHYRY_DIR,
+                2_500.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({
+                "kind": "porphyry_cu_au", "host_formation_id": shale.0, "offset_m": 60.0,
+                "thickness_m": 40.0, "original_tonnage_kg": 2.0e10,
+                "irreversible_eroded_kg": 2.0e9,
+                "provenance": {"source_event": event.0, "energy_driver": 2u64,
+                    "pathway_structure": 3u64, "trap_formation": shale.0,
+                    "preservation_note": "fixture"},
+                "parent_deposit_id": null,
+            }),
+        ),
+        (
+            header(
+                "fixture:body",
+                2,
+                body,
+                PROCESS_BIF_DIR,
+                3_000.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({
+                "deposit_kind": "bif", "top_depth_m": 30.0, "bottom_depth_m": 110.0,
+                "grade": 0.8, "products": ["c:iron"],
+                "body": {"shape": "lens", "rx_m": 4_000.0, "ry_m": 2_000.0, "yaw_deg": 30.0},
+            }),
+        ),
+        (
+            header(
+                "fixture:body",
+                3,
+                body,
+                PROCESS_GOLD_DIR,
+                1_500.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({
+                "kind": "orogenic_au", "host_formation_id": gneiss.0, "offset_m": 7_000.0,
+                "thickness_m": 8.0, "original_tonnage_kg": 5.0e8,
+                "irreversible_eroded_kg": 0.0,
+            }),
+        ),
+        (
+            header(
+                "fixture:body",
+                4,
+                body,
+                PROCESS_COAL_DIR,
+                2_000.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({
+                "kind": "coal", "host_formation_id": sandstone.0, "offset_m": 100.0,
+                "thickness_m": 12.0, "original_tonnage_kg": 3.0e10,
+                "irreversible_eroded_kg": 0.0,
+            }),
+        ),
+        (
+            header(
+                "fixture:landform",
+                1,
+                AnchoredKindId(0x0002_0001),
+                PROCESS_VOLCANO_DIR,
+                20_000.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({
+                "kind": "stratovolcano", "height_above_basement_m": 2_400.0,
+                "base_radius_m": 20_000.0, "profile_exponent": 1.6,
+                "caldera_diameter_m": 3_000.0,
+                "gully": {"eroded_fraction": 0.1, "basin_count": 12.0, "amplitude_m": 120.0},
+            }),
+        ),
+        (
+            header(
+                "fixture:landform",
+                2,
+                AnchoredKindId(0x0002_0002),
+                PROCESS_CRATER_DIR,
+                18_000.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({
+                "final_diameter_m": 12_000.0, "final_depth_m": 900.0, "rim_height_m": 300.0,
+                "central_peak_diameter_m": 2_000.0, "relief_fraction": 1.0,
+            }),
+        ),
+        (
+            header(
+                "fixture:landform",
+                3,
+                AnchoredKindId(0x0002_0003),
+                PROCESS_KARST_DIR,
+                9_000.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({ "tower_relief_m": 150.0, "tower_width_m": 300.0 }),
+        ),
+        (
+            header(
+                "fixture:landform",
+                4,
+                AnchoredKindId(0x0003_0001),
+                PROCESS_CANYON_DIR,
+                15_000.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({ "incision_m": 600.0, "discharge_m3_s": 900.0 }),
+        ),
+        (
+            header(
+                "fixture:landform",
+                5,
+                AnchoredKindId(0x0003_0004),
+                PROCESS_SALT_FLAT_DIR,
+                40_000.0,
+                birth,
+                None,
+            ),
+            serde_json::json!({ "evaporite_m": 8.0 }),
+        ),
+    ];
+    for (h, p) in records {
+        m.anchored_payloads.insert(h.stable_id, p);
+        m.anchored_headers.push(h);
+    }
+    Ok(m)
+}

@@ -256,6 +256,10 @@ impl SdfModifier {
         self.bounds
     }
 
+    pub fn id(self) -> StableId {
+        self.id
+    }
+
     fn contains(self, mut p: [f64; 3]) -> bool {
         if !self.bounds.contains(p) {
             return false;

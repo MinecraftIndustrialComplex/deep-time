@@ -22,18 +22,36 @@
 //! | [`ANCHORED_KIND_DIP_DOMAIN`] | `dip_deg`, `azimuth_deg` (from the record's `tangent_east` toward north) | `strata_dips` |
 //! | [`ANCHORED_KIND_INTRUSIVE_CONTACT`] | `material`, `top_depth_m` | `faults` |
 //!
-//! Records of these kinds with a missing or malformed payload fail construction. Records whose
-//! `death_time_s <= sim_time_s` are tombstones: kept in the model for history, not rendered.
-//! Other kinds (volcano, ruin, ...) carry no voxel geometry in this evaluator.
+//! | [`ANCHORED_KIND_MINERAL_BODY`] | engine `DepositState` (see [`super::minerals`]) | `wonders` |
+//! | landforms `0x0002_0001..=0x0002_0008`, `0x0003_0001..=0x0003_0007` | see [`super::landforms`] | `wonders` |
+//!
+//! Records of the first three kinds with a missing or malformed payload fail construction.
+//! Mineral bodies and landforms parse optional fields with documented defaults and fail only on
+//! a present non-finite number. Records whose `death_time_s <= sim_time_s` are tombstones: kept
+//! in the model for history, not rendered. Other kinds carry no voxel geometry.
+//!
+//! The process-conditioned terms (relief amplification, inland water and ice, smoothed cell
+//! borders, lithology-aware caves) follow [`SynthesisConfig`]; see [`super::landscape`].
 
 use super::bvh::{DisplacedSupport, FaceSpatialBvh};
+use super::climate::ClimateSample;
+use super::landforms::{LandformEffect, LandformSpec, is_landform_kind};
+use super::landscape::{
+    AMP_NEG_MAX_M, AMP_POS_MAX_M, ColumnProcess, ColumnWater, InlandWater, Landscape,
+    RIVER_MAX_DEPTH_BLOCKS, SynthesisConfig, cave_threshold_shift,
+};
 use super::math::{
     angle_between, cross3, dot3, fbm3, norm3, scale3, sin_cos, splitmix64, sub3, unit3,
 };
+use super::minerals::{
+    ANCHORED_KIND_MINERAL_BODY, BodyScale, MineralBodySpec, OreCommodity, OreZones, body_depths,
+    column_zones,
+};
 use super::projection::{
     ProjectedPoint, RadialMap, WorldProjection, dir_to_face_xi_eta, elev_m_to_y, face_point,
-    guarded_interfaces,
+    guarded_interfaces, y_to_elev_m,
 };
+use super::sdf::{SdfModifier, VerticalWarp};
 use deeptime_live::LiveOverlaySnapshot;
 use deeptime_live::TracerClass;
 use deeptime_model::{
@@ -90,6 +108,8 @@ pub struct VoxelMaterial {
     pub material_id: Option<MaterialId>,
     pub formation_id: StableId,
     pub ore_grade: f32,
+    /// Commodity of an ore voxel (`None` for barren rock and for generic legacy ore).
+    pub ore_commodity: Option<OreCommodity>,
     pub is_cave: bool,
     pub temperature_k: f32,
     pub fallout_kg_m2: f32,
@@ -102,6 +122,7 @@ impl VoxelMaterial {
             && self.material_id == other.material_id
             && self.formation_id == other.formation_id
             && self.ore_grade.to_bits() == other.ore_grade.to_bits()
+            && self.ore_commodity == other.ore_commodity
             && self.is_cave == other.is_cave
             && self.fallout_kg_m2.to_bits() == other.fallout_kg_m2.to_bits()
     }
@@ -112,6 +133,7 @@ impl VoxelMaterial {
             material_id: None,
             formation_id: StableId(0),
             ore_grade: 0.0,
+            ore_commodity: None,
             is_cave: false,
             temperature_k,
             fallout_kg_m2: 0.0,
@@ -124,6 +146,9 @@ pub(super) struct CrustHost {
     material: Option<MaterialId>,
     formation: StableId,
     ore_grade: f32,
+    ore_commodity: Option<OreCommodity>,
+    /// Fraction of voxels of this host that keep their ore, in 1/65536 (`u16::MAX` = all).
+    ore_density: u16,
 }
 
 impl CrustHost {
@@ -131,6 +156,17 @@ impl CrustHost {
         self.material == other.material
             && self.formation == other.formation
             && self.ore_grade.to_bits() == other.ore_grade.to_bits()
+            && self.ore_commodity == other.ore_commodity
+            && self.ore_density == other.ore_density
+    }
+
+    /// `true` when voxels of this host draw their ore one by one (no uniform run identity).
+    pub(super) fn is_dithered(self) -> bool {
+        self.ore_grade > 0.0 && self.ore_density != u16::MAX
+    }
+
+    pub(super) fn material(self) -> Option<MaterialId> {
+        self.material
     }
 }
 
@@ -142,6 +178,18 @@ pub struct OreHit {
     pub top_depth_m: f64,
     pub bottom_depth_m: f64,
     pub material: Option<MaterialId>,
+    pub commodity: Option<OreCommodity>,
+    /// Zoned body geometry of an engine mineral body (`None` for uniform legacy lenses).
+    pub zones: Option<OreZones>,
+}
+
+/// Cap rock under a constructional or depositional landform (volcanic edifice, dome, reef,
+/// evaporite), from the surface down to `thickness_m`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapLayer {
+    pub material: MaterialId,
+    pub formation: StableId,
+    pub thickness_m: f64,
 }
 
 /// Intrusive contact hit for one column.
@@ -179,6 +227,25 @@ pub struct BaseColumnSample {
     pub contact: Option<ContactHit>,
     pub extension_heat_flux_w_m2: f64,
     pub extension_density_offset_kg_m3: f64,
+    /// Smooth macro surface (bilinear field plus detail noise) before process terms (m).
+    pub macro_elevation_m: f64,
+    /// Top voxel of the ocean or inland fill (`ocean_floor_y` when the column has none).
+    pub fill_top_y: i32,
+    /// Frozen voxels at the top of an inland fill (all of a glacier).
+    pub fill_ice_voxels: i32,
+    pub inland: Option<InlandWater>,
+    /// Baked perennial snow voxels above the bed or the glacier.
+    pub snowcap_voxels: i32,
+    /// Elevation change (m) of the bed relative to the macro surface; strata, contacts and
+    /// ore keep their depths below the macro surface.
+    pub strata_shift_m: f64,
+    pub cap: Option<CapLayer>,
+    /// Extra cave propensity from karst and volcanic landforms (0..1).
+    pub cave_bias: f32,
+    /// Per-column key of dithered ore draws.
+    pub ore_seed: u64,
+    /// Canonical lattice coordinates of the block centre (landform SDF voids).
+    pub canonical_xz: [f64; 2],
 }
 
 impl BaseColumnSample {
@@ -272,6 +339,14 @@ enum FeatureShape {
         top_m: f64,
         bottom_m: f64,
         material: Option<MaterialId>,
+        commodity: Option<OreCommodity>,
+    },
+    Body {
+        spec: MineralBodySpec,
+        anchor_cell: usize,
+    },
+    Landform {
+        spec: LandformSpec,
     },
     Dip {
         tan_dip: f64,
@@ -287,7 +362,8 @@ enum FeatureShape {
 struct Feature {
     stable_id: StableId,
     pos: [f64; 3],
-    footprint_m: f64,
+    /// Realized support radius in blocks (scale rule and slope widening applied).
+    footprint_blocks: f64,
     rule: GeometryScaleRule,
     shape: FeatureShape,
 }
@@ -309,7 +385,7 @@ enum Node {
 
 /// Four-node bilinear stencil on the `ReadModel` cubed sphere.
 #[derive(Clone, Copy, Debug)]
-struct Stencil {
+pub(super) struct Stencil {
     nodes: [Node; 4],
     ti: f64,
     tj: f64,
@@ -317,7 +393,7 @@ struct Stencil {
 
 impl Stencil {
     #[inline]
-    fn blend(&self, v: impl Fn(usize) -> f64) -> f64 {
+    pub(super) fn blend(&self, v: impl Fn(usize) -> f64) -> f64 {
         let at = |n: Node| match n {
             Node::Cell(c) => v(c),
             Node::Corner([a, b, c]) => (v(a) + v(b) + v(c)) / 3.0,
@@ -349,7 +425,21 @@ pub struct MaterialEvaluator {
     cave_seed: u64,
     has_fluid: bool,
     m_nominal: f64,
+    landscape: Landscape,
+    /// `(hi, lo)` per-cell planes of the conservative surface envelope (inland fill on top).
+    envelope_planes: Option<(Vec<f32>, Vec<f32>)>,
+    envelope_hi_margin_m: f64,
+    envelope_lo_margin_m: f64,
+    precip: Option<FieldId>,
+    koppen: Option<FieldId>,
+    /// Subsurface voids of landforms (lava tubes, karst caves, cenote shafts) as SDF carves in
+    /// the canonical lattice, applied only to bedrock at least `SDF_VOID_COVER` voxels below
+    /// the column's solid top so they never change a top, a fill, or a cover span.
+    landform_sdf: Vec<SdfModifier>,
 }
+
+/// Voxels of rock always left above a landform void.
+pub(super) const SDF_VOID_COVER: i32 = 3;
 
 fn layer_formation(layer: InteriorLayerKind) -> StableId {
     let code = match layer {
@@ -400,8 +490,65 @@ fn plane_f64(buf: &FieldBuffer, idx: usize) -> f64 {
     }
 }
 
+/// Cell containing direction `d` on an `n`-resolution cubed sphere.
+fn locate_cell(n: i64, d: [f64; 3]) -> usize {
+    let (face, xi, eta) = dir_to_face_xi_eta(d);
+    let nf = n as f64;
+    let i = (((xi + 1.0) * 0.5 * nf).floor() as i64).clamp(0, n - 1);
+    let j = (((eta + 1.0) * 0.5 * nf).floor() as i64).clamp(0, n - 1);
+    ((face as i64 * n + j) * n + i) as usize
+}
+
+/// Cell `(face, i, j)`; indices outside the face resolve through the neighbouring face.
+fn grid_cell_of(n: i64, face: usize, i: i64, j: i64) -> usize {
+    if (0..n).contains(&i) && (0..n).contains(&j) {
+        return ((face as i64 * n + j) * n + i) as usize;
+    }
+    let nf = n as f64;
+    let xi = -1.0 + (i as f64 + 0.5) * 2.0 / nf;
+    let eta = -1.0 + (j as f64 + 0.5) * 2.0 / nf;
+    locate_cell(n, face_point(face, xi, eta))
+}
+
+/// The four edge neighbours of cell `c`.
+fn cell_neighbours(n: i64, c: usize) -> [usize; 4] {
+    let c = c as i64;
+    let face = (c / (n * n)) as usize;
+    let j = (c / n) % n;
+    let i = c % n;
+    [
+        grid_cell_of(n, face, i - 1, j),
+        grid_cell_of(n, face, i + 1, j),
+        grid_cell_of(n, face, i, j - 1),
+        grid_cell_of(n, face, i, j + 1),
+    ]
+}
+
+/// Largest realized slope of a landform flank (blocks up per block across).
+const MAX_LANDFORM_SLOPE: f64 = 1.2;
+/// Smallest half-thickness of a rendered mineral body, in land voxels.
+const MIN_BODY_HALF_THICKNESS_VOXELS: f64 = 1.5;
+
+fn playa_formation() -> StableId {
+    static ID: LazyLock<StableId> =
+        LazyLock::new(|| StableId::derive_u64("deeptime:playa-evaporite", 0, 0, 0));
+    *ID
+}
+
 impl MaterialEvaluator {
+    /// Evaluator with [`SynthesisConfig::for_model`]: process-conditioned terms run exactly when
+    /// the model publishes the coupled engine's process planes.
     pub fn new(model: Arc<ReadModel>, projection: WorldProjection) -> DeepTimeResult<Self> {
+        let config = SynthesisConfig::for_model(&model);
+        Self::with_config(model, projection, config)
+    }
+
+    /// Evaluator with an explicit synthesis configuration.
+    pub fn with_config(
+        model: Arc<ReadModel>,
+        projection: WorldProjection,
+        config: SynthesisConfig,
+    ) -> DeepTimeResult<Self> {
         model.spec.validate()?;
         let n = model.face_res as i64;
         if n < 2 {
@@ -514,12 +661,16 @@ impl MaterialEvaluator {
         }
 
         let policy = projection.realization().scale_policy;
+        let m_nominal = projection.meters_per_unit_nominal();
+        let land_m = projection.vertical().land_m_per_unit;
         let mut features = Vec::new();
         for h in &model.anchored_headers {
             let shape_kind = h.kind_id;
             if shape_kind != ANCHORED_KIND_ORE_DEPOSIT
                 && shape_kind != ANCHORED_KIND_DIP_DOMAIN
                 && shape_kind != ANCHORED_KIND_INTRUSIVE_CONTACT
+                && shape_kind != ANCHORED_KIND_MINERAL_BODY
+                && !is_landform_kind(shape_kind)
             {
                 continue;
             }
@@ -551,12 +702,43 @@ impl MaterialEvaluator {
                     })?;
                 model.material_catalog.resolve(name)
             };
-            let (rule, shape) = if shape_kind == ANCHORED_KIND_ORE_DEPOSIT {
+            let mut footprint_m = h.footprint_radius_m;
+            let mut slope_blocks = 0.0;
+            let (rule, shape) = if shape_kind == ANCHORED_KIND_MINERAL_BODY {
+                let spec = MineralBodySpec::parse(payload, id, h.footprint_radius_m)?;
+                footprint_m = spec.rx_m.max(spec.ry_m);
+                (
+                    policy.wonders,
+                    FeatureShape::Body {
+                        spec,
+                        anchor_cell: locate_cell(n, pos),
+                    },
+                )
+            } else if is_landform_kind(shape_kind) {
+                let Some(spec) = LandformSpec::parse(
+                    shape_kind,
+                    payload,
+                    id,
+                    h.footprint_radius_m,
+                    &model.material_catalog,
+                )?
+                else {
+                    continue;
+                };
+                footprint_m = spec.outer_m;
+                slope_blocks = spec.slope_footprint_blocks(land_m, MAX_LANDFORM_SLOPE);
+                (policy.wonders, FeatureShape::Landform { spec })
+            } else if shape_kind == ANCHORED_KIND_ORE_DEPOSIT {
                 let material = if payload.get("material").is_some() {
                     Some(resolve("material")?)
                 } else {
                     None
                 };
+                let commodity = payload
+                    .get("primary_commodity")
+                    .or_else(|| payload.get("commodity"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(OreCommodity::from_name);
                 let top_m = payload_f64(payload, "top_depth_m", id)?;
                 let bottom_m = payload_f64(payload, "bottom_depth_m", id)?;
                 if bottom_m <= top_m {
@@ -571,6 +753,7 @@ impl MaterialEvaluator {
                         top_m,
                         bottom_m,
                         material,
+                        commodity,
                     },
                 )
             } else if shape_kind == ANCHORED_KIND_DIP_DOMAIN {
@@ -611,10 +794,13 @@ impl MaterialEvaluator {
                     },
                 )
             };
+            let footprint_blocks = (footprint_m / m_nominal)
+                .max(rule.min_footprint_units)
+                .max(slope_blocks);
             features.push(Feature {
                 stable_id: id,
                 pos,
-                footprint_m: h.footprint_radius_m,
+                footprint_blocks,
                 rule,
                 shape,
             });
@@ -629,9 +815,59 @@ impl MaterialEvaluator {
             overlay_epoch: 0,
         };
         let run = u64::from_le_bytes(model.run_id.0.0[..8].try_into().expect("8 bytes"));
-        let m_nominal = projection.meters_per_unit_nominal();
         let feature_bvh = Self::build_feature_bvh(&projection, &features, m_nominal, r_model)?;
-        Ok(Self {
+        let landscape = Landscape::new(
+            &model,
+            config,
+            run,
+            m_nominal,
+            land_m,
+            &|c| cell_neighbours(n, c),
+            &model.fields[&elevation].buffer,
+            climate_temp.map(|id| &model.fields[&id].buffer),
+        );
+
+        // Conservative surface envelopes: inland fills sit above the bed, and every process
+        // term, landform and channel adds a bounded offset.
+        let elev_buf = &model.fields[&elevation].buffer;
+        let max_elev = (0..cells)
+            .map(|c| plane_f64(elev_buf, c))
+            .fold(0.0f64, f64::max);
+        let (mut raise, mut cut) = (0.0f64, 0.0f64);
+        for f in &features {
+            if let FeatureShape::Landform { spec } = f.shape {
+                raise = raise.max(spec.raise_m);
+                cut = cut.max(spec.cut_m);
+                if let super::landforms::LandformShape::Fjord { water_depth_m } = spec.shape {
+                    cut = cut.max(water_depth_m + max_elev);
+                }
+            }
+        }
+        let mut hi_extra = raise;
+        let mut lo_extra = cut;
+        if config.amplification {
+            hi_extra += AMP_POS_MAX_M;
+            lo_extra += AMP_NEG_MAX_M;
+        }
+        let envelope_planes = if config.inland_water {
+            let w = &landscape.water;
+            let at = |v: &Option<Vec<f32>>, c: usize| v.as_ref().map_or(0.0, |v| f64::from(v[c]));
+            let hi = (0..cells)
+                .map(|c| (plane_f64(elev_buf, c) + at(&w.ice_m, c) + at(&w.lake_depth_m, c)) as f32)
+                .collect();
+            let lo = (0..cells)
+                .map(|c| (plane_f64(elev_buf, c) - at(&w.lake_depth_m, c)) as f32)
+                .collect();
+            hi_extra += 3.0 * land_m;
+            lo_extra += (RIVER_MAX_DEPTH_BLOCKS + 3.0) * land_m;
+            Some((hi, lo))
+        } else {
+            None
+        };
+        let precip = check_plane(super::landscape::PRECIP, false)?;
+        let koppen = check_plane(super::landscape::KOPPEN, false)?
+            .filter(|id| matches!(model.fields[id].buffer, FieldBuffer::U16(_)));
+        let mut evaluator = Self {
             has_fluid: model.spec.ocean_water_mass_kg > 0.0,
             detail_seed: splitmix64(run ^ 0x5EED_DE7A_11ED),
             cave_seed: splitmix64(run ^ 0xCA7E_5EED),
@@ -647,7 +883,129 @@ impl MaterialEvaluator {
             feature_bvh,
             channels,
             m_nominal,
+            landscape,
+            envelope_planes,
+            envelope_hi_margin_m: DETAIL_AMPLITUDE_M + hi_extra,
+            envelope_lo_margin_m: DETAIL_AMPLITUDE_M + lo_extra,
+            precip,
+            koppen,
+            landform_sdf: Vec::new(),
+        };
+        evaluator.landform_sdf = evaluator.build_landform_sdf()?;
+        Ok(evaluator)
+    }
+
+    /// Builds the subsurface landform voids in the canonical lattice. A void whose anchor
+    /// blocks leave the record's face tile, or whose ground is under water, is skipped.
+    fn build_landform_sdf(&self) -> DeepTimeResult<Vec<SdfModifier>> {
+        use super::landforms::LandformShape;
+        let mut out = Vec::new();
+        for f in &self.features {
+            let FeatureShape::Landform { spec } = f.shape else {
+                continue;
+            };
+            let (cbx, cbz) = self.projection.dir_to_block(f.pos);
+            let Ok(center) = self.projection.block_to_sphere(cbx, cbz) else {
+                continue;
+            };
+            if (center.canonical_bx, center.canonical_bz) != (cbx, cbz) {
+                continue;
+            }
+            // A dry anchor block at canonical offset `(dx, dz)` and its solid top.
+            let ground = |dx: f64, dz: f64| -> Option<([f64; 2], i32)> {
+                let (bx, bz) = (cbx + dx.round() as i64, cbz + dz.round() as i64);
+                let p = self.projection.block_to_sphere(bx, bz).ok()?;
+                if (p.canonical_bx, p.canonical_bz) != (bx, bz) || p.face != center.face {
+                    return None;
+                }
+                let base = self.base_column_at(&p).ok()?;
+                (base.fluid.is_none() && base.inland.is_none())
+                    .then_some(([bx as f64 + 0.5, bz as f64 + 0.5], base.ocean_floor_y))
+            };
+            let r = f.footprint_blocks;
+            let az = (spec.seed >> 11) as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU;
+            let id = |k: u64| StableId::derive_u64("deeptime:landform-void", f.stable_id.0, 0, k);
+            match spec.shape {
+                LandformShape::Volcano { .. } => {
+                    for k in 0..2u64 {
+                        let (sa, ca) = sin_cos(az + k as f64 * 2.4);
+                        let (Some((a, ya)), Some((b, yb))) = (
+                            ground(0.3 * r * ca, 0.3 * r * sa),
+                            ground(0.75 * r * ca, 0.75 * r * sa),
+                        ) else {
+                            continue;
+                        };
+                        let warp = VerticalWarp::new(spec.seed ^ k, 2.0, 24.0)?;
+                        out.push(SdfModifier::lava_tube(
+                            id(k),
+                            [a[0], f64::from(ya - 7) + 0.5, a[1]],
+                            [b[0], f64::from(yb - 7) + 0.5, b[1]],
+                            2.5,
+                            Some(warp),
+                        )?);
+                    }
+                }
+                LandformShape::Karst { .. } => {
+                    for k in 0..3u64 {
+                        let (sa, ca) = sin_cos(az + k as f64 * std::f64::consts::TAU / 3.0);
+                        let Some((c, y)) = ground(0.3 * r * ca, 0.3 * r * sa) else {
+                            continue;
+                        };
+                        out.push(SdfModifier::karst_void(
+                            id(k),
+                            [c[0], f64::from(y - 16) + 0.5, c[1]],
+                            [10.0, 4.0, 6.0],
+                        )?);
+                    }
+                }
+                LandformShape::Cenote { .. } => {
+                    if let Some((c, y)) = ground(0.0, 0.0) {
+                        let w = (0.5 * r).clamp(2.0, 12.0);
+                        out.push(SdfModifier::karst_void(
+                            id(0),
+                            [c[0], f64::from(y - 14) + 0.5, c[1]],
+                            [w, 9.0, w],
+                        )?);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.sort_unstable_by_key(|m| m.id());
+        Ok(out)
+    }
+
+    pub(super) fn landform_sdf(&self) -> &[SdfModifier] {
+        &self.landform_sdf
+    }
+
+    /// Applies the landform voids to a crust voxel of a column.
+    fn apply_landform_sdf(
+        &self,
+        base: &BaseColumnSample,
+        by: i32,
+        v: VoxelMaterial,
+    ) -> VoxelMaterial {
+        if v.kind != VoxelKind::Bedrock || v.is_cave || by > base.ocean_floor_y - SDF_VOID_COVER {
+            return v;
+        }
+        let p = [
+            base.canonical_xz[0],
+            f64::from(by) + 0.5,
+            base.canonical_xz[1],
+        ];
+        self.landform_sdf.iter().fold(v, |acc, m| {
+            if m.bounds().contains(p) {
+                m.apply(p, acc, None)
+            } else {
+                acc
+            }
         })
+    }
+
+    /// The synthesis configuration this evaluator runs.
+    pub fn synthesis_config(&self) -> SynthesisConfig {
+        self.landscape.config
     }
 
     pub fn model(&self) -> &Arc<ReadModel> {
@@ -707,24 +1065,14 @@ impl MaterialEvaluator {
     // ReadModel grid access
     // -----------------------------------------------------------------------------------------
 
-    fn locate(&self, d: [f64; 3]) -> usize {
-        let (face, xi, eta) = dir_to_face_xi_eta(d);
-        let n = self.n as f64;
-        let i = (((xi + 1.0) * 0.5 * n).floor() as i64).clamp(0, self.n - 1);
-        let j = (((eta + 1.0) * 0.5 * n).floor() as i64).clamp(0, self.n - 1);
-        ((face as i64 * self.n + j) * self.n + i) as usize
+    pub(super) fn locate(&self, d: [f64; 3]) -> usize {
+        locate_cell(self.n, d)
     }
 
     /// Cell `(face, i, j)`; indices outside the face resolve to the neighbouring face's cell
     /// containing the ghost-cell centre direction.
     fn grid_cell(&self, face: usize, i: i64, j: i64) -> usize {
-        if (0..self.n).contains(&i) && (0..self.n).contains(&j) {
-            return ((face as i64 * self.n + j) * self.n + i) as usize;
-        }
-        let n = self.n as f64;
-        let xi = -1.0 + (i as f64 + 0.5) * 2.0 / n;
-        let eta = -1.0 + (j as f64 + 0.5) * 2.0 / n;
-        self.locate(face_point(face, xi, eta))
+        grid_cell_of(self.n, face, i, j)
     }
 
     /// Stencil node `(face, i, j)` with `i, j in [-1, N]`: a cell, an edge ghost, or a corner
@@ -753,7 +1101,7 @@ impl MaterialEvaluator {
         )
     }
 
-    fn stencil(&self, dir: [f64; 3]) -> Stencil {
+    pub(super) fn stencil(&self, dir: [f64; 3]) -> Stencil {
         let (face, fi, fj) = self.stencil_coords(dir);
         let (i, j) = (fi.floor() as i64, fj.floor() as i64);
         Stencil {
@@ -824,6 +1172,49 @@ impl MaterialEvaluator {
         self.base_column_with_candidates(p, None, 0.0)
     }
 
+    /// Climate at block `(bx, y, bz)` (see [`super::climate`]).
+    pub fn climate_at(&self, bx: i64, y: i32, bz: i64) -> DeepTimeResult<ClimateSample> {
+        let base = self.evaluate_base_column(bx, bz)?;
+        Ok(self.column_climate(&base, y))
+    }
+
+    /// Climate of an evaluated base column at height `y`.
+    pub fn column_climate(&self, base: &BaseColumnSample, y: i32) -> ClimateSample {
+        let vb = self.projection.vertical();
+        let st = self.stencil(base.dir_unit);
+        let precip = self.precip.map(|id| {
+            let b = self.plane(id);
+            // m/s of water to mm/yr.
+            st.blend(|c| plane_f64(b, c)) * 1_000.0 * 31_557_600.0
+        });
+        let koppen = self.koppen_at(base);
+        let surface = if base.fluid.is_some() {
+            0.0
+        } else if base.fill_top_y > base.ocean_floor_y {
+            y_to_elev_m(vb, base.fill_top_y as f64 + 1.0)
+        } else {
+            base.elevation_m
+        };
+        let altitude = y_to_elev_m(vb, y as f64 + 0.5);
+        super::climate::estimate(
+            base.dir_unit,
+            surface,
+            altitude,
+            f64::from(base.surface_temp_k),
+            precip,
+            koppen,
+            base.fluid.is_some(),
+        )
+    }
+
+    /// Published Koppen code of the column's categorical cell.
+    pub fn koppen_at(&self, base: &BaseColumnSample) -> Option<u16> {
+        self.koppen.and_then(|id| match self.plane(id) {
+            FieldBuffer::U16(v) => v.get(base.cell as usize).copied(),
+            _ => None,
+        })
+    }
+
     pub(super) fn feature_bvh(&self) -> &FaceSpatialBvh {
         &self.feature_bvh
     }
@@ -836,7 +1227,7 @@ impl MaterialEvaluator {
     ) -> DeepTimeResult<FaceSpatialBvh> {
         let vb = projection.vertical();
         let supports = features.iter().enumerate().flat_map(|(index, f)| {
-            let footprint = (f.footprint_m / m_nominal).max(f.rule.min_footprint_units);
+            let footprint = f.footprint_blocks;
             let isotropic = f.rule.isotropic_in_realized_units;
             let cylindrical = projection.kind() == ProjectionKind::Cylindrical;
             // The net chart Jacobian has operator norm at most 2 * nominal.
@@ -887,14 +1278,14 @@ impl MaterialEvaluator {
     ) -> DeepTimeResult<BaseColumnSample> {
         let dir = p.dir_unit;
         let st = self.stencil(dir);
-        let cell = self.locate(dir);
-        let elev_buf = self.plane(self.elevation);
-        let elevation_m = st.blend(|c| plane_f64(elev_buf, c)) + self.detail_m(dir);
-        let elevation_m = if elevation_offset_m == 0.0 {
-            elevation_m
+        let cfg = self.landscape.config;
+        let cell = if cfg.smooth_borders {
+            self.locate(self.landscape.dithered_dir(dir))
         } else {
-            elevation_m + elevation_offset_m
+            self.locate(dir)
         };
+        let elev_buf = self.plane(self.elevation);
+        let macro_elevation_m = st.blend(|c| plane_f64(elev_buf, c)) + self.detail_m(dir);
 
         let interior = {
             let prof = &self.model.interior;
@@ -910,36 +1301,12 @@ impl MaterialEvaluator {
                 mantle_temp_k: f(|p| p.mantle_temp_k),
             }
         };
-        let surface_temp_k = match self.climate_temp {
+        let mut surface_temp_k = match self.climate_temp {
             Some(id) => {
                 let b = self.plane(id);
                 st.blend(|c| plane_f64(b, c)) as f32
             }
             None => interior.surface_temp_k,
-        };
-        let surface_material = match self.rock {
-            Some(id) => match self.plane(id) {
-                FieldBuffer::U16(v) => MaterialId(v[cell]),
-                _ => unreachable!("validated as U16 at construction"),
-            },
-            None => self.model.strata[cell].top_material().ok_or_else(|| {
-                DeepTimeError::unknown_material(&format!(
-                    "column cell {cell} has neither surface.rock_id nor a surviving stratum"
-                ))
-            })?,
-        };
-        let (surface_y, ocean_floor_y) = self.surface_ys(elevation_m);
-        let radial = self.radial_map(elevation_m, &interior)?;
-        let (moho, _, cmb, icb) = guarded_interfaces(&interior);
-        let iface_y = |d: f64| (radial.y_at_depth(d) - 0.5).floor() as i32;
-        let fluid = if self.has_fluid && ocean_floor_y < self.projection.vertical().sea_level_y {
-            Some(if surface_temp_k as f64 > FREEZING_K {
-                VoxelKind::Water
-            } else {
-                VoxelKind::Ice
-            })
-        } else {
-            None
         };
 
         // Anchored features under the total ScalePolicy.
@@ -953,17 +1320,24 @@ impl MaterialEvaluator {
         let (east, north) = self.projection.local_basis(dir);
         let mut dip_offset_m = 0.0;
         let mut ore: Option<OreHit> = None;
+        let mut body: Option<(usize, f64, f64)> = None;
         let mut contact: Option<ContactHit> = None;
+        let mut landform = LandformEffect::default();
+        let mut any_landform = false;
         let vb = self.projection.vertical();
         for i in 0..candidates.map_or(self.features.len(), <[usize]>::len) {
-            let f = &self.features[candidates.map_or(i, |indices| indices[i])];
+            let index = candidates.map_or(i, |indices| indices[i]);
+            let f = &self.features[index];
             if candidates.is_some()
                 && match f.shape {
                     FeatureShape::Contact { .. } => contact.is_some(),
                     FeatureShape::Ore { grade, .. } => {
                         ore.is_some_and(|hit| grade.max(0.0) as f32 <= hit.grade)
                     }
-                    FeatureShape::Dip { .. } => false,
+                    FeatureShape::Body { spec, .. } => {
+                        ore.is_some_and(|hit| spec.grade.max(0.0) as f32 <= hit.grade)
+                    }
+                    FeatureShape::Dip { .. } | FeatureShape::Landform { .. } => false,
                 }
             {
                 continue;
@@ -983,7 +1357,20 @@ impl MaterialEvaluator {
             } else {
                 theta * r / self.m_nominal
             };
-            let footprint = (f.footprint_m / self.m_nominal).max(f.rule.min_footprint_units);
+            let mut footprint = f.footprint_blocks;
+            if let FeatureShape::Body { spec, .. } = f.shape
+                && spec.rx_m != spec.ry_m
+                && tn >= 1e-15
+            {
+                // Elliptical plan: scale the support along the column's metric direction.
+                let (sy, cy) = sin_cos(spec.yaw_rad);
+                let d = (de * de + dn * dn).sqrt();
+                let (u, v) = ((de * cy + dn * sy) / d, (dn * cy - de * sy) / d);
+                let ru = spec.rx_m.max(spec.ry_m);
+                let radius = 1.0
+                    / (u * u / (spec.rx_m * spec.rx_m) + v * v / (spec.ry_m * spec.ry_m)).sqrt();
+                footprint *= radius / ru;
+            }
             let w = bump(r_blocks / footprint);
             if w <= 0.0 {
                 continue;
@@ -994,6 +1381,7 @@ impl MaterialEvaluator {
                     top_m,
                     bottom_m,
                     material,
+                    commodity,
                 } => {
                     let g = (grade * w) as f32;
                     if ore.is_none_or(|o| g > o.grade) {
@@ -1003,8 +1391,46 @@ impl MaterialEvaluator {
                             top_depth_m: top_m,
                             bottom_depth_m: bottom_m,
                             material,
+                            commodity,
+                            zones: None,
                         });
+                        body = None;
                     }
+                }
+                FeatureShape::Body { spec, .. } => {
+                    let g = (spec.grade * w) as f32;
+                    if ore.is_none_or(|o| g > o.grade) {
+                        ore = Some(OreHit {
+                            stable_id: f.stable_id,
+                            grade: g,
+                            top_depth_m: 0.0,
+                            bottom_depth_m: 0.0,
+                            material: None,
+                            commodity: spec.commodity,
+                            zones: None,
+                        });
+                        let (sy, cy) = sin_cos(spec.yaw_rad);
+                        body = Some((index, r_blocks / footprint, dn * cy - de * sy));
+                    }
+                }
+                FeatureShape::Landform { spec } => {
+                    let d = (de * de + dn * dn).sqrt();
+                    let dirn = if d > 0.0 {
+                        (de / d, dn / d)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    spec.eval(
+                        f.stable_id,
+                        r_blocks / footprint,
+                        dirn,
+                        dir,
+                        r,
+                        macro_elevation_m,
+                        vb.land_m_per_unit,
+                        &mut landform,
+                    );
+                    any_landform = true;
                 }
                 FeatureShape::Dip { tan_dip, dip_dir } => {
                     let x_m = dot3(sub3(dir, f.pos), dip_dir) * r;
@@ -1024,6 +1450,205 @@ impl MaterialEvaluator {
             }
         }
 
+        // Surface: macro field, process-conditioned relief, landforms, optional mesoscale.
+        let mut elevation_m = macro_elevation_m;
+        if cfg.amplification
+            && let Some(d) = &self.landscape.derived
+        {
+            let b = |v: &[f32]| st.blend(|c| f64::from(v[c]));
+            let process = ColumnProcess {
+                relief_m: b(&d.relief_m),
+                orogen: b(&d.orogen),
+                rift: b(&d.rift),
+                glacial: b(&d.glacial),
+                fluvial: b(&d.fluvial),
+                sediment_m: b(&d.sediment_m),
+                contrast: b(&d.contrast),
+            };
+            let amp = self
+                .landscape
+                .amplify(dir, macro_elevation_m, &process, dip_offset_m);
+            if amp != 0.0 {
+                elevation_m += amp * (1.0 - landform.suppress);
+            }
+        }
+        if landform.offset_m != 0.0 {
+            elevation_m += landform.offset_m;
+        }
+        let elevation_m = if elevation_offset_m == 0.0 {
+            elevation_m
+        } else {
+            elevation_m + elevation_offset_m
+        };
+
+        // Inland water, ice sheets, rivers and playas reshape the bed.
+        let mut elevation_m = elevation_m;
+        let mut fill_m = None;
+        let mut inland = None;
+        let mut playa_m = 0.0;
+        if cfg.inland_water {
+            let w = &self.landscape.water;
+            let b =
+                |v: &Option<Vec<f32>>| v.as_ref().map_or(0.0, |v| st.blend(|c| f64::from(v[c])));
+            let presence = b(&w.lake_mask);
+            let water = ColumnWater {
+                ice_m: b(&w.ice_m),
+                lake_presence: presence,
+                lake_level_m: if presence > 0.0 {
+                    b(&w.lake_level_m) / presence
+                } else {
+                    0.0
+                },
+                lake_depth_m: if presence > 0.0 {
+                    b(&w.lake_depth_m) / presence
+                } else {
+                    0.0
+                },
+                discharge: b(&w.discharge).max(0.0),
+                evaporite_m: b(&w.evaporite_m).max(0.0),
+            };
+            let shaped = self.landscape.shape_water(
+                dir,
+                macro_elevation_m,
+                elevation_m,
+                &water,
+                self.has_fluid,
+                landform.cenote_level_m,
+            );
+            elevation_m = shaped.bed_m;
+            fill_m = shaped.fill_m;
+            inland = shaped.kind;
+            playa_m = shaped.playa_m;
+        }
+        if cfg.amplification {
+            // Lapse the air above relief that rose or fell relative to the macro surface.
+            let lift = elevation_m.max(0.0) - macro_elevation_m.max(0.0);
+            surface_temp_k = (f64::from(surface_temp_k) - 0.0065 * lift) as f32;
+        }
+
+        let cap = match landform.cap {
+            Some(material) if landform.cap_m > 0.0 => Some(CapLayer {
+                material,
+                formation: landform.cap_formation,
+                thickness_m: landform.cap_m,
+            }),
+            _ => match self.landscape.halite {
+                Some(material) if playa_m > 0.0 => Some(CapLayer {
+                    material,
+                    formation: playa_formation(),
+                    thickness_m: playa_m,
+                }),
+                _ => None,
+            },
+        };
+        let surface_material = match (cap, self.rock) {
+            (Some(c), _) => c.material,
+            (None, Some(id)) => match self.plane(id) {
+                FieldBuffer::U16(v) => MaterialId(v[cell]),
+                _ => unreachable!("validated as U16 at construction"),
+            },
+            (None, None) => self.model.strata[cell].top_material().ok_or_else(|| {
+                DeepTimeError::unknown_material(&format!(
+                    "column cell {cell} has neither surface.rock_id nor a surviving stratum"
+                ))
+            })?,
+        };
+        let shaped = cfg.any() || any_landform;
+        let strata_shift_m = if shaped {
+            (elevation_m - elevation_offset_m) - macro_elevation_m
+        } else {
+            0.0
+        };
+
+        let (ocean_surface_y, ocean_floor_y) = self.surface_ys(elevation_m);
+        let radial = self.radial_map(elevation_m, &interior)?;
+        let (moho, _, cmb, icb) = guarded_interfaces(&interior);
+        let iface_y = |d: f64| (radial.y_at_depth(d) - 0.5).floor() as i32;
+        let ocean = self.has_fluid && ocean_floor_y < vb.sea_level_y;
+        let fluid = if ocean {
+            Some(if surface_temp_k as f64 > FREEZING_K {
+                VoxelKind::Water
+            } else {
+                VoxelKind::Ice
+            })
+        } else {
+            None
+        };
+
+        // Inland fill and perennial snow above the bed.
+        let mut fill_top_y = if ocean {
+            ocean_surface_y
+        } else {
+            ocean_floor_y
+        };
+        let mut fill_ice_voxels = 0;
+        if ocean {
+            inland = None;
+        } else if let (Some(top_m), Some(kind)) = (fill_m, inland) {
+            let y = elev_m_to_y(vb, top_m).floor();
+            let top = if kind == InlandWater::Glacier {
+                y
+            } else {
+                y - 1.0
+            };
+            let top = top.clamp(vb.min_y as f64, vb.max_y as f64) as i32;
+            if top > ocean_floor_y {
+                fill_top_y = top;
+                let depth = top - ocean_floor_y;
+                fill_ice_voxels = if kind == InlandWater::Glacier {
+                    depth
+                } else if f64::from(surface_temp_k) <= FREEZING_K {
+                    (1 + ((FREEZING_K - f64::from(surface_temp_k)) / 8.0) as i32).min(depth)
+                } else {
+                    0
+                };
+            } else {
+                inland = None;
+            }
+        } else {
+            inland = None;
+        }
+        let snowcap_voxels = if cfg.inland_water
+            && !ocean
+            && (inland.is_none() || inland == Some(InlandWater::Glacier))
+            && surface_temp_k < 265.0
+        {
+            1.min(vb.max_y - fill_top_y.max(ocean_floor_y))
+        } else {
+            0
+        };
+        let surface_y = if ocean {
+            ocean_surface_y
+        } else {
+            fill_top_y.max(ocean_floor_y) + snowcap_voxels
+        };
+
+        // Zoned mineral body intervals of the winning body in this column.
+        if let (Some((index, rho, along)), Some(hit)) = (body, ore.as_mut())
+            && let FeatureShape::Body { spec, anchor_cell } = self.features[index].shape
+        {
+            let depths = body_depths(
+                &spec,
+                &self.model.strata[cell],
+                Some(&self.model.strata[anchor_cell]),
+            );
+            let scale = BodyScale {
+                min_half_thickness_m: MIN_BODY_HALF_THICKNESS_VOXELS * vb.land_m_per_unit,
+                voxel_m: vb.land_m_per_unit,
+            };
+            let zones = column_zones(&spec, hit.grade, rho, along, depths, &scale);
+            let (mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (a, b) in zones.intervals() {
+                if a <= b {
+                    top = top.min(a);
+                    bottom = bottom.max(b);
+                }
+            }
+            hit.top_depth_m = top;
+            hit.bottom_depth_m = bottom;
+            hit.zones = Some(zones);
+        }
+
         let mut ext_heat = 0.0;
         let mut ext_rho = 0.0;
         for ch in &self.channels {
@@ -1033,6 +1658,9 @@ impl MaterialEvaluator {
             ext_rho += v * ch.density_offset_kg_m3;
         }
 
+        let ore_seed = splitmix64(
+            dir[0].to_bits() ^ dir[1].to_bits().rotate_left(21) ^ dir[2].to_bits().rotate_left(42),
+        );
         Ok(BaseColumnSample {
             dir_unit: dir,
             cell: cell as u32,
@@ -1052,6 +1680,16 @@ impl MaterialEvaluator {
             contact,
             extension_heat_flux_w_m2: ext_heat,
             extension_density_offset_kg_m3: ext_rho,
+            macro_elevation_m,
+            fill_top_y,
+            fill_ice_voxels,
+            inland,
+            snowcap_voxels,
+            strata_shift_m,
+            cap,
+            cave_bias: landform.cave_bias as f32,
+            ore_seed,
+            canonical_xz: [p.canonical_bx as f64 + 0.5, p.canonical_bz as f64 + 0.5],
         })
     }
 
@@ -1089,7 +1727,9 @@ impl MaterialEvaluator {
         let ov = overlay.map(|s| self.overlay_at(s, base.dir_unit));
         let (mut snow_voxels, mut sea_ice_voxels) = (0, 0);
         if let Some(o) = &ov {
-            if base.fluid.is_none() && o.snow_depth_m >= MIN_REALIZED_COVER_M {
+            // Live snow settles on land, glaciers and frozen inland water, never on open water.
+            let settles = base.inland.is_none() || base.fill_ice_voxels > 0;
+            if base.fluid.is_none() && settles && o.snow_depth_m >= MIN_REALIZED_COVER_M {
                 snow_voxels = ((o.snow_depth_m as f64 / vb.land_m_per_unit).ceil() as i32).max(1);
                 snow_voxels = snow_voxels.min(vb.max_y - base.surface_y);
             }
@@ -1181,7 +1821,6 @@ impl MaterialEvaluator {
         compiled: Option<(CrustHost, bool)>,
     ) -> VoxelMaterial {
         let base = &col.base;
-        let vb = self.projection.vertical();
         let air_t = col.overlay.map_or(base.surface_temp_k, |o| o.temp_k);
         let top_fallout = |mut v: VoxelMaterial| {
             if by == col.surface_y {
@@ -1190,14 +1829,18 @@ impl MaterialEvaluator {
             v
         };
         if by > base.ocean_floor_y {
-            let sea_top = vb.sea_level_y - 1;
-            if let Some(fluid) = base.fluid
-                && by <= sea_top
-            {
-                let kind = if fluid == VoxelKind::Water && by > sea_top - col.sea_ice_voxels {
-                    VoxelKind::Ice
-                } else {
-                    fluid
+            if by <= base.fill_top_y {
+                let kind = match base.fluid {
+                    // Ocean: the fill top is the sea surface.
+                    Some(fluid) => {
+                        if fluid == VoxelKind::Water && by > base.fill_top_y - col.sea_ice_voxels {
+                            VoxelKind::Ice
+                        } else {
+                            fluid
+                        }
+                    }
+                    None if by > base.fill_top_y - base.fill_ice_voxels => VoxelKind::Ice,
+                    None => VoxelKind::Water,
                 };
                 return top_fallout(VoxelMaterial {
                     kind,
@@ -1223,17 +1866,28 @@ impl MaterialEvaluator {
             InteriorLayerKind::Crust => {
                 let temp = base.crust_temperature(depth, sample.temperature_k);
                 let (host, cave) = compiled.unwrap_or_else(|| {
+                    let host = self.crust_host(base, depth);
                     let below = base.radial.surface_y - y;
                     let cave = base.fluid.is_none()
                         && (CAVE_MIN_DEPTH_BLOCKS..=CAVE_MAX_DEPTH_BLOCKS).contains(&below)
-                        && self.cave_at_depth(base.dir_unit, y);
-                    (self.crust_host(base, depth), cave)
+                        && self.cave_at(base, y, host.material);
+                    (host, cave)
                 });
                 let CrustHost {
                     material,
                     formation,
-                    ore_grade,
+                    mut ore_grade,
+                    mut ore_commodity,
+                    ore_density,
                 } = host;
+                if ore_grade > 0.0 && ore_density != u16::MAX {
+                    // Disseminated zones keep a deterministic fraction of their voxels.
+                    let draw = splitmix64(base.ore_seed ^ (by as i64 as u64)) & 0xFFFF;
+                    if draw >= u64::from(ore_density) {
+                        ore_grade = 0.0;
+                        ore_commodity = None;
+                    }
+                }
                 let kind = match material {
                     Some(m) if self.is_ice[m.0 as usize] => VoxelKind::Ice,
                     _ => VoxelKind::Bedrock,
@@ -1244,19 +1898,26 @@ impl MaterialEvaluator {
                         material_id: None,
                         formation_id: formation,
                         ore_grade: 0.0,
+                        ore_commodity: None,
                         is_cave: true,
                         temperature_k: temp,
                         fallout_kg_m2: 0.0,
                     }
                 } else {
-                    VoxelMaterial {
+                    let rock = VoxelMaterial {
                         kind,
                         material_id: material,
                         formation_id: formation,
                         ore_grade,
+                        ore_commodity,
                         is_cave: false,
                         temperature_k: temp,
                         fallout_kg_m2: 0.0,
+                    };
+                    if self.landform_sdf.is_empty() {
+                        rock
+                    } else {
+                        self.apply_landform_sdf(base, by, rock)
                     }
                 }
             }
@@ -1269,6 +1930,7 @@ impl MaterialEvaluator {
                 material_id: None,
                 formation_id: layer_formation(layer),
                 ore_grade: 0.0,
+                ore_commodity: None,
                 is_cave: false,
                 temperature_k: sample.temperature_k,
                 fallout_kg_m2: 0.0,
@@ -1277,26 +1939,56 @@ impl MaterialEvaluator {
         top_fallout(v)
     }
 
+    /// Crust host at `depth` below the solid surface. Every decision is a threshold on
+    /// `depth` (the cap) or on `depth - strata_shift_m` (contacts, strata, ore zones), which the
+    /// compiled host runs cut with the same comparisons.
     pub(super) fn crust_host(&self, base: &BaseColumnSample, depth: f64) -> CrustHost {
+        if let Some(cap) = base.cap
+            && depth < cap.thickness_m
+        {
+            return CrustHost {
+                material: Some(cap.material),
+                formation: cap.formation,
+                ore_grade: 0.0,
+                ore_commodity: None,
+                ore_density: u16::MAX,
+            };
+        }
+        let depth = depth - base.strata_shift_m;
         let (mut material, mut formation) = match base.contact {
             Some(c) if depth >= c.top_depth_m => (Some(c.material), c.stable_id),
             _ => self.stratum(base, depth - base.dip_offset_m),
         };
         let mut ore_grade = 0.0;
-        if let Some(o) = base.ore
-            && depth >= o.top_depth_m
-            && depth <= o.bottom_depth_m
-        {
-            ore_grade = o.grade;
-            if o.material.is_some() {
-                material = o.material;
-                formation = o.stable_id;
+        let mut ore_commodity = None;
+        let mut ore_density = u16::MAX;
+        if let Some(o) = base.ore {
+            match o.zones {
+                None => {
+                    if depth >= o.top_depth_m && depth <= o.bottom_depth_m {
+                        ore_grade = o.grade;
+                        ore_commodity = o.commodity;
+                        if o.material.is_some() {
+                            material = o.material;
+                            formation = o.stable_id;
+                        }
+                    }
+                }
+                Some(z) => {
+                    if let Some((grade, commodity, density)) = z.at(depth) {
+                        ore_grade = grade;
+                        ore_commodity = commodity.unwrap_or(o.commodity);
+                        ore_density = density;
+                    }
+                }
             }
         }
         CrustHost {
             material,
             formation,
             ore_grade,
+            ore_commodity,
+            ore_density,
         }
     }
 
@@ -1327,13 +2019,32 @@ impl MaterialEvaluator {
         (None, basement_formation())
     }
 
-    pub(super) fn cave_at_depth(&self, dir: [f64; 3], y: f64) -> bool {
+    /// Cave decision of the crust voxel centred at `y` with host `material`. Legacy
+    /// configurations use one lithology-blind threshold; with `lithology_caves` the threshold
+    /// follows the host class (karst and evaporites cave most, loose sediment never) and the
+    /// column's landform cave bias (karst fields, lava-tube flanks).
+    pub(super) fn cave_at(
+        &self,
+        base: &BaseColumnSample,
+        y: f64,
+        material: Option<MaterialId>,
+    ) -> bool {
         let rule = self.projection.realization().scale_policy.caves;
         let wavelength = (4.0 * rule.min_footprint_units).max(16.0);
         let sea = self.projection.vertical().sea_level_y as f64;
         let radius_blocks = self.model.body_params.radius_m / self.m_nominal + (y - sea);
-        super::math::value_noise3(self.cave_seed, scale3(dir, radius_blocks / wavelength))
-            > CAVE_THRESHOLD
+        let n = super::math::value_noise3(
+            self.cave_seed,
+            scale3(base.dir_unit, radius_blocks / wavelength),
+        );
+        if !self.landscape.config.lithology_caves {
+            return n > CAVE_THRESHOLD;
+        }
+        let shift = material.map_or(
+            cave_threshold_shift(super::landscape::CaveClass::Crystalline),
+            |m| cave_threshold_shift(self.landscape.cave_classes[m.0 as usize]),
+        );
+        n > CAVE_THRESHOLD + shift - 0.1 * f64::from(base.cave_bias)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1433,9 +2144,18 @@ impl MaterialEvaluator {
         let elev = self.plane(self.elevation);
         for row in j[0] - 2..=j[1] + 3 {
             for col in i[0] - 2..=i[1] + 3 {
-                let v = plane_f64(elev, self.grid_cell(face, col, row));
-                *lo = lo.min(v);
-                *hi = hi.max(v);
+                let c = self.grid_cell(face, col, row);
+                match &self.envelope_planes {
+                    None => {
+                        let v = plane_f64(elev, c);
+                        *lo = lo.min(v);
+                        *hi = hi.max(v);
+                    }
+                    Some((top, bottom)) => {
+                        *lo = lo.min(f64::from(bottom[c]));
+                        *hi = hi.max(f64::from(top[c]));
+                    }
+                }
             }
         }
     }
@@ -1443,8 +2163,8 @@ impl MaterialEvaluator {
     /// Converts an elevation envelope into a conservative `surface_y` envelope.
     fn envelope_to_y(&self, lo: f64, hi: f64) -> (f32, f32) {
         let margin = 1e-6 * (lo.abs().max(hi.abs()) + 1.0);
-        let (min_y, _) = self.surface_ys(lo - DETAIL_AMPLITUDE_M - margin);
-        let (max_y, _) = self.surface_ys(hi + DETAIL_AMPLITUDE_M + margin);
+        let (min_y, _) = self.surface_ys(lo - self.envelope_lo_margin_m - margin);
+        let (max_y, _) = self.surface_ys(hi + self.envelope_hi_margin_m + margin);
         (min_y as f32, max_y as f32)
     }
 

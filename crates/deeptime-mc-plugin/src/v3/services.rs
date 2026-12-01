@@ -9,8 +9,11 @@
 //! memory, and a release racing a reader cannot free data the reader still uses.
 //! `src/v3/services_v3.h` declares this ABI. `tests/services_v3_layout.rs` checks it.
 use super::{LeasedPlanetView, PlanetGenerationKey, host};
-use deeptime_model::{DeepTimeError, DeepTimeResult, ErrorCode, InteriorLayerKind};
-use deeptime_synth::v3::ANCHORED_KIND_ORE_DEPOSIT;
+use deeptime_model::{AnchoredHeader, DeepTimeError, DeepTimeResult, ErrorCode, InteriorLayerKind};
+use deeptime_synth::v3::{
+    ANCHORED_KIND_MINERAL_BODY, ANCHORED_KIND_ORE_DEPOSIT, InlandWater, OreCommodity,
+    is_landform_kind, landform_slug, mineral_body_info,
+};
 use mic_native_rt::services::{publish as publish_table, version};
 use std::{
     collections::HashMap,
@@ -236,18 +239,179 @@ pub struct Site {
     pub dir: [f64; 3],
     pub radius_m: f64,
 }
+
+/// Site category flags of the filtered queries.
+pub const SITE_DEPOSITS: u32 = 1;
+pub const SITE_LANDFORMS: u32 = 2;
+
+/// Rich site metadata. NaN marks an unknown float; zero an unknown ID or commodity.
+#[repr(C)]
+pub struct SiteInfo {
+    pub id: u64,
+    pub dir: [f64; 3],
+    pub radius_m: f64,
+    pub birth_time_s: f64,
+    /// Remaining tonnage (kg) of a deposit.
+    pub tonnage_kg: f64,
+    /// Forming causal event (deposit provenance source event).
+    pub forming_event: u64,
+    pub kind_id: u32,
+    /// `OreCommodity` code of the primary commodity.
+    pub commodity: u16,
+    /// `SITE_DEPOSITS` or `SITE_LANDFORMS`.
+    pub category: u16,
+    pub grade: f32,
+    pub top_depth_m: f32,
+    pub bottom_depth_m: f32,
+    pub reserved: f32,
+}
+
 #[repr(C)]
 pub struct SitesService {
     pub count: unsafe extern "C" fn(Lease, *mut usize) -> u32,
     pub get: unsafe extern "C" fn(Lease, usize, *mut Site) -> u32,
+    /// Minor 1: filtered count, rich metadata and JSON (see `services_v3.h`).
+    pub count_filtered: unsafe extern "C" fn(Lease, u32, *mut usize) -> u32,
+    pub get_info: unsafe extern "C" fn(Lease, u32, usize, *mut SiteInfo) -> u32,
+    pub get_json: unsafe extern "C" fn(Lease, u32, usize, *mut c_char, usize, *mut usize) -> u32,
 }
-/// Ore deposits alive at the pinned geological age.
-fn sites(v: &LeasedPlanetView) -> impl Iterator<Item = &deeptime_model::AnchoredHeader> {
-    v.model.anchored_headers.iter().filter(|h| {
-        h.kind_id == ANCHORED_KIND_ORE_DEPOSIT
-            && h.birth_time_s <= v.model.sim_time_s
-            && h.death_time_s.is_none_or(|t| t > v.model.sim_time_s)
-    })
+
+fn alive(v: &LeasedPlanetView, h: &AnchoredHeader) -> bool {
+    h.birth_time_s <= v.model.sim_time_s && h.death_time_s.is_none_or(|t| t > v.model.sim_time_s)
+}
+
+fn is_deposit(h: &AnchoredHeader) -> bool {
+    h.kind_id == ANCHORED_KIND_ORE_DEPOSIT || h.kind_id == ANCHORED_KIND_MINERAL_BODY
+}
+
+/// Ore deposits (legacy anchored ore and engine mineral bodies) alive at the pinned age.
+fn sites(v: &LeasedPlanetView) -> impl Iterator<Item = &AnchoredHeader> {
+    filtered_sites(v, SITE_DEPOSITS)
+}
+
+/// Alive sites of the requested categories: deposits first, then landforms, each in record
+/// order.
+fn filtered_sites(v: &LeasedPlanetView, flags: u32) -> impl Iterator<Item = &AnchoredHeader> {
+    let headers = &v.model.anchored_headers;
+    let deposits = headers
+        .iter()
+        .filter(move |h| flags & SITE_DEPOSITS != 0 && is_deposit(h) && alive(v, h));
+    let landforms = headers
+        .iter()
+        .filter(move |h| flags & SITE_LANDFORMS != 0 && is_landform_kind(h.kind_id) && alive(v, h));
+    deposits.chain(landforms)
+}
+
+/// Alive site headers of the requested categories, in the order the filtered C queries use.
+pub fn site_headers(v: &LeasedPlanetView, flags: u32) -> DeepTimeResult<Vec<&AnchoredHeader>> {
+    check_flags(flags)?;
+    Ok(filtered_sites(v, flags).collect())
+}
+
+fn check_flags(flags: u32) -> DeepTimeResult<()> {
+    if flags == 0 || flags & !(SITE_DEPOSITS | SITE_LANDFORMS) != 0 {
+        return Err(DeepTimeError::invalid_config("unknown site category flags"));
+    }
+    Ok(())
+}
+
+/// Metadata and JSON description of one site.
+pub fn describe_site(
+    v: &LeasedPlanetView,
+    h: &AnchoredHeader,
+) -> DeepTimeResult<(SiteInfo, serde_json::Value)> {
+    let payload = v.model.anchored_payloads.get(&h.stable_id);
+    let lat = h.pos_unit[1].clamp(-1.0, 1.0).asin().to_degrees();
+    let lon = (-h.pos_unit[2]).atan2(h.pos_unit[0]).to_degrees();
+    let mut info = SiteInfo {
+        id: h.stable_id.0,
+        dir: h.pos_unit,
+        radius_m: h.footprint_radius_m,
+        birth_time_s: h.birth_time_s,
+        tonnage_kg: f64::NAN,
+        forming_event: 0,
+        kind_id: h.kind_id.0,
+        commodity: 0,
+        category: SITE_DEPOSITS as u16,
+        grade: f32::NAN,
+        top_depth_m: f32::NAN,
+        bottom_depth_m: f32::NAN,
+        reserved: 0.0,
+    };
+    let mut json = serde_json::json!({
+        "id": h.stable_id.0,
+        "kind_id": h.kind_id.0,
+        "lat_deg": lat,
+        "lon_deg": lon,
+        "radius_m": h.footprint_radius_m,
+        "birth_time_s": h.birth_time_s,
+    });
+    let empty = serde_json::Value::Null;
+    let payload_ref = payload.unwrap_or(&empty);
+    if h.kind_id == ANCHORED_KIND_MINERAL_BODY {
+        let b = mineral_body_info(payload_ref, h.stable_id, h.footprint_radius_m)?;
+        info.commodity = b.commodity.map_or(0, OreCommodity::code);
+        info.grade = b.grade as f32;
+        info.tonnage_kg = b.remaining_tonnage_kg.unwrap_or(f64::NAN);
+        info.forming_event = b.forming_event.map_or(0, |e| e.0);
+        info.top_depth_m = b.top_depth_m.map_or(f32::NAN, |x| x as f32);
+        info.bottom_depth_m = b.bottom_depth_m.map_or(f32::NAN, |x| x as f32);
+        json["category"] = "deposit".into();
+        json["site_kind"] = "mineral_body".into();
+        json["deposit_type"] = b.deposit_kind.clone().into();
+        json["primary_commodity"] = b.commodity.map(OreCommodity::name).into();
+        json["products"] = b
+            .products
+            .iter()
+            .map(|c| c.name())
+            .collect::<Vec<_>>()
+            .into();
+        json["grade"] = b.grade.into();
+        json["tonnage_kg"] = b.remaining_tonnage_kg.into();
+        json["original_tonnage_kg"] = b.original_tonnage_kg.into();
+        json["forming_event"] = b.forming_event.map(|e| e.0).into();
+        json["host_formation_id"] = b.host_formation_id.map(|e| e.0).into();
+        json["body_shape"] = b.shape.into();
+        json["top_depth_m"] = b.top_depth_m.into();
+        json["bottom_depth_m"] = b.bottom_depth_m.into();
+    } else if h.kind_id == ANCHORED_KIND_ORE_DEPOSIT {
+        let num = |k: &str| payload_ref.get(k).and_then(serde_json::Value::as_f64);
+        let commodity = payload_ref
+            .get("primary_commodity")
+            .or_else(|| payload_ref.get("commodity"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(OreCommodity::from_name);
+        info.commodity = commodity.map_or(0, OreCommodity::code);
+        info.grade = num("grade").map_or(f32::NAN, |g| g as f32);
+        info.top_depth_m = num("top_depth_m").map_or(f32::NAN, |x| x as f32);
+        info.bottom_depth_m = num("bottom_depth_m").map_or(f32::NAN, |x| x as f32);
+        json["category"] = "deposit".into();
+        json["site_kind"] = "ore_deposit".into();
+        json["deposit_type"] = payload_ref
+            .get("material")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        json["primary_commodity"] = commodity.map(OreCommodity::name).into();
+        json["products"] = commodity.map(|c| vec![c.name()]).unwrap_or_default().into();
+        json["grade"] = num("grade").into();
+        json["top_depth_m"] = num("top_depth_m").into();
+        json["bottom_depth_m"] = num("bottom_depth_m").into();
+    } else {
+        info.category = SITE_LANDFORMS as u16;
+        json["category"] = "landform".into();
+        json["site_kind"] = landform_slug(h.kind_id).into();
+        if let Some(obj) = payload_ref.as_object() {
+            // Scalar descriptors only: the full payload carries internal model state.
+            let mut fields = serde_json::Map::new();
+            for (k, val) in obj {
+                if val.is_number() || val.is_string() || val.is_boolean() {
+                    fields.insert(k.clone(), val.clone());
+                }
+            }
+            json["fields"] = serde_json::Value::Object(fields);
+        }
+    }
+    Ok((info, json))
 }
 unsafe extern "C" fn sites_count(p: Lease, out: *mut usize) -> u32 {
     status(|| unsafe {
@@ -268,6 +432,58 @@ unsafe extern "C" fn site(p: Lease, index: usize, out: *mut Site) -> u32 {
             dir: s.pos_unit,
             radius_m: s.footprint_radius_m,
         });
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn sites_count_filtered(p: Lease, flags: u32, out: *mut usize) -> u32 {
+    status(|| unsafe {
+        check_flags(flags)?;
+        let v = view(p)?;
+        let count = filtered_sites(&v, flags).count();
+        output(out)?.write(count);
+        Ok(())
+    })
+}
+fn nth_site(v: &LeasedPlanetView, flags: u32, index: usize) -> DeepTimeResult<&AnchoredHeader> {
+    check_flags(flags)?;
+    filtered_sites(v, flags)
+        .nth(index)
+        .ok_or_else(|| DeepTimeError::invalid_config("site index out of range"))
+}
+unsafe extern "C" fn site_info(p: Lease, flags: u32, index: usize, out: *mut SiteInfo) -> u32 {
+    status(|| unsafe {
+        let v = view(p)?;
+        let out = output(out)?;
+        let (info, _) = describe_site(&v, nth_site(&v, flags, index)?)?;
+        out.write(info);
+        Ok(())
+    })
+}
+/// Writes the NUL-terminated JSON of a site into `buf` (capacity `cap` bytes) and its length
+/// without the NUL into `len`. A short buffer returns BUDGET_EXCEEDED with the needed length
+/// in `len` and writes nothing into `buf`.
+unsafe extern "C" fn site_json(
+    p: Lease,
+    flags: u32,
+    index: usize,
+    buf: *mut c_char,
+    cap: usize,
+    len: *mut usize,
+) -> u32 {
+    status(|| unsafe {
+        let v = view(p)?;
+        let len = output(len)?;
+        let (_, json) = describe_site(&v, nth_site(&v, flags, index)?)?;
+        let text = serde_json::to_string(&json)
+            .map_err(|e| DeepTimeError::invalid_config(e.to_string()))?;
+        len.write(text.len());
+        if text.len() >= cap {
+            return Err(DeepTimeError::budget_exceeded("site JSON buffer too small"));
+        }
+        let buf = output(buf)?;
+        std::ptr::copy_nonoverlapping(text.as_ptr().cast::<c_char>(), buf, text.len());
+        buf.add(text.len()).write(0);
         Ok(())
     })
 }
@@ -397,6 +613,9 @@ pub static DYNAMICS: DynamicsService = DynamicsService {
 pub static SITES: SitesService = SitesService {
     count: sites_count,
     get: site,
+    count_filtered: sites_count_filtered,
+    get_info: site_info,
+    get_json: site_json,
 };
 pub static PROJECTION: ProjectionService = ProjectionService {
     block_to_sphere: project,
@@ -408,12 +627,94 @@ pub static PROVINCES: ProvincesService = ProvincesService {
 };
 pub static INTERIOR: InteriorService = InteriorService { sample: interior };
 
+/// `DtMcClimate::flags` bits.
+pub const CLIMATE_OCEAN: u16 = 1;
+pub const CLIMATE_INLAND_WATER: u16 = 2;
+pub const CLIMATE_GLACIER: u16 = 4;
+pub const CLIMATE_KOPPEN_KNOWN: u16 = 8;
+pub const CLIMATE_PRECIP_KNOWN: u16 = 16;
+
+/// Climate at a block (see `deeptime_synth::v3::climate`).
+#[repr(C)]
+pub struct Climate {
+    pub latitude_rad: f64,
+    pub longitude_rad: f64,
+    pub surface_elevation_m: f64,
+    pub altitude_m: f64,
+    pub temp_k: f32,
+    pub surface_temp_k: f32,
+    pub seasonal_amplitude_k: f32,
+    pub precip_mm_yr: f32,
+    pub aridity_index: f32,
+    /// Koppen code (`0 = Af` .. `29 = EF`, `30 = ocean`), `0xFFFF` when unknown.
+    pub koppen: u16,
+    pub flags: u16,
+    pub monthly_temp_k: [f32; 12],
+    pub monthly_precip_mm: [f32; 12],
+}
+#[repr(C)]
+pub struct ClimateService {
+    pub sample: unsafe extern "C" fn(Lease, i64, i32, i64, *mut Climate) -> u32,
+}
+/// Fills a `Climate` for block `(x, y, z)`; `y` must lie inside the vertical budget.
+pub fn climate_sample(v: &LeasedPlanetView, x: i64, y: i32, z: i64) -> DeepTimeResult<Climate> {
+    let vb = v.evaluator.projection().vertical();
+    if y < vb.min_y || y > vb.max_y {
+        return Err(DeepTimeError::invalid_config(
+            "y outside the vertical budget",
+        ));
+    }
+    let base = v.evaluator.evaluate_base_column(wrap_x(v, x), z)?;
+    let c = v.evaluator.column_climate(&base, y);
+    let mut flags = 0;
+    if base.fluid.is_some() {
+        flags |= CLIMATE_OCEAN;
+    }
+    match base.inland {
+        Some(InlandWater::Glacier) => flags |= CLIMATE_GLACIER,
+        Some(_) => flags |= CLIMATE_INLAND_WATER,
+        None => {}
+    }
+    if c.koppen.is_some() {
+        flags |= CLIMATE_KOPPEN_KNOWN;
+    }
+    if !c.precip_mm_yr.is_nan() {
+        flags |= CLIMATE_PRECIP_KNOWN;
+    }
+    Ok(Climate {
+        latitude_rad: c.latitude_rad,
+        longitude_rad: c.longitude_rad,
+        surface_elevation_m: c.surface_elevation_m,
+        altitude_m: c.altitude_m,
+        temp_k: c.temp_k,
+        surface_temp_k: c.surface_temp_k,
+        seasonal_amplitude_k: c.seasonal_amplitude_k,
+        precip_mm_yr: c.precip_mm_yr,
+        aridity_index: c.aridity_index,
+        koppen: c.koppen.unwrap_or(0xFFFF),
+        flags,
+        monthly_temp_k: c.monthly_temp_k,
+        monthly_precip_mm: c.monthly_precip_mm,
+    })
+}
+unsafe extern "C" fn climate(p: Lease, x: i64, y: i32, z: i64, out: *mut Climate) -> u32 {
+    status(|| unsafe {
+        let v = view(p)?;
+        let out = output(out)?;
+        out.write(climate_sample(&v, x, y, z)?);
+        Ok(())
+    })
+}
+pub static CLIMATE: ClimateService = ClimateService { sample: climate };
+
 pub fn publish() -> mic_native_rt::Result<()> {
     let v = version(3, 0);
     publish_table("deeptime.planet", v, &PLANET)?;
     publish_table("deeptime.dynamics", v, &DYNAMICS)?;
-    publish_table("deeptime.sites", v, &SITES)?;
+    // Minor 1 appends the filtered, rich site queries after the 3.0 prefix.
+    publish_table("deeptime.sites", version(3, 1), &SITES)?;
     publish_table("deeptime.projection", v, &PROJECTION)?;
     publish_table("deeptime.provinces", v, &PROVINCES)?;
-    publish_table("deeptime.interior", v, &INTERIOR)
+    publish_table("deeptime.interior", v, &INTERIOR)?;
+    publish_table("deeptime.climate", v, &CLIMATE)
 }

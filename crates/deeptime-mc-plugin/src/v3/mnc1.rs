@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::biomes::{BiomeColumn, BiomeKey};
 use super::registry::LeasedPlanetView;
 use deeptime_model::{CatalogDigest, DeepTimeError, DeepTimeResult, FieldBuffer, ReadModel};
 use deeptime_synth::v3::{
-    SectionContent, VoxelKind, VoxelMaterial, projection::dir_to_face_xi_eta,
+    CompiledChunk, OreCommodity, SectionContent, VoxelKind, VoxelMaterial,
+    projection::dir_to_face_xi_eta,
 };
 use mic_native_bridge::{
     BridgeError, CHUNK_COLUMNS, ChunkColumnWriter, ChunkHeader, DecodedBiomes, KIND_BIOME,
-    KIND_BLOCK_STATE, RegistryTable, SECTION_BLOCKS,
+    KIND_BLOCK_STATE, RegistryTable, SECTION_BIOMES, SECTION_BLOCKS, biome_index,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Values are MNR1 registry names. Unaliased catalog keys resolve by their exact name.
-/// The biome is required because the v3 section compiler produces no biome-class channel.
+/// `biome` is the single biome of every section, unless `biomes` maps canonical biome keys
+/// (see [`BiomeKey`]); then every section carries 4x4x4 dense biomes and `biome` closes the
+/// fallback chain of unmapped keys.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaletteBindings {
@@ -36,6 +40,14 @@ pub struct PaletteBindings {
     /// Optional block used for crustal voxels with positive anchored `ore_grade`.
     #[serde(default)]
     pub ore_block: Option<String>,
+    /// Optional ore blocks keyed by commodity name (`"iron"`, `"copper"`, `"gold"`, `"coal"`,
+    /// `"zinc"`, ...; see `OreCommodity::name`). Solid ores without a binding use `ore_block`;
+    /// oil and travertine without a binding render as their host rock.
+    #[serde(default)]
+    pub ore_blocks: BTreeMap<String, String>,
+    /// Optional MNR1 biome names keyed by canonical biome key. Empty keeps one biome per frame.
+    #[serde(default)]
+    pub biomes: BTreeMap<String, String>,
     /// Optional climate-driven top surface block (warm non-arid non-snow dry land).
     #[serde(default)]
     pub surface_grass: Option<String>,
@@ -62,6 +74,10 @@ pub struct PinnedPalette {
     inner_core: u16,
     biome: u16,
     ore_block: Option<u16>,
+    /// Block of each commodity code (index 0 unused).
+    ore_blocks: [Option<u16>; 17],
+    /// Resolved biome ID of every canonical key, when dense biomes are bound.
+    biome_ids: Option<Vec<u16>>,
     surface_grass: Option<u16>,
     surface_dirt: Option<u16>,
     surface_sand: Option<u16>,
@@ -121,6 +137,42 @@ impl PinnedPalette {
                 default.ok_or_else(|| DeepTimeError::unknown_material(&m.key))
             })
             .collect::<DeepTimeResult<_>>()?;
+        let mut ore_blocks = [None; 17];
+        for (name, block_name) in &config.ore_blocks {
+            let commodity = OreCommodity::from_name(name).ok_or_else(|| {
+                DeepTimeError::invalid_config(format!("unknown ore commodity '{name}'"))
+            })?;
+            ore_blocks[usize::from(commodity.code())] = Some(block(block_name)?);
+        }
+        let default_biome = biomes
+            .id_of(&config.biome)
+            .ok_or_else(|| DeepTimeError::unknown_material(&config.biome))?;
+        let biome_ids = if config.biomes.is_empty() {
+            None
+        } else {
+            let mut bound = vec![None; BiomeKey::ALL.len()];
+            for (key, name) in &config.biomes {
+                let k = BiomeKey::from_name(key).ok_or_else(|| {
+                    DeepTimeError::invalid_config(format!("unknown canonical biome key '{key}'"))
+                })?;
+                bound[k as usize] = Some(
+                    biomes
+                        .id_of(name)
+                        .ok_or_else(|| DeepTimeError::unknown_material(name))?,
+                );
+            }
+            Some(
+                BiomeKey::ALL
+                    .iter()
+                    .map(|&k| {
+                        std::iter::once(k)
+                            .chain(k.fallbacks().iter().copied())
+                            .find_map(|c| bound[c as usize])
+                            .unwrap_or(default_biome)
+                    })
+                    .collect(),
+            )
+        };
         Ok(Self {
             palette_generation: generation,
             catalog: model.catalog_digest(),
@@ -133,10 +185,10 @@ impl PinnedPalette {
             mantle: block(&config.mantle)?,
             outer_core: block(&config.outer_core_liquid)?,
             inner_core: block(&config.inner_core_solid)?,
-            biome: biomes
-                .id_of(&config.biome)
-                .ok_or_else(|| DeepTimeError::unknown_material(&config.biome))?,
+            biome: default_biome,
             ore_block: config.ore_block.as_deref().map(block).transpose()?,
+            ore_blocks,
+            biome_ids,
             surface_grass: config.surface_grass.as_deref().map(block).transpose()?,
             surface_dirt: config.surface_dirt.as_deref().map(block).transpose()?,
             surface_sand: config.surface_sand.as_deref().map(block).transpose()?,
@@ -153,7 +205,24 @@ impl PinnedPalette {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>() + self.rocks.capacity() * size_of::<u16>()
+        size_of::<Self>()
+            + self.rocks.capacity() * size_of::<u16>()
+            + self
+                .biome_ids
+                .as_ref()
+                .map_or(0, |v| v.capacity() * size_of::<u16>())
+    }
+
+    /// Biome ID of a canonical key (the single biome when dense biomes are not bound).
+    pub fn biome_id(&self, key: BiomeKey) -> u16 {
+        self.biome_ids
+            .as_ref()
+            .map_or(self.biome, |ids| ids[key as usize])
+    }
+
+    /// `true` when frames carry 4x4x4 dense biomes.
+    pub fn dense_biomes(&self) -> bool {
+        self.biome_ids.is_some()
     }
 
     fn has_surface_cover(&self) -> bool {
@@ -162,10 +231,18 @@ impl PinnedPalette {
 
     fn block(&self, v: &VoxelMaterial) -> DeepTimeResult<u16> {
         if let Some(id) = v.material_id {
-            if v.ore_grade > 0.0
-                && let Some(ore) = self.ore_block
-            {
-                return Ok(ore);
+            if v.ore_grade > 0.0 {
+                let bound = v
+                    .ore_commodity
+                    .and_then(|c| self.ore_blocks[usize::from(c.code())]);
+                if let Some(ore) = bound {
+                    return Ok(ore);
+                }
+                if v.ore_commodity.is_none_or(OreCommodity::is_solid_ore)
+                    && let Some(ore) = self.ore_block
+                {
+                    return Ok(ore);
+                }
             }
             // A geological ice stratum has a catalog key; frozen surface water does not.
             return self
@@ -318,6 +395,65 @@ mod frame_size {
     /// Worst-case paletted section: mode, `u16` palette length, one `u16` palette
     /// entry per block, then 16-bit indices for every block.
     pub const MIXED_SECTION_MAX: usize = 1 + 2 + 2 * SECTION_BLOCKS + 2 * SECTION_BLOCKS + BIOME;
+    /// Extra bytes of a dense biome payload over a single one (mode byte and 64 IDs).
+    pub const DENSE_BIOME_EXTRA: usize = 1 + 2 * super::SECTION_BIOMES - BIOME;
+}
+
+/// Per-column inputs of the dense biome classifier for one chunk: one column per 4x4 cell.
+fn chunk_biome_columns(
+    view: &LeasedPlanetView,
+    cx: i64,
+    cz: i64,
+    chunk: &CompiledChunk,
+) -> DeepTimeResult<[(BiomeColumn, BiomeKey); 16]> {
+    let eval = &view.evaluator;
+    let vb = eval.projection().vertical();
+    let catalog = &view.model.material_catalog;
+    let mut out = Vec::with_capacity(16);
+    for qz in 0..4 {
+        for qx in 0..4 {
+            let (bx, bz) = (cx * 16 + 4 * qx as i64 + 2, cz * 16 + 4 * qz as i64 + 2);
+            let base = eval.evaluate_base_column(bx, bz)?;
+            let climate = eval.column_climate(&base, base.surface_y);
+            let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+            for z in 4 * qz..4 * qz + 4 {
+                for x in 4 * qx..4 * qx + 4 {
+                    let y = chunk.ocean_floor_y[x + 16 * z];
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+            }
+            let column = BiomeColumn::new(
+                &base,
+                &climate,
+                catalog,
+                vb.sea_level_y,
+                vb.ocean_m_per_unit,
+                hi - lo,
+            );
+            out.push((column, column.surface_key()));
+        }
+    }
+    Ok(out.try_into().expect("sixteen biome cells"))
+}
+
+/// Dense 4x4x4 biome IDs of the section at `y_base`.
+fn section_biomes(
+    palette: &PinnedPalette,
+    columns: &[(BiomeColumn, BiomeKey); 16],
+    y_base: i32,
+) -> DecodedBiomes {
+    let mut ids = [0u16; SECTION_BIOMES];
+    for qy in 0..4 {
+        let y = y_base + 4 * qy as i32 + 2;
+        for qz in 0..4 {
+            for qx in 0..4 {
+                let (column, surface) = &columns[qx + 4 * qz];
+                ids[biome_index(qx, qy, qz)] = palette.biome_id(column.key_at(y, *surface));
+            }
+        }
+    }
+    DecodedBiomes::Dense(ids)
 }
 
 /// Converts a coordinate or count to its MNC1 wire integer type, or fails explicitly.
@@ -373,8 +509,18 @@ pub fn encode_chunk_mnc1(
             }
         })
     };
+    let biome_columns = palette
+        .dense_biomes()
+        .then(|| chunk_biome_columns(view, cx, cz, &chunk))
+        .transpose()?;
+    let dense_extra = if biome_columns.is_some() {
+        frame_size::DENSE_BIOME_EXTRA * chunk.sections.len()
+    } else {
+        0
+    };
     // Reserve the worst-case payload only for genuinely mixed sections (or sections touched by cover).
-    let capacity = frame_size::HEADER
+    let capacity = dense_extra
+        + frame_size::HEADER
         + frame_size::HEIGHTMAPS
         + chunk
             .sections
@@ -389,7 +535,7 @@ pub fn encode_chunk_mnc1(
                 }
             })
             .sum::<usize>();
-    let biome = DecodedBiomes::Single(palette.biome);
+    let single = DecodedBiomes::Single(palette.biome);
     let mut frame = vec![0; capacity];
     let mut writer =
         ChunkColumnWriter::begin(&mut frame, header, &surface, &ocean).map_err(bridge_error)?;
@@ -397,14 +543,18 @@ pub fn encode_chunk_mnc1(
     for section in chunk.sections {
         let y_base = section.y_base;
         let touched = section_needs_cover(y_base);
+        let dense = biome_columns
+            .as_ref()
+            .map(|columns| section_biomes(palette, columns, y_base));
+        let biome = dense.as_ref().unwrap_or(&single);
         match section.content {
-            SectionContent::EmptyAir => writer.write_empty_air_section(&biome),
+            SectionContent::EmptyAir => writer.write_empty_air_section(biome),
             SectionContent::SingleValue(v) if !touched => {
                 let id = palette.block(&v)?;
                 if id == palette.air {
-                    writer.write_empty_air_section(&biome)
+                    writer.write_empty_air_section(biome)
                 } else {
-                    writer.write_single_value_section(id, &biome)
+                    writer.write_single_value_section(id, biome)
                 }
             }
             SectionContent::SingleValue(v) => {
@@ -422,7 +572,7 @@ pub fn encode_chunk_mnc1(
                         };
                     }
                 }
-                writer.write_blocks_auto(&blocks, palette.air, &biome)
+                writer.write_blocks_auto(&blocks, palette.air, biome)
             }
             SectionContent::Mixed(voxels) => {
                 for (slot, voxel) in blocks.iter_mut().zip(voxels.iter()) {
@@ -447,7 +597,7 @@ pub fn encode_chunk_mnc1(
                         }
                     }
                 }
-                writer.write_blocks_auto(&blocks, palette.air, &biome)
+                writer.write_blocks_auto(&blocks, palette.air, biome)
             }
         }
         .map_err(bridge_error)?;
@@ -522,11 +672,14 @@ mod tests {
             "mc:dirt",
             "mc:sand",
             "mc:iron_ore",
+            "mc:copper_ore",
         ] {
             blocks.intern(name).unwrap();
         }
         let mut biomes = RegistryTable::new(KIND_BIOME);
         biomes.insert(0, "mc:plains").unwrap();
+        biomes.insert(1, "mc:river").unwrap();
+        biomes.insert(2, "mc:desert").unwrap();
         let mut optional = BTreeMap::new();
         optional.insert("granite".into(), "mc:granite".into());
         optional.insert("nonexistent_alien_rock".into(), "mc:granite".into());
@@ -544,6 +697,8 @@ mod tests {
             inner_core_solid: "inner_core".into(),
             biome: "mc:plains".into(),
             ore_block: Some("mc:iron_ore".into()),
+            ore_blocks: BTreeMap::new(),
+            biomes: BTreeMap::new(),
             surface_grass: Some("mc:grass".into()),
             surface_dirt: Some("mc:dirt".into()),
             surface_sand: Some("mc:sand".into()),
@@ -555,6 +710,7 @@ mod tests {
             material_id: Some(granite_id),
             formation_id: deeptime_model::StableId(1),
             ore_grade: 0.0,
+            ore_commodity: None,
             is_cave: false,
             temperature_k: 290.0,
             fallout_kg_m2: 0.0,
@@ -569,6 +725,43 @@ mod tests {
             pal.block(&ore_voxel).unwrap(),
             blocks.id_of("mc:iron_ore").unwrap()
         );
+        assert!(!pal.dense_biomes());
+        assert_eq!(pal.biome_id(BiomeKey::Savanna), 0);
+        // Commodity bindings, the solid-ore fallback, and fluids without a binding.
+        cfg.ore_blocks
+            .insert("copper".into(), "mc:copper_ore".into());
+        cfg.biomes.insert("river".into(), "mc:river".into());
+        cfg.biomes.insert("hot_desert".into(), "mc:desert".into());
+        let pal = PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &cfg).unwrap();
+        ore_voxel.ore_commodity = Some(OreCommodity::Copper);
+        assert_eq!(
+            pal.block(&ore_voxel).unwrap(),
+            blocks.id_of("mc:copper_ore").unwrap()
+        );
+        ore_voxel.ore_commodity = Some(OreCommodity::Gold);
+        assert_eq!(
+            pal.block(&ore_voxel).unwrap(),
+            blocks.id_of("mc:iron_ore").unwrap()
+        );
+        ore_voxel.ore_commodity = Some(OreCommodity::Oil);
+        assert_eq!(
+            pal.block(&ore_voxel).unwrap(),
+            blocks.id_of("mc:granite").unwrap()
+        );
+        assert!(pal.dense_biomes());
+        assert_eq!(pal.biome_id(BiomeKey::River), 1);
+        assert_eq!(pal.biome_id(BiomeKey::FrozenRiver), 1);
+        assert_eq!(pal.biome_id(BiomeKey::Badlands), 2);
+        assert_eq!(pal.biome_id(BiomeKey::Taiga), 0);
+        let mut bad: PaletteBindings =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        bad.biomes.insert("not_a_biome".into(), "mc:river".into());
+        assert!(PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &bad).is_err());
+        let mut bad: PaletteBindings =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        bad.ore_blocks
+            .insert("unobtainium".into(), "mc:iron_ore".into());
+        assert!(PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &bad).is_err());
         assert_eq!(
             apply_surface_cover_voxel(&pal, SurfaceCover::Grass, 0, &rock_voxel, 99),
             blocks.id_of("mc:grass").unwrap()

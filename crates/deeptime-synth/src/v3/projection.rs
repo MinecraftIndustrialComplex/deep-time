@@ -41,7 +41,8 @@
 //! the map is isotropic at the equator. The east-west metric shrinks exactly as `cos(lat)`.
 
 use super::math::{
-    add3, cross3, dot3, mat_vec, norm3, quat_to_matrix, scale3, sin_cos, sub3, tan, unit3,
+    add3, asin, atan2, cross3, dot3, mat_vec, norm3, quat_to_matrix, scale3, sin_cos, sub3, tan,
+    unit3,
 };
 use deeptime_model::{
     DeepTimeError, DeepTimeResult, DepthMode, InteriorProfile, ProjectionKind, Realization,
@@ -107,6 +108,17 @@ pub fn net_tile_face(col: i64, row: i64) -> Option<u8> {
         .iter()
         .position(|f| f.tile == (col, row))
         .map(|i| i as u8)
+}
+
+/// Unit centre direction of `ReadModel` cell `c = (face * n + j) * n + i` on an
+/// `n`-resolution cubed sphere.
+pub fn cell_center_dir(n: u32, c: usize) -> [f64; 3] {
+    let n = n as usize;
+    let (face, j, i) = (c / (n * n), (c / n) % n, c % n);
+    let nf = n as f64;
+    let xi = -1.0 + (i as f64 + 0.5) * 2.0 / nf;
+    let eta = -1.0 + (j as f64 + 0.5) * 2.0 / nf;
+    unit3(face_point(face, xi, eta))
 }
 
 /// Unnormalized direction of equiangular face coordinates `(xi, eta)`.
@@ -627,6 +639,36 @@ impl WorldProjection {
     pub fn face_uv_to_dir(&self, face: u8, u: f64, v: f64) -> [f64; 3] {
         let p = face_point(face as usize, 2.0 * u - 1.0, 1.0 - 2.0 * v);
         self.net_to_planet(unit3(p))
+    }
+
+    /// Block column whose footprint contains planet direction `dir`: the inverse of
+    /// [`Self::block_to_sphere`] up to the block's half-width. For the cube cross-net this is
+    /// the canonical net block; for the equatorial strip and the cylinder the periodic `x` is
+    /// reduced into `[0, circumference)`.
+    pub fn dir_to_block(&self, dir: [f64; 3]) -> (i64, i64) {
+        let s = self.s;
+        let cell = |t: f64, n: i64| ((t * n as f64).floor() as i64).clamp(0, n - 1);
+        match self.kind() {
+            ProjectionKind::CubeCrossNet | ProjectionKind::EquatorialStrip => {
+                let (face, u, v) = self.dir_to_face_uv(dir);
+                let (col, row) = FACES[face as usize].tile;
+                let (bx, bz) = (col * s + cell(u, s), row * s + cell(v, s));
+                if self.kind() == ProjectionKind::EquatorialStrip {
+                    (bx, bz - 3 * s / 2)
+                } else {
+                    (bx, bz)
+                }
+            }
+            ProjectionKind::Cylindrical => {
+                let d = self.planet_to_net(dir);
+                let w = self.realization.circumference_units;
+                let lon = atan2(d[0], d[2]).rem_euclid(2.0 * PI);
+                let lat = asin(d[1].clamp(-1.0, 1.0));
+                let bx = ((lon / (2.0 * PI) * w as f64).floor() as i64).rem_euclid(w);
+                let bz = (-lat / (2.0 * PI) * w as f64).floor() as i64;
+                (bx, bz)
+            }
+        }
     }
 
     /// Planet-frame direction to net-frame `(face, u, v)`.
