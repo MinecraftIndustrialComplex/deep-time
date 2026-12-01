@@ -13,6 +13,8 @@ use crate::ebm::{
     classify_phase_with_olr_model, run_year,
 };
 use crate::koppen::{KoppenClass, classify, summer_months};
+use crate::multigrid::{DofMap, Hierarchy, Pcg};
+use crate::ocean::{BasinNeumann, NeumannWarmStart, advect_slab_heat};
 use crate::ocean::{
     CircumpolarParams, DeepOcean, EkmanUpwellingParams, GyreParams, OceanBasins, WalinInputs,
     WalinParams, apply_overturning_heat, circumpolar_channel_transport, coastal_ekman_upwelling,
@@ -24,13 +26,17 @@ use crate::orbit::{
     InsolationCalendar, MilankovitchSeries, OrbitalElements, StellarOrbit, daily_mean_insolation,
     solve_kepler,
 };
-use crate::satellite::{ReflectanceTable, SatelliteInputs, render_composite};
+use crate::satellite::{
+    ReflectanceTable, SHADE_MAX, SHADE_MIN, SatelliteInputs, open_water_rgb, relief_shade,
+    render_composite, srgb_oetf,
+};
 use crate::topography_sweep::{
     SweepInputs, SweepParams, moist_adiabatic_lapse_rate, run_topography_sweep,
 };
-use deeptime_kernel::mesh::{CubedSphere, lat_lon, sub3};
+use deeptime_kernel::mesh::{CubedSphere, dot3, lat_lon, sub3};
 use deeptime_kernel::solver::{
-    PreconditionerKind, SolverConfig, cell_net_outflow, solve_basin_neumann,
+    CsrMatrix, LinearSolver, PreconditionerKind, SolverConfig, SpdMatrix, advect_diffuse_step,
+    assemble_scalar_laplacian, cell_net_outflow, solve_basin_neumann,
 };
 use deeptime_model::ErrorCode;
 use std::f64::consts::PI;
@@ -738,6 +744,28 @@ fn orographic_rain_shadow_on_earthlike_westerly_cordillera() {
     let ocean_c = (0..n).find(|&c| land[c] == 0.0).unwrap();
     let [r, _, b] = comp.rgb[ocean_c];
     assert!(b > r, "open ocean renders blue");
+    // Relief and depth shape only the picture: doubling the relief and deepening the ocean
+    // leaves both broadband albedos bit-identical.
+    let relief: Vec<f64> = elev
+        .iter()
+        .map(|&z| if z > 0.0 { 2.0 * z } else { 3.0 * z - 500.0 })
+        .collect();
+    let comp2 = render_composite(
+        &m,
+        &table,
+        &sweep,
+        &SatelliteInputs {
+            elevation_m: &relief,
+            land_frac: &land,
+            sea_ice_cover: &ice,
+            glacier_frac: &ice,
+            bio_cover: 1.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(comp2.land_albedo, comp.land_albedo);
+    assert_eq!(comp2.surface_albedo, comp.surface_albedo);
+    assert_ne!(comp2.rgb, comp.rgb);
 }
 
 #[test]
@@ -1395,4 +1423,527 @@ fn ekman_coastal_upwelling_and_acc_drake_passage_island_rule() {
         "closed Drake Passage must block Southern Ocean circumpolar transport: {:?}",
         acc_closed.passages
     );
+}
+
+#[test]
+fn carbon_ledger_stays_closed_over_250_myr_of_varying_degassing() {
+    // 100 steps of 2.5 Myr: oscillating degassing, flood-basalt pulses, a starved interval and
+    // net organic burial. Every sub-step ledger closes, and the inventory change over the whole
+    // run equals the integrated fluxes (no drift, no steering).
+    let (mut z, res) = zonal_climate(8.0);
+    let warm = z.uniform_state(288.0);
+    z.calibrate_kinetics(280.0, &warm, F_V0).unwrap();
+    let cfg = CarbonStepConfig::default();
+    let mut st = z.equilibrate(280.0, &warm).unwrap();
+    let m0 = res.inventory_mol(280.0);
+    let (mut m, mut integrated) = (m0, 0.0);
+    let (mut p_lo, mut p_hi) = (f64::INFINITY, 0.0f64);
+    for k in 0..100 {
+        let t_myr = 2.5 * k as f64;
+        let starved = (75.0..95.0).contains(&t_myr);
+        let fluxes = CarbonFluxes {
+            ridge_mol_yr: if starved {
+                0.15 * F_V0
+            } else {
+                F_V0 * (1.0 + 0.5 * (2.0 * PI * t_myr / 50.0).sin())
+            },
+            lip_mol_yr: if k % 40 == 15 { 4.0 * F_V0 } else { 0.0 },
+            organic_burial_mol_yr: 0.10 * F_V0,
+            organic_weathering_mol_yr: 0.08 * F_V0,
+            ..Default::default()
+        };
+        let r = implicit_carbon_step(&res, &z, &st, m, &fluxes, 2.5e6, &cfg).unwrap();
+        for e in &r.ledger {
+            assert!(e.rel_residual <= cfg.closure_tol, "step {k}: {e:?}");
+            integrated += e.dt_yr * (e.degassing_mol_yr - e.organic_net_mol_yr - e.silicate_mol_yr);
+        }
+        (p_lo, p_hi) = (p_lo.min(r.pco2_ppm), p_hi.max(r.pco2_ppm));
+        m = r.inventory_mol;
+        st = r.state;
+    }
+    assert!(((m - m0) - integrated).abs() <= 1e-8 * m0);
+    assert!(p_lo < 100.0 && p_hi > 1000.0, "pCO2 range {p_lo}..{p_hi}");
+}
+
+// ---------------------------------------------------------------- solvers and sweeps
+
+/// Mixed shoreline: an all-land continent, all-sea ocean and a band of partial cells.
+fn mixed_land(m: &CubedSphere) -> Vec<f64> {
+    (0..m.cell_count())
+        .map(|c| {
+            let (la, lo) = latlon_deg(m, c);
+            if (10.0..60.0).contains(&la) && (0.0..70.0).contains(&lo) {
+                1.0
+            } else if (-30.0..10.0).contains(&la) && (0.0..70.0).contains(&lo) {
+                0.2 + 0.6 * ((c % 7) as f64 / 6.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// Synthetic sub-step coefficients `(cap, rad, gc)` of an EBM shoreline.
+fn step_coefficients(m: &CubedSphere, p: &EbmParams, land: &[f64]) -> [Vec<f64>; 3] {
+    let n = m.cell_count();
+    let (cl, ca, cm) = (p.c_land_j_m2_k, p.c_air_j_m2_k, p.c_slab_j_m2_k());
+    let (mut cap, mut rad, mut gc) = (vec![0.0; 3 * n], vec![0.0; 3 * n], vec![0.0; n]);
+    for c in 0..n {
+        let (f, ar) = (land[c], m.area_m2[c]);
+        let wob = 1.0 + 0.1 * ((c * 37 % 11) as f64);
+        if f > 0.0 {
+            cap[3 * c] = ar * f * cl;
+            rad[3 * c] = ar * f * 2.09 * wob;
+        }
+        if f < 1.0 {
+            cap[3 * c + 1] = ar * (1.0 - f) * ca;
+            rad[3 * c + 1] = ar * (1.0 - f) * 1.7 * wob;
+            cap[3 * c + 2] = ar * (1.0 - f) * cm;
+            gc[c] = ar * (1.0 - f) * p.ocean_air_coupling(0.3 * (wob - 1.0));
+        }
+    }
+    [cap, rad, gc]
+}
+
+#[test]
+fn ebm_direct_fill_matches_reference_assembly_and_is_exactly_symmetric() {
+    let m = mesh(8);
+    let n = m.cell_count();
+    let planet = PlanetClimate::earthlike();
+    let p = EbmParams::earthlike();
+    let land = mixed_land(&m);
+    let st = EbmState::uniform(
+        &m,
+        land.clone(),
+        288.0,
+        DeepOcean::new(277.0, 1e24).unwrap(),
+    )
+    .unwrap();
+    let ops = EbmOperators::build(&m, &planet, &p, &st).unwrap();
+    let dt = crate::SECONDS_PER_YEAR / 48.0;
+    let [cap, rad, gc] = step_coefficients(&m, &p, &land);
+    let sys = ops.system();
+    let mut a = sys.template();
+    sys.fill(&mut a, &cap, &rad, &gc, dt).unwrap();
+    // Symmetric by construction: no symmetrization, defect exactly zero.
+    let spd = SpdMatrix::new(a.clone(), None).unwrap();
+    assert_eq!(spd.symmetry_defect(), 0.0);
+    // Reference: the per-sub-step assembly this replaced (full stencil pattern, searched adds,
+    // then `symmetrize_exact`).
+    let r2 = R_EARTH * R_EARTH;
+    let kdiff: Vec<f64> = (0..n)
+        .map(|c| r2 * p.diffusion(lat_lon(m.pos[c]).0, land[c]))
+        .collect();
+    let k = assemble_scalar_laplacian(&m, &kdiff).unwrap();
+    let mut rows: Vec<Vec<u32>> = Vec::with_capacity(3 * n);
+    for c in 0..n {
+        for t in 0..3u32 {
+            let mut row = Vec::new();
+            for &j in m.stencil_of(c) {
+                if t < 2 {
+                    row.extend([3 * j, 3 * j + 1]);
+                } else {
+                    row.push(3 * j + 2);
+                }
+            }
+            let c3 = 3 * c as u32;
+            row.push(c3 + t);
+            if t == 1 {
+                row.push(c3 + 2);
+            }
+            if t == 2 {
+                row.push(c3 + 1);
+            }
+            rows.push(row);
+        }
+    }
+    let mut b = CsrMatrix::from_pattern(3 * n, 3 * n, rows);
+    for c in 0..n {
+        let (f, i3) = (land[c], 3 * c);
+        let ex = m.area_m2[c] * p.land_sea_exchange_w_m2_k * f * (1.0 - f);
+        if f > 0.0 {
+            b.add(i3, i3 as u32, cap[i3] / dt + rad[i3] + ex).unwrap();
+        } else {
+            b.add(i3, i3 as u32, 1.0).unwrap();
+        }
+        if f < 1.0 {
+            let g = gc[c];
+            b.add(
+                i3 + 1,
+                i3 as u32 + 1,
+                cap[i3 + 1] / dt + rad[i3 + 1] + ex + g,
+            )
+            .unwrap();
+            b.add(i3 + 2, i3 as u32 + 2, cap[i3 + 2] / dt + g).unwrap();
+            b.add(i3 + 1, i3 as u32 + 2, -g).unwrap();
+            b.add(i3 + 2, i3 as u32 + 1, -g).unwrap();
+        } else {
+            b.add(i3 + 1, i3 as u32 + 1, 1.0).unwrap();
+            b.add(i3 + 2, i3 as u32 + 2, 1.0).unwrap();
+        }
+        if ex != 0.0 {
+            b.add(i3, i3 as u32 + 1, -ex).unwrap();
+            b.add(i3 + 1, i3 as u32, -ex).unwrap();
+        }
+    }
+    for i in 0..n {
+        let pi = [land[i], 1.0 - land[i]];
+        let (cols, vals) = k.csr().row(i);
+        for (&j, &kij) in cols.iter().zip(vals) {
+            let pj = [land[j as usize], 1.0 - land[j as usize]];
+            for ta in 0..2 {
+                for tb in 0..2 {
+                    let w = pi[ta] * pj[tb];
+                    if w != 0.0 {
+                        b.add(3 * i + ta, 3 * j + tb as u32, kij * w).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    let sea: Vec<f64> = land.iter().map(|f| 1.0 - f).collect();
+    for e in &m.edges {
+        let (ca, cb) = (e.cells[0] as usize, e.cells[1] as usize);
+        if ops.ocean.wet[ca] && ops.ocean.wet[cb] {
+            let w = p.ocean_eddy_w_m2_k
+                * r2
+                * (2.0 * sea[ca] * sea[cb] / (sea[ca] + sea[cb]))
+                * e.length_m
+                / e.center_dist_m;
+            let (ia, ib) = (3 * ca + 2, 3 * cb + 2);
+            b.add(ia, ia as u32, w).unwrap();
+            b.add(ib, ib as u32, w).unwrap();
+            b.add(ia, ib as u32, -w).unwrap();
+            b.add(ib, ia as u32, -w).unwrap();
+        }
+    }
+    b.symmetrize_exact().unwrap();
+    assert!(
+        a.nnz() < b.nnz(),
+        "pruned pattern {} vs {}",
+        a.nnz(),
+        b.nnz()
+    );
+    for i in 0..3 * n {
+        let scale = b.vals[b.find(i, i as u32).unwrap()].abs();
+        let (cols, vals) = b.row(i);
+        for (&j, &v) in cols.iter().zip(vals) {
+            let w = a.find(i, j).map_or(0.0, |s| a.vals[s]);
+            assert!(
+                (v - w).abs() <= 1e-14 * scale,
+                "entry ({i}, {j}): reference {v}, direct fill {w}"
+            );
+        }
+        for &j in a.row(i).0 {
+            assert!(
+                b.find(i, j).is_some(),
+                "entry ({i}, {j}) outside the reference"
+            );
+        }
+    }
+}
+
+#[test]
+fn multigrid_pcg_matches_kernel_and_converges_independent_of_resolution() {
+    let mut iters = Vec::new();
+    for res in [16u32, 32] {
+        let m = mesh(res);
+        let n = m.cell_count();
+        let k = assemble_scalar_laplacian(&m, &vec![R_EARTH * R_EARTH; n]).unwrap();
+        let mut a = k.csr().clone();
+        for i in 0..n {
+            let d = a.find(i, i as u32).unwrap();
+            a.vals[d] += 40.0 * m.area_m2[i];
+        }
+        let map = DofMap {
+            face_res: res,
+            comps: 1,
+            cell: (0..n as u32).collect(),
+            comp: vec![0; n],
+        };
+        let h = Hierarchy::build(&a, None, &map, "test").unwrap();
+        assert!(h.coarse_levels() >= 1);
+        let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 - 500.0).collect();
+        let mut x = vec![0.0; n];
+        let rep = Pcg::new(&h)
+            .solve(&a, &h, &b, &mut x, 1e-12, 200, "test")
+            .unwrap();
+        assert!(rep.rel_residual <= 1e-10, "{rep:?}");
+        let mut cfg = SolverConfig::new("test", PreconditionerKind::Jacobi);
+        cfg.rel_tol = 1e-12;
+        cfg.max_iters = 20_000;
+        let spd = SpdMatrix::new(a.clone(), None).unwrap();
+        let (xr, _) = LinearSolver::new(cfg).solve(&spd, &b, None).unwrap();
+        let xmax = xr.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(x.iter().zip(&xr).all(|(u, v)| (u - v).abs() <= 1e-8 * xmax));
+        // Running out of iterations is an explicit error, never a silent early stop.
+        let mut y = vec![0.0; n];
+        let err = Pcg::new(&h)
+            .solve(&a, &h, &b, &mut y, 1e-12, 2, "test")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NumericalDivergence);
+        iters.push(rep.iters);
+    }
+    assert!(
+        iters.iter().all(|&k| k <= 25) && iters[1] <= iters[0] + 3,
+        "{iters:?}"
+    );
+}
+
+#[test]
+fn ebm_multigrid_step_iterations_do_not_grow_with_resolution() {
+    let planet = PlanetClimate::earthlike();
+    let p = EbmParams::earthlike();
+    let dt = crate::SECONDS_PER_YEAR / 48.0;
+    let mut iters = Vec::new();
+    for res in [8u32, 16, 32] {
+        let m = mesh(res);
+        let n = m.cell_count();
+        let land = mixed_land(&m);
+        let st = EbmState::uniform(
+            &m,
+            land.clone(),
+            288.0,
+            DeepOcean::new(277.0, 1e24).unwrap(),
+        )
+        .unwrap();
+        let ops = EbmOperators::build(&m, &planet, &p, &st).unwrap();
+        let [cap, rad, gc] = step_coefficients(&m, &p, &land);
+        let sys = ops.system();
+        let mut a = sys.template();
+        sys.fill(&mut a, &cap, &rad, &gc, dt).unwrap();
+        let h = sys.hierarchy(&a).unwrap();
+        let x0: Vec<f64> = (0..3 * n)
+            .map(|i| 300.0 - 40.0 * lat_lon(m.pos[i / 3]).0.sin().powi(2))
+            .collect();
+        let b: Vec<f64> = (0..3 * n)
+            .map(|i| {
+                if cap[i] > 0.0 {
+                    cap[i] / dt * x0[i] + cap[i] * 1e-6 * ((i * 7919 % 101) as f64 - 50.0)
+                } else {
+                    x0[i]
+                }
+            })
+            .collect();
+        let mut x = x0.clone();
+        let rep = Pcg::new(&h)
+            .solve(&a, &h, &b, &mut x, 1e-10, 200, "test")
+            .unwrap();
+        iters.push(rep.iters);
+    }
+    // Point-Jacobi PCG needs ~30 / 60 / 125 iterations here; the hierarchy stays flat.
+    assert!(
+        iters.iter().all(|&k| k <= 20) && iters[2] <= iters[0] + 4,
+        "{iters:?}"
+    );
+}
+
+#[test]
+fn basin_neumann_matches_kernel_solve_and_rejects_incompatible_sources() {
+    let m = mesh(16);
+    let n = m.cell_count();
+    let (sea, _, _) = two_basin_sea(&m, false);
+    let ocean = OceanBasins::from_sea_fraction(&m, &sea, 0.5).unwrap();
+    assert_eq!(ocean.count(), 2);
+    let mut src = vec![0.0; n];
+    for members in &ocean.basins.cells {
+        let mut total = 0.0;
+        for &c in &members[1..] {
+            let v = ((c as usize * 7919) % 997) as f64 - 498.0;
+            src[c as usize] = v;
+            total += v;
+        }
+        src[members[0] as usize] = -total;
+    }
+    let cond: Vec<f64> = sea
+        .iter()
+        .map(|&s| if s > 0.0 { 1.0 } else { 0.0 })
+        .collect();
+    let mut cfg = SolverConfig::new("test", PreconditionerKind::Jacobi);
+    cfg.rel_tol = 1e-12;
+    cfg.max_iters = 20_000;
+    let reference = solve_basin_neumann(&m, &ocean.basins, &src, &cond, &cfg).unwrap();
+    let qmax = reference
+        .edge_flux
+        .iter()
+        .fold(0.0f64, |a, v| a.max(v.abs()));
+    let solver = BasinNeumann::new(&m, &ocean).unwrap();
+    let mut warm = NeumannWarmStart::default();
+    for _ in 0..2 {
+        // Second pass starts from the first solution.
+        let flux = solver.solve(&m, &ocean, &src, &mut warm).unwrap();
+        assert!(
+            flux.iter()
+                .zip(&reference.edge_flux)
+                .all(|(a, b)| (a - b).abs() <= 1e-8 * qmax)
+        );
+    }
+    let mut bad = src.clone();
+    bad[ocean.basins.cells[1][1] as usize] += 1.0;
+    let err = solver.solve(&m, &ocean, &bad, &mut warm).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConservationViolation);
+}
+
+#[test]
+fn slab_heat_sweep_matches_kernel_transport_step_bitwise() {
+    let m = mesh(16);
+    let n = m.cell_count();
+    let planet = PlanetClimate::earthlike();
+    let sea: Vec<f64> = (0..n)
+        .map(|c| {
+            let (la, lo) = latlon_deg(&m, c);
+            if (8.0..52.0).contains(&la) && (-75.0..-5.0).contains(&lo) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let ocean = OceanBasins::from_sea_fraction(&m, &sea, 0.5).unwrap();
+    let prof = ZonalWindProfile::new(
+        hadley_extent(&planet, R_EARTH, 288.0, 1.0 / 3.0),
+        &CirculationParams::earthlike(),
+    )
+    .unwrap();
+    let tau = wind_stress(&m, &planet, &prof.cell_winds(&m), 288.0, 3.0).unwrap();
+    let g = stommel_gyres(&m, &planet, &ocean, &tau, &GyreParams::earthlike()).unwrap();
+    let flux: Vec<f64> = g.edge_flux_m3_s.iter().map(|q| 0.6 * q / 60.0).collect();
+    let dt = crate::SECONDS_PER_YEAR / 48.0;
+    let amount: Vec<f64> = (0..n)
+        .map(|c| m.area_m2[c] * sea[c] * 2.45e8 * (280.0 + latlon_deg(&m, c).0.abs() * 0.3))
+        .collect();
+    let mut planned = amount.clone();
+    let k = advect_slab_heat(&m, &mut planned, &flux, dt).unwrap();
+    assert!(k >= 1);
+    let mut kernel = amount.clone();
+    let zero = vec![0.0; n];
+    for _ in 0..k {
+        advect_diffuse_step(&m, &mut kernel, &flux, &zero, dt / k as f64).unwrap();
+    }
+    assert_eq!(planned, kernel);
+}
+
+// ---------------------------------------------------------------- satellite relief
+
+#[test]
+fn satellite_relief_shade_contrast_and_bathymetric_tones() {
+    let m = mesh(32);
+    let n = m.cell_count();
+    // A 5 km massif (Gaussian, 400 km e-folding) at 30 N on a flat plain.
+    let center = {
+        let (la, lo) = (30f64.to_radians(), 0.0f64);
+        [la.cos() * lo.sin(), la.sin(), la.cos() * lo.cos()]
+    };
+    let elev: Vec<f64> = (0..n)
+        .map(|c| {
+            let d = R_EARTH * dot3(m.pos[c], center).clamp(-1.0, 1.0).acos();
+            5000.0 * (-(d / 4.0e5).powi(2)).exp()
+        })
+        .collect();
+    let grad = crate::tangent_gradient(&m, &elev);
+    // The true planetary-scale slope is tiny: a raw Lambert shade would be invisible.
+    let steepest = grad.iter().map(|g| g[0].hypot(g[1])).fold(0.0, f64::max);
+    assert!(steepest < 0.03, "steepest mean slope {steepest}");
+    let shade: Vec<f64> = (0..n).map(|c| relief_shade(&m, c, grad[c])).collect();
+    assert!(shade.iter().all(|s| (SHADE_MIN..=SHADE_MAX).contains(s)));
+    let massif: Vec<usize> = (0..n).filter(|&c| elev[c] > 500.0).collect();
+    let lit = massif.iter().map(|&c| shade[c]).fold(0.0, f64::max);
+    let dark = massif
+        .iter()
+        .map(|&c| shade[c])
+        .fold(f64::INFINITY, f64::min);
+    assert!(lit > 1.15 && dark < 0.8, "massif shade range {dark}..{lit}");
+    // Flat ground is untouched.
+    let far = (0..n).find(|&c| elev[c] < 1e-9 && grad[c] == [0.0, 0.0]);
+    if let Some(c) = far {
+        assert_eq!(shade[c], 1.0);
+    }
+    // Bathymetric tones: shelf, slope, abyssal plain, trench darken monotonically, stay blue,
+    // grow less green, and land on distinct sRGB codes; very shallow water keeps the K_d bottom.
+    let t = ReflectanceTable::earthlike().unwrap();
+    let depths = [100.0, 2000.0, 4500.0, 7000.0];
+    let tones: Vec<[f64; 3]> = depths.iter().map(|&z| open_water_rgb(&t, z)).collect();
+    let lum = |c: &[f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let code = |c: &[f64; 3]| -> [i32; 3] {
+        std::array::from_fn(|b| {
+            let hazed = c[b] * (1.0 - t.haze.transmittance_loss)
+                + t.haze.transmittance_loss * t.haze.sky_rgb[b];
+            (srgb_oetf(t.exposure * hazed) * 255.0).round() as i32
+        })
+    };
+    for w in tones.windows(2) {
+        assert!(lum(&w[0]) > lum(&w[1]), "{w:?}");
+        assert!(w[0][1] / w[0][2] > w[1][1] / w[1][2], "{w:?}");
+        let (a, b) = (code(&w[0]), code(&w[1]));
+        let step = (0..3).map(|k| (a[k] - b[k]).abs()).max().unwrap();
+        assert!(step >= 4, "tones {a:?} and {b:?} are not distinguishable");
+    }
+    assert!(tones.iter().all(|c| c[2] > c[0]));
+    assert_eq!(open_water_rgb(&t, 0.0), t.shallow_bottom.rgb);
+}
+
+// ---------------------------------------------------------------- timing
+
+/// Release timing of `EbmOperators::build` + one `run_year` at N = 32 and N = 64 (run with
+/// `cargo test --release -p deeptime-climate ebm_release_timing -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn ebm_release_timing() {
+    for res in [32u32, 64] {
+        let m = mesh(res);
+        let n = m.cell_count();
+        let planet = PlanetClimate::earthlike();
+        let p = EbmParams::earthlike();
+        let land: Vec<f64> = (0..n)
+            .map(|c| {
+                let (la, lo) = latlon_deg(&m, c);
+                if ((10.0..70.0).contains(&la) && (0.0..80.0).contains(&lo))
+                    || ((-50.0..15.0).contains(&la) && (-80.0..-35.0).contains(&lo))
+                {
+                    1.0
+                } else if (5.0..10.0).contains(&la) && (0.0..80.0).contains(&lo) {
+                    0.4
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut st =
+            EbmState::uniform(&m, land, 288.0, DeepOcean::new(277.0, 1e24).unwrap()).unwrap();
+        for c in 0..n {
+            let t0 = 302.0 - 45.0 * lat_lon(m.pos[c]).0.sin().powi(2);
+            st.t_land_k[c] = t0;
+            st.t_ocean_air_k[c] = t0;
+            st.t_slab_k[c] = t0.max(p.freezing_k);
+        }
+        let t0 = std::time::Instant::now();
+        let ops = EbmOperators::build(&m, &planet, &p, &st).unwrap();
+        let t_build = t0.elapsed();
+        let cal = InsolationCalendar::new(
+            &StellarOrbit::earth_present(),
+            &OrbitalElements::earth_present(),
+            12 * p.steps_per_month,
+        )
+        .unwrap();
+        let surface = EbmSurface::uniform(&m, 0.2);
+        let forcing = EbmForcing {
+            calendar: &cal,
+            pco2_ppm: 280.0,
+            year_s: crate::SECONDS_PER_YEAR,
+        };
+        let mut years = Vec::new();
+        let mut last = None;
+        for _ in 0..2 {
+            let t1 = std::time::Instant::now();
+            let c = run_year(&m, &planet, &p, &surface, &ops, &mut st, &forcing).unwrap();
+            years.push(t1.elapsed());
+            last = Some(c);
+        }
+        let c = last.unwrap();
+        println!(
+            "N={res}: build {:?}, run_year {:?}, ledger rel_error {:e}, global T {:.6} K, \
+             gyre iters {}",
+            t_build, years, c.ledger.rel_error, c.global_mean_t_k, ops.gyre.iterations
+        );
+    }
 }
