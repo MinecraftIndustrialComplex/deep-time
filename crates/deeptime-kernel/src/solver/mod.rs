@@ -9,6 +9,7 @@
 
 mod assembly;
 mod dense;
+mod par;
 mod pcg;
 mod sparse;
 mod transport;
@@ -29,5 +30,9 @@ pub use transport::{
     edge_metric_weights, per_basin_upwelling_closure, solve_basin_neumann,
 };
 
+#[cfg(test)]
+mod alloc_tests;
+#[cfg(test)]
+mod executor_tests;
 #[cfg(test)]
 mod tests;

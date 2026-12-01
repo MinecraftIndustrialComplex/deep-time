@@ -20,7 +20,9 @@ typedef struct {
     uint64_t base_epoch, overlay_epoch, elapsed_days;
 } DtMcPin;
 
-/* deeptime.planet. Release each acquired lease once, after its last reader.
+/* deeptime.planet. Release each acquired lease once. A lease is an opaque token:
+ * NULL, unknown or already released leases return 1 (INVALID_CONFIG), and a read
+ * racing a release finishes on the data it started with.
  * A lease remains usable after closing its registry or unloading its generation.
  * Load config fields: archive (directory), epoch, realization (model Realization),
  * overlay ({"source":"checkpoint","path":"..."} or
@@ -48,7 +50,8 @@ typedef struct {
     uint32_t (*get)(DtMcLease, size_t index, DtMcSite *);
 } DtMcSitesV3;
 
-/* deeptime.projection. Face patch limits are fractions in [0, 1]. */
+/* deeptime.projection. x wraps around the circumference. Face patch limits are
+ * fractions in [0, 1]. */
 typedef struct {
     uint32_t (*block_to_sphere)(DtMcLease, int64_t x, int64_t z, double (*dir)[3]);
     uint32_t (*surface_bounds)(DtMcLease, uint8_t face, double u0, double u1, double v0, double v1, float (*bounds)[2]);

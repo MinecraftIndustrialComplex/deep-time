@@ -15,13 +15,21 @@ use deeptime_synth::v3::two_age_specimen;
 use handles::Handles;
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
+use std::io::BufReader;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
 pub const DEEPTIME_ABI_V3: u32 = 3;
+/// `DtStatus` in C. `ErrorCode` is `repr(u32)` and its discriminants are the `DT_*` codes.
 pub type DtStatus = ErrorCode;
+
+/// Hex digits in a planet ID. `deeptime_v3_planet_id_hex` also writes a NUL terminator.
+const PLANET_ID_HEX_LEN: usize = 64;
+
+/// Opaque `DtPlanetV3` handle target. Evaluators and overlay engines clone the
+/// model `Arc`, so they stay valid after the planet handle is freed.
 pub struct DtPlanetV3 {
     model: Arc<ReadModel>,
     id: PlanetId,
@@ -30,10 +38,14 @@ static PLANETS: Handles<DtPlanetV3> = Handles::new();
 
 thread_local! { static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) }; }
 
+/// Runs one exported call. Every `extern "C"` entry point that can fail goes through
+/// here so no panic unwinds into C. Errors and panics record a thread-local message
+/// for `deeptime_v3_last_error`. Successful calls leave the previous message intact.
 fn boundary(f: impl FnOnce() -> DeepTimeResult<()>) -> DtStatus {
     let result = catch_unwind(AssertUnwindSafe(|| match f() {
         Ok(()) => ErrorCode::Ok,
         Err(err) => {
+            // Interior NULs would truncate the C string, so escape them.
             let _ =
                 LAST_ERROR.try_with(|msg| *msg.borrow_mut() = err.to_string().replace('\0', "\\0"));
             err.code
@@ -50,6 +62,7 @@ fn boundary(f: impl FnOnce() -> DeepTimeResult<()>) -> DtStatus {
     })
 }
 
+/// Validates a plain caller-owned output pointer (no `struct_size` prefix).
 fn output<T>(p: *mut T) -> DeepTimeResult<*mut T> {
     if p.is_null() || !p.is_aligned() {
         return Err(DeepTimeError::invalid_config(
@@ -59,7 +72,12 @@ fn output<T>(p: *mut T) -> DeepTimeResult<*mut T> {
     Ok(p)
 }
 
-// Only used with repr(C) structs starting with u32. Inspect just the prefix until validated.
+/// Validates a size-prefixed `repr(C)` input or output struct: non-null, aligned for
+/// `T`, and with `struct_size == size_of::<T>()`.
+///
+/// # Safety
+/// A non-null `p` must point to at least four readable bytes. Only the `u32` prefix is
+/// read (unaligned) before the size is known, so a short struct is never read past.
 unsafe fn sized<T>(p: *const T) -> DeepTimeResult<()> {
     if p.is_null()
         || unsafe { p.cast::<u32>().read_unaligned() } as usize != size_of::<T>()
@@ -73,6 +91,10 @@ unsafe fn sized<T>(p: *const T) -> DeepTimeResult<()> {
     Ok(())
 }
 
+/// Borrows a required NUL-terminated UTF-8 argument for the duration of one call.
+///
+/// # Safety
+/// A non-null `p` must point to a NUL-terminated string that outlives the call.
 unsafe fn string_arg<'a>(p: *const c_char) -> DeepTimeResult<&'a str> {
     if p.is_null() {
         return Err(DeepTimeError::invalid_config("null string pointer"));
@@ -86,6 +108,7 @@ unsafe fn string_arg<'a>(p: *const c_char) -> DeepTimeResult<&'a str> {
 /// # Safety
 /// A non-null buffer must hold cap writable bytes.
 pub unsafe extern "C" fn deeptime_v3_last_error(buf: *mut c_char, cap: usize) -> usize {
+    // This is the diagnostic path itself, so a panic here reports an empty message.
     catch_unwind(|| {
         LAST_ERROR.with(|msg| {
             let msg = msg.borrow();
@@ -110,6 +133,20 @@ fn planet(model: ReadModel) -> DeepTimeResult<*mut DtPlanetV3> {
     }))
 }
 
+/// Reads the profile discriminator of an opened container. Only planet and run
+/// containers hold a read model that `deeptime_v3_planet_open` accepts.
+fn manifest_profile(root: &Path) -> DeepTimeResult<ContainerProfile> {
+    let file = std::fs::File::open(root.join("manifest.json"))?;
+    let mut manifest: serde_json::Value = serde_json::from_reader(BufReader::new(file))?;
+    let profile: ContainerProfile = serde_json::from_value(manifest["profile"].take())?;
+    match profile {
+        ContainerProfile::Planet | ContainerProfile::Run => Ok(profile),
+        other => Err(DeepTimeError::invalid_config(format!(
+            "expected a planet or run container, found {other:?}"
+        ))),
+    }
+}
+
 #[unsafe(no_mangle)]
 /// # Safety
 /// path is a terminated UTF-8 string. out points to writable handle storage.
@@ -122,21 +159,10 @@ pub unsafe extern "C" fn deeptime_v3_planet_open(
         let out = output(out)?;
         let path = Path::new(unsafe { string_arg(path)? });
         let store = ContainerStore::open(path)?;
-        // The format API selects the latest epoch by profile. Read the manifest
-        // discriminator so a directory name cannot cause a different selection.
-        let manifest: serde_json::Value =
-            serde_json::from_reader(std::fs::File::open(path.join("manifest.json"))?)?;
-        let profile = match manifest["profile"].as_str() {
-            Some("planet") => ContainerProfile::Planet,
-            Some("run") => ContainerProfile::Run,
-            _ => {
-                return Err(DeepTimeError::invalid_config(
-                    "expected a planet or run container profile",
-                ));
-            }
-        };
-        let selector = if epoch_or_latest == u64::MAX {
-            ProfileOrEpoch::Profile(profile)
+        let selector = if epoch_or_latest == DT_EPOCH_LATEST {
+            // The format API selects the latest epoch by naming the container's own
+            // profile. Take it from the manifest, never from the directory name.
+            ProfileOrEpoch::Profile(manifest_profile(path)?)
         } else {
             ProfileOrEpoch::Epoch(epoch_or_latest)
         };
@@ -162,7 +188,7 @@ pub unsafe extern "C" fn deeptime_v3_planet_fixture_two_age(
 
 #[unsafe(no_mangle)]
 /// # Safety
-/// buf points to cap writable bytes.
+/// A non-null buf points to cap writable bytes.
 pub unsafe extern "C" fn deeptime_v3_planet_id_hex(
     p: *const DtPlanetV3,
     buf: *mut c_char,
@@ -170,13 +196,21 @@ pub unsafe extern "C" fn deeptime_v3_planet_id_hex(
 ) -> DtStatus {
     boundary(|| {
         let p = PLANETS.get(p)?;
-        if buf.is_null() || cap < 65 {
-            return Err(DeepTimeError::invalid_config("planet ID needs 65 bytes"));
+        if buf.is_null() || cap <= PLANET_ID_HEX_LEN {
+            return Err(DeepTimeError::invalid_config(format!(
+                "planet ID needs a {}-byte buffer",
+                PLANET_ID_HEX_LEN + 1
+            )));
         }
         let hex = p.id.0.to_hex();
+        if hex.len() != PLANET_ID_HEX_LEN {
+            return Err(DeepTimeError::executor_failure(
+                "planet ID hex has the wrong length",
+            ));
+        }
         unsafe {
-            ptr::copy_nonoverlapping(hex.as_ptr(), buf.cast(), 64);
-            buf.add(64).write(0);
+            ptr::copy_nonoverlapping(hex.as_ptr(), buf.cast(), PLANET_ID_HEX_LEN);
+            buf.add(PLANET_ID_HEX_LEN).write(0);
         }
         Ok(())
     })

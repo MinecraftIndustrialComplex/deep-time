@@ -6,6 +6,63 @@ use super::projection::WorldProjection;
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 use std::f64::consts::TAU;
 
+/// Validated relief closure of a two-state macro column, the synthesis side of
+/// `deeptime_hydrology::ReliefProfile`. A canyon of incision depth `D` dissecting a fraction
+/// `phi_c` of the cell removes `f(D, phi_c) = phi_c D / 2` from the rim height `s`, so the cell
+/// mean is `<h> = s - phi_c D / 2`. The arithmetic order matches `ReliefProfile::closure_m` and
+/// `ReliefProfile::mean_height_m`, so both crates round identically. (This crate does not
+/// depend on hydrology; the parity test pins the formula.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReliefClosure {
+    incision_depth_m: f64,
+    dissection_fraction: f64,
+}
+
+impl ReliefClosure {
+    /// Requires a finite `D >= 0` and `phi_c` in `[0, 1]`.
+    pub fn new(incision_depth_m: f64, dissection_fraction: f64) -> DeepTimeResult<Self> {
+        if !incision_depth_m.is_finite()
+            || incision_depth_m < 0.0
+            || !(0.0..=1.0).contains(&dissection_fraction)
+        {
+            return Err(DeepTimeError::invalid_config(format!(
+                "relief closure needs finite D >= 0 and phi_c in [0, 1]; got D={incision_depth_m} \
+                 phi_c={dissection_fraction}"
+            )));
+        }
+        Ok(Self {
+            incision_depth_m,
+            dissection_fraction,
+        })
+    }
+
+    /// Height removed from the rim, `f(D, phi_c) = phi_c D / 2` (m).
+    pub fn closure_m(self) -> f64 {
+        self.dissection_fraction * self.incision_depth_m * 0.5
+    }
+
+    /// Cell-mean height `<h> = s - f(D, phi_c)` of a finite rim `s` (m).
+    pub fn mean_from_rim_m(self, rim_m: f64) -> DeepTimeResult<f64> {
+        let mean = rim_m - self.closure_m();
+        if !rim_m.is_finite() || !mean.is_finite() {
+            return Err(DeepTimeError::invalid_config(format!(
+                "relief closure needs a finite rim and mean; got s={rim_m} <h>={mean}"
+            )));
+        }
+        Ok(mean)
+    }
+}
+
+/// Cell mean for a rim of height `surface_m`, incision `D` and dissected fraction `phi_c`.
+/// Shorthand for [`ReliefClosure::mean_from_rim_m`].
+pub fn relief_mean_from_surface(
+    surface_m: f64,
+    relief_d_m: f64,
+    phi_c: f64,
+) -> DeepTimeResult<f64> {
+    ReliefClosure::new(relief_d_m, phi_c)?.mean_from_rim_m(surface_m)
+}
+
 /// Continuous macro inputs at the sample direction. The gradient is a planet-frame
 /// tangent vector in metres per metre. `dissected_fraction` is the carrier's phi_c.
 #[derive(Clone, Copy, Debug)]
@@ -77,8 +134,8 @@ impl MesoscaleRefinement {
         Ok(Self { bands })
     }
 
-    /// Signed elevation relative to the macro surface. Each wave redistributes relief
-    /// between a narrow trough and adjacent broad ridges.
+    /// Signed elevation relative to the macro rim. Each wave redistributes relief around the mean
+    /// specified by the hydrology closure.
     pub fn elevation_offset_m(
         &self,
         dir_unit: [f64; 3],
@@ -90,11 +147,11 @@ impl MesoscaleRefinement {
             dissected_fraction,
             competence,
         } = inputs;
+        // Offset of the cell mean below the rim; the waves below redistribute around it.
+        let mean_offset =
+            ReliefClosure::new(relief_depth_m, dissected_fraction)?.mean_from_rim_m(0.0)?;
         let slope_norm = norm3(slope);
         if !slope_norm.is_finite()
-            || !relief_depth_m.is_finite()
-            || relief_depth_m < 0.0
-            || !(0.0..=1.0).contains(&dissected_fraction)
             || !competence.is_finite()
             || competence <= 0.0
             || (norm3(dir_unit) - 1.0).abs() > 1e-9
@@ -129,6 +186,9 @@ impl MesoscaleRefinement {
 
         let strength = (0.2 + 0.8 * (slope_norm / (1.0 + slope_norm))) * dissected_fraction;
         let ridge_weight = 0.25 * (competence / (1.0 + competence));
-        Ok(relief_depth_m * strength * ((ridge_weight * ridge - valley) / weight_sum))
+        Ok(
+            mean_offset
+                + relief_depth_m * strength * ((ridge_weight * ridge - valley) / weight_sum),
+        )
     }
 }

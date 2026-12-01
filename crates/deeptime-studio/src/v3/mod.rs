@@ -7,11 +7,13 @@
 //! * [`api`]: typed request/response structs, the schema descriptor and the router.
 //! * [`wire`]: DTVA v2 encoding of compiled chunks for the Dual 3D Slicer.
 //! * [`server`]: loopback-first HTTP/1.1 server with no CORS grant.
+//! * [`ui`]: embedded zero-CDN Scientific Workbench front end served at `/` and `/ui/`.
 
 pub mod api;
 pub mod launcher;
 pub mod server;
 pub mod store;
+pub mod ui;
 pub mod wire;
 
 #[cfg(test)]

@@ -354,7 +354,7 @@ fn gate1_scalar_laplacian_second_order_including_corners() {
 // Gate #2
 // ---------------------------------------------------------------------------------------------
 
-fn contrast_problem(m: &CubedSphere, contrast: f64) -> (SpdMatrix, Vec<f64>) {
+pub(super) fn contrast_problem(m: &CubedSphere, contrast: f64) -> (SpdMatrix, Vec<f64>) {
     let n = m.cell_count();
     // Weak great-circle band tilted through cube edges and corners.
     let axis = {

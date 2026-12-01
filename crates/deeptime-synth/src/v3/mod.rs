@@ -38,7 +38,9 @@ pub use evaluator::{
 };
 pub use fixtures::{fantasy_channel_specimen, non_silicate_ice_specimen, two_age_specimen};
 pub use lod::{LodSample, MAX_LOD_LEVEL, sample_lod_cell};
-pub use mesoscale::{MesoscaleInputs, MesoscaleRefinement};
+pub use mesoscale::{
+    MesoscaleInputs, MesoscaleRefinement, ReliefClosure, relief_mean_from_surface,
+};
 pub use program::{ChunkGeologyOptions, ChunkGeologyProgram};
 pub use projection::{
     CellIsometry, ProjectedPoint, QuarterTurn, RadialMap, RadialSpan, SeamBandCell,

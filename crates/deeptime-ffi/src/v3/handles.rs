@@ -4,10 +4,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
-// Tokens are unique across all types and are never dereferenced or recycled.
-// An in-flight call owns an Arc, including when another thread releases its token.
+// Tokens are unique across all handle types and are never dereferenced or recycled,
+// so a stale, double-freed, forged or wrong-type handle fails the table lookup with
+// INVALID_CONFIG instead of touching memory. Zero is never issued, so NULL is invalid.
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 
+/// Process-wide table from opaque C handle tokens to shared values. An in-flight
+/// call holds its own `Arc`, so a concurrent free cannot drop data under it.
 pub(super) struct Handles<T>(LazyLock<RwLock<HashMap<usize, Arc<T>>>>);
 
 impl<T> Handles<T> {
@@ -36,6 +39,8 @@ impl<T> Handles<T> {
     }
 
     pub fn remove(&self, token: *mut T) -> DeepTimeResult<()> {
+        // The write guard is a temporary of this statement, so the value (possibly
+        // the last reference to a large engine) is dropped after the lock is released.
         let value = self
             .0
             .write()

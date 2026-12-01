@@ -36,7 +36,8 @@ typedef struct DtOverlaySnapshotV3 DtOverlaySnapshotV3;
    All buffers must be aligned for their type, valid for the call, and disjoint.
    Strings are NUL-terminated UTF-8. Handles are process-local opaque tokens.
    Each successful create/open/acquire returns one owned handle. Free/release it
-   once. Children retain their data independently of the parent's lifetime.
+   once. NULL, released, or wrong-type handles return DT_ERR_INVALID_CONFIG.
+   Children retain their data independently of the parent's lifetime.
    Queries can run concurrently. Engine operations serialize per engine.
    A release concurrent with a query may win the race and yield INVALID_CONFIG.
    Unless documented otherwise, outputs are written only on success. */
@@ -112,8 +113,8 @@ typedef struct DtInteriorSampleV3 {
     float icb_depth_m;
 } DtInteriorSampleV3;
 
-/* seq starts at 1. effective_day is counted from engine creation. Each kind
-   uses its named fields. Point releases also need tracer and dir_unit. Magma
+/* seq starts at 1. effective_day is counted from engine creation. Every kind
+   needs origin and uses its named fields. Point releases also need tracer and dir_unit. Magma
    pulses need radius_m, dir_unit, heat_w_m2 and decay_days. Zero unused fields. */
 typedef struct DtOverlayCommandV3 {
     uint32_t struct_size;
@@ -153,7 +154,8 @@ DtStatus deeptime_v3_query_voxel(const DtEvaluatorV3 *eval, const DtOverlaySnaps
 /* Nearest cell on the field's native grid. Directions are finite and nonzero. */
 DtStatus deeptime_v3_query_field_by_id(const DtPlanetV3 *planet, uint32_t field_id,
                                       double dir_x, double dir_y, double dir_z, double *out_val);
-/* Net-frame face index (+X,-X,+Y,-Y,+Z,-Z). Ordered face fractions in [0,1]. */
+/* Net-frame face index (+X,-X,+Y,-Y,+Z,-Z). Ordered face fractions in [0,1].
+   out_min_y and out_max_y must be distinct. */
 DtStatus deeptime_v3_query_surface_bounds(const DtEvaluatorV3 *eval, uint8_t face,
     double u_min, double u_max, double v_min, double v_max, float *out_min_y, float *out_max_y);
 DtStatus deeptime_v3_query_interior(const DtPlanetV3 *planet, double dir_x, double dir_y, double dir_z,

@@ -16,20 +16,42 @@ use std::{
 
 static REGISTRIES: LazyLock<SnapshotCell<BTreeMap<u64, Arc<PlanetRegistry>>>> =
     LazyLock::new(|| SnapshotCell::new(BTreeMap::new()));
-static NEXT: Mutex<u64> = Mutex::new(1);
+/// Serializes edits of [`REGISTRIES`] and holds the next registry handle. Handles
+/// are never reused, so a closed handle cannot address a newer registry.
+static EDITS: Mutex<u64> = Mutex::new(1);
 
-pub(super) fn create(limit: usize) -> DeepTimeResult<u64> {
-    let mut next = NEXT
+/// Applies one copy-on-write edit to the registry table. Readers never block.
+fn edit<T>(
+    f: impl FnOnce(&mut u64, &mut BTreeMap<u64, Arc<PlanetRegistry>>) -> DeepTimeResult<T>,
+) -> DeepTimeResult<T> {
+    let mut next = EDITS
         .lock()
         .map_err(|_| DeepTimeError::executor_failure("registry handles poisoned"))?;
-    let id = *next;
-    *next = id
-        .checked_add(1)
-        .ok_or_else(|| DeepTimeError::budget_exceeded("registry handles exhausted"))?;
     let mut map = (*REGISTRIES.load_full()).clone();
-    map.insert(id, Arc::new(PlanetRegistry::new(limit)));
+    let value = f(&mut next, &mut map)?;
     REGISTRIES.publish(map);
-    Ok(id)
+    Ok(value)
+}
+
+fn unknown_registry() -> DeepTimeError {
+    DeepTimeError::unknown_planet("closed or unknown registry handle")
+}
+
+/// Creates a registry whose planets may each hold at most `limit` estimated bytes.
+pub(super) fn create(limit: usize) -> DeepTimeResult<u64> {
+    if limit == 0 {
+        return Err(DeepTimeError::invalid_config(
+            "max_bytes_per_planet must be positive",
+        ));
+    }
+    edit(|next, map| {
+        let id = *next;
+        *next = id
+            .checked_add(1)
+            .ok_or_else(|| DeepTimeError::budget_exceeded("registry handles exhausted"))?;
+        map.insert(id, Arc::new(PlanetRegistry::new(limit)));
+        Ok(id)
+    })
 }
 
 pub(super) fn get(id: u64) -> DeepTimeResult<Arc<PlanetRegistry>> {
@@ -37,20 +59,15 @@ pub(super) fn get(id: u64) -> DeepTimeResult<Arc<PlanetRegistry>> {
         .load()
         .get(&id)
         .cloned()
-        .ok_or_else(|| DeepTimeError::unknown_planet("closed or unknown registry handle"))
+        .ok_or_else(unknown_registry)
 }
 
+/// Removes the handle. Leases and in-flight calls keep their own `Arc`s.
 pub(super) fn close(id: u64) -> DeepTimeResult<()> {
-    let _guard = NEXT
-        .lock()
-        .map_err(|_| DeepTimeError::executor_failure("registry handles poisoned"))?;
-    let mut map = (*REGISTRIES.load_full()).clone();
-    map.remove(&id)
-        .ok_or_else(|| DeepTimeError::unknown_planet("closed or unknown registry handle"))?;
-    REGISTRIES.publish(map);
-    Ok(())
+    edit(|_, map| map.remove(&id).map(drop).ok_or_else(unknown_registry))
 }
 
+/// Where the live overlay of a newly registered generation starts.
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 enum OverlaySource {
@@ -63,6 +80,7 @@ enum OverlaySource {
     },
 }
 
+/// `load_config_json` of `register_planet`, documented in `services_v3.h`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoadConfig {
@@ -72,6 +90,8 @@ struct LoadConfig {
     overlay: OverlaySource,
 }
 
+/// Loads and commits one generation, returning its timekeeper token. The registry
+/// checks that a checkpoint overlay belongs to the loaded planet.
 pub(super) fn register(id: u64, key: PlanetGenerationKey, config: &str) -> DeepTimeResult<u64> {
     let registry = get(id)?;
     let cfg: LoadConfig =

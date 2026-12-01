@@ -22,7 +22,7 @@
 #![allow(clippy::needless_range_loop)] // Index loops mirror the matrix notation.
 
 use super::sparse::{CsrMatrix, DofKind, DofLayout, SpdMatrix};
-use crate::mesh::{CubedSphere, cross3, dot3, geodesic_angle, norm3, scale3, sub3};
+use crate::mesh::{CubedSphere, STENCIL_WIDTH, cross3, dot3, geodesic_angle, norm3, scale3, sub3};
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 
 /// Poisson ratio of the elastic plate used by `assemble_bending_operator`.
@@ -121,21 +121,52 @@ pub(crate) fn for_each_dual_triangle(
 }
 
 fn stencil_pattern(mesh: &CubedSphere, dpc: usize) -> CsrMatrix {
-    let n = mesh.cell_count() * dpc;
-    let mut rows = Vec::with_capacity(n);
-    for c in 0..mesh.cell_count() {
-        let st = mesh.stencil_of(c);
-        for _ in 0..dpc {
-            let mut row = Vec::with_capacity(st.len() * dpc);
-            for &s in st {
-                for k in 0..dpc {
-                    row.push((s as usize * dpc + k) as u32);
+    stencil_pattern_rect(mesh, dpc, dpc)
+}
+
+fn stencil_pattern_rect(mesh: &CubedSphere, row_dpc: usize, col_dpc: usize) -> CsrMatrix {
+    pattern_from_cells(mesh.cell_count(), row_dpc, col_dpc, |c, cells| {
+        cells.extend_from_slice(mesh.stencil_of(c));
+        cells.sort_unstable();
+        cells.dedup();
+    })
+}
+
+/// Builds a zero-valued CSR pattern straight into flat buffers. `cells_of(c, buf)` fills the
+/// (cleared) reusable `buf` with the sorted, unique neighbor cells of cell `c`; each of the
+/// `row_dpc` row dofs of a cell couples to all `col_dpc` column dofs of each neighbor (same pattern as `CsrMatrix::from_pattern` on the
+/// equivalent per-row lists).
+fn pattern_from_cells(
+    n_cells: usize,
+    row_dpc: usize,
+    col_dpc: usize,
+    mut cells_of: impl FnMut(usize, &mut Vec<u32>),
+) -> CsrMatrix {
+    let n = n_cells * row_dpc;
+    let mut row_ptr = Vec::with_capacity(n + 1);
+    row_ptr.push(0);
+    let mut col_idx = Vec::new();
+    let mut cells = Vec::with_capacity(STENCIL_WIDTH * STENCIL_WIDTH);
+    for c in 0..n_cells {
+        cells.clear();
+        cells_of(c, &mut cells);
+        for _ in 0..row_dpc {
+            for &s in &cells {
+                for k in 0..col_dpc {
+                    col_idx.push((s as usize * col_dpc + k) as u32);
                 }
             }
-            rows.push(row);
+            row_ptr.push(col_idx.len());
         }
     }
-    CsrMatrix::from_pattern(n, n, rows)
+    let nnz = col_idx.len();
+    CsrMatrix {
+        nrows: n,
+        ncols: n_cells * col_dpc,
+        row_ptr,
+        col_idx,
+        vals: vec![0.0; nnz],
+    }
 }
 
 /// Scatters a symmetric local matrix (row-major `dofs.len()^2`) after exact local symmetrization.
@@ -290,6 +321,7 @@ pub fn assemble_viscous_sheet(
     })?;
     if semi_implicit {
         let dmat = divergence_matrix(mesh)?;
+        let mut local_buf = Vec::new();
         for c in 0..n {
             let k = semi_implicit_thickness_k[c];
             if k == 0.0 {
@@ -298,13 +330,14 @@ pub fn assemble_viscous_sheet(
             let (cols, vals) = dmat.row(c);
             let s = k / mesh.area_m2[c];
             let m = cols.len();
-            let mut local = vec![0.0; m * m];
+            local_buf.resize(m * m, 0.0);
+            let local = &mut local_buf[..m * m];
             for i in 0..m {
                 for j in 0..m {
                     local[i * m + j] = s * vals[i] * vals[j];
                 }
             }
-            scatter_sym(&mut a, cols, &mut local)?;
+            scatter_sym(&mut a, cols, local)?;
         }
     }
     for c in 0..n {
@@ -322,26 +355,13 @@ pub fn assemble_viscous_sheet(
 }
 
 fn two_ring_pattern(mesh: &CubedSphere, dpc: usize) -> CsrMatrix {
-    let n = mesh.cell_count();
-    let mut rows = Vec::with_capacity(n * dpc);
-    for c in 0..n {
-        let mut cells: Vec<u32> = Vec::with_capacity(25);
+    pattern_from_cells(mesh.cell_count(), dpc, dpc, |c, cells| {
         for &s in mesh.stencil_of(c) {
             cells.extend_from_slice(mesh.stencil_of(s as usize));
         }
         cells.sort_unstable();
         cells.dedup();
-        for _ in 0..dpc {
-            let mut row = Vec::with_capacity(cells.len() * dpc);
-            for &s in &cells {
-                for k in 0..dpc {
-                    row.push((s as usize * dpc + k) as u32);
-                }
-            }
-            rows.push(row);
-        }
-    }
-    CsrMatrix::from_pattern(n * dpc, n * dpc, rows)
+    })
 }
 
 /// Weak-form force of a depth-integrated GPE field: `F = integral Gamma div(phi)`, the exact
@@ -423,14 +443,28 @@ pub fn rigid_rotation_field(mesh: &CubedSphere, omega: [f64; 3]) -> Vec<f64> {
     out
 }
 
+/// Most neighbors a stencil has (stencil minus the cell itself).
+const MAX_NBRS: usize = STENCIL_WIDTH - 1;
+
 /// Local quadratic fit at one cell: Hessian rows and weighted fit-residual rows over the
-/// cell's stencil (self first).
+/// cell's stencil (self first). Fixed-size so a fit never touches the heap; only the first
+/// `len` columns and `len - 1` residual rows are meaningful (the rest stay zero).
 pub(crate) struct CellFit {
+    /// Stencil length `len` (self included).
+    pub len: usize,
     /// Rows `(w_xx, w_yy, 2 w_xy)` over stencil values (1/m^2).
-    pub hess: [Vec<f64>; 3],
+    pub hess: [[f64; STENCIL_WIDTH]; 3],
     /// Weighted residual rows (`len - 1` rows over `len` stencil values), dimensionless.
-    pub resid: Vec<Vec<f64>>,
+    pub resid: [[f64; STENCIL_WIDTH]; MAX_NBRS],
     pub spacing_m: f64,
+}
+
+impl CellFit {
+    /// The `len - 1` meaningful residual rows.
+    #[inline]
+    pub fn resid_rows(&self) -> &[[f64; STENCIL_WIDTH]] {
+        &self.resid[..self.len - 1]
+    }
 }
 
 /// Solves the 5x5 SPD system `n x = rhs` for several right-hand sides via Cholesky, with an
@@ -487,9 +521,9 @@ pub(crate) fn cell_quadratic_fit(mesh: &CubedSphere, c: usize) -> DeepTimeResult
     let r = mesh.radius_m();
     let (pc, e, no) = (mesh.pos[c], mesh.east[c], mesh.north[c]);
     // Log-map coordinates of the neighbors, scaled by h.
-    let mut rows = Vec::with_capacity(m);
-    let mut wts = Vec::with_capacity(m);
-    for &s in &st[1..] {
+    let mut rows = [[0.0; 5]; MAX_NBRS];
+    let mut wts = [0.0; MAX_NBRS];
+    for (k, &s) in st[1..].iter().enumerate() {
         let p = mesh.pos[s as usize];
         let ang = geodesic_angle(pc, p);
         let t = sub3(p, scale3(pc, dot3(p, pc)));
@@ -498,15 +532,17 @@ pub(crate) fn cell_quadratic_fit(mesh: &CubedSphere, c: usize) -> DeepTimeResult
             r * ang * dot3(t, e) / tn / h,
             r * ang * dot3(t, no) / tn / h,
         );
-        rows.push([x, y, 0.5 * x * x, x * y, 0.5 * y * y]);
-        wts.push(1.0 / (x * x + y * y));
+        rows[k] = [x, y, 0.5 * x * x, x * y, 0.5 * y * y];
+        wts[k] = 1.0 / (x * x + y * y);
     }
+    let (rows, wts) = (&rows[..m], &mut wts[..m]);
     let wsum: f64 = wts.iter().sum();
     for w in wts.iter_mut() {
         *w /= wsum;
     }
+    let wts: &[f64] = wts;
     let mut nmat = [[0.0; 5]; 5];
-    for (row, w) in rows.iter().zip(&wts) {
+    for (row, w) in rows.iter().zip(wts) {
         for i in 0..5 {
             for j in 0..5 {
                 nmat[i][j] += w * row[i] * row[j];
@@ -515,17 +551,16 @@ pub(crate) fn cell_quadratic_fit(mesh: &CubedSphere, c: usize) -> DeepTimeResult
     }
     chol5(&mut nmat, c)?;
     // G = N^-1 M^T W, column k for neighbor k.
-    let mut gcols = Vec::with_capacity(m);
-    for (row, w) in rows.iter().zip(&wts) {
-        let mut b = [0.0; 5];
+    let mut gcols = [[0.0; 5]; MAX_NBRS];
+    for ((row, w), b) in rows.iter().zip(wts).zip(gcols.iter_mut()) {
         for i in 0..5 {
             b[i] = w * row[i];
         }
-        chol5_solve(&nmat, &mut b);
-        gcols.push(b);
+        chol5_solve(&nmat, b);
     }
+    let gcols = &gcols[..m];
     let inv_h2 = 1.0 / (h * h);
-    let mut hess = [vec![0.0; len], vec![0.0; len], vec![0.0; len]];
+    let mut hess = [[0.0; STENCIL_WIDTH]; 3];
     for (k, g) in gcols.iter().enumerate() {
         let vals = [g[2] * inv_h2, g[4] * inv_h2, 2.0 * g[3] * inv_h2];
         for q in 0..3 {
@@ -534,7 +569,7 @@ pub(crate) fn cell_quadratic_fit(mesh: &CubedSphere, c: usize) -> DeepTimeResult
         }
     }
     // Residual rows: sqrt(w_i) * ((I - M G) delta)_i with delta = w_nbr - w_self.
-    let mut resid = vec![vec![0.0; len]; m];
+    let mut resid = [[0.0; STENCIL_WIDTH]; MAX_NBRS];
     for i in 0..m {
         let sw = wts[i].sqrt();
         for (k, g) in gcols.iter().enumerate() {
@@ -548,6 +583,7 @@ pub(crate) fn cell_quadratic_fit(mesh: &CubedSphere, c: usize) -> DeepTimeResult
         }
     }
     Ok(CellFit {
+        len,
         hess,
         resid,
         spacing_m: h,
@@ -577,6 +613,7 @@ pub fn assemble_bending_operator(
     }
     let mut a = two_ring_pattern(mesh, 1);
     let nu = PLATE_POISSON_RATIO;
+    let mut local_buf = [0.0; STENCIL_WIDTH * STENCIL_WIDTH];
     for c in 0..n {
         let fit = cell_quadratic_fit(mesh, c)?;
         let st = mesh.stencil_of(c);
@@ -589,7 +626,7 @@ pub fn assemble_bending_operator(
             [0.0, 0.0, 0.5 * (1.0 - nu) * d],
         ];
         let stab = stab_cs * d * area / fit.spacing_m.powi(4);
-        let mut local = vec![0.0; len * len];
+        let local = &mut local_buf[..len * len];
         for i in 0..len {
             for j in 0..len {
                 let mut s = 0.0;
@@ -599,14 +636,14 @@ pub fn assemble_bending_operator(
                     }
                 }
                 let mut rr = 0.0;
-                for row in &fit.resid {
+                for row in fit.resid_rows() {
                     rr += row[i] * row[j];
                 }
                 local[i * len + j] = area * s + stab * rr;
             }
         }
         local[0] += area * restoring_k[c];
-        scatter_sym(&mut a, st, &mut local)?;
+        scatter_sym(&mut a, st, local)?;
     }
     SpdMatrix::new(
         a,
@@ -620,18 +657,7 @@ pub fn assemble_bending_operator(
 /// Sparse cell-divergence-integral operator `D` (`cells x 2 cells`): `(D v)_c` equals
 /// `cell_divergence_integral(v)[c]` and `D^T Gamma` equals `gpe_force_rhs(Gamma)`.
 pub fn divergence_matrix(mesh: &CubedSphere) -> DeepTimeResult<CsrMatrix> {
-    let n = mesh.cell_count();
-    let rows: Vec<Vec<u32>> = (0..n)
-        .map(|c| {
-            let mut row = Vec::with_capacity(18);
-            for &s in mesh.stencil_of(c) {
-                row.push(2 * s);
-                row.push(2 * s + 1);
-            }
-            row
-        })
-        .collect();
-    let mut d = CsrMatrix::from_pattern(n, 2 * n, rows);
+    let mut d = stencil_pattern_rect(mesh, 1, 2);
     for_each_dual_triangle(mesh, |cells, w| {
         let g = tri_geom(mesh, cells)?;
         let (_, div) = sheet_element_rows(mesh, cells, &g);

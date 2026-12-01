@@ -42,7 +42,7 @@ use deeptime_model::{
     ReadModel, StableId,
 };
 use deeptime_noddy::windowed::bump;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 pub const ANCHORED_KIND_ORE_DEPOSIT: AnchoredKindId = AnchoredKindId(0x0001_0001);
 pub const ANCHORED_KIND_DIP_DOMAIN: AnchoredKindId = AnchoredKindId(0x0001_0002);
@@ -126,6 +126,14 @@ pub(super) struct CrustHost {
     ore_grade: f32,
 }
 
+impl CrustHost {
+    pub(super) fn same_block(self, other: Self) -> bool {
+        self.material == other.material
+            && self.formation == other.formation
+            && self.ore_grade.to_bits() == other.ore_grade.to_bits()
+    }
+}
+
 /// Ore deposit hit for one column.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OreHit {
@@ -171,6 +179,14 @@ pub struct BaseColumnSample {
     pub contact: Option<ContactHit>,
     pub extension_heat_flux_w_m2: f64,
     pub extension_density_offset_kg_m3: f64,
+}
+
+impl BaseColumnSample {
+    pub(super) fn crust_temperature(&self, depth: f64, interior_k: f32) -> f32 {
+        let moho = f64::from(self.interior.moho_depth_m);
+        (f64::from(interior_k)
+            + self.extension_heat_flux_w_m2 * depth.min(moho) / CRUST_CONDUCTIVITY) as f32
+    }
 }
 
 /// Live overlay state for one column (target state, never cached with the base).
@@ -327,7 +343,7 @@ pub struct MaterialEvaluator {
     climate_temp: Option<FieldId>,
     is_ice: Vec<bool>,
     features: Vec<Feature>,
-    feature_bvh: OnceLock<DeepTimeResult<FaceSpatialBvh>>,
+    feature_bvh: FaceSpatialBvh,
     channels: Vec<ExtensionChannel>,
     detail_seed: u64,
     cave_seed: u64,
@@ -343,12 +359,25 @@ fn layer_formation(layer: InteriorLayerKind) -> StableId {
         InteriorLayerKind::OuterCoreLiquid => 3,
         InteriorLayerKind::InnerCoreSolid => 4,
     };
-    StableId::derive_u64("deeptime:interior-layer", 0, 0, code)
+    // These identity channels depend only on the schema, never on a pin or voxel.
+    static IDS: LazyLock<[StableId; 5]> = LazyLock::new(|| {
+        std::array::from_fn(|i| StableId::derive_u64("deeptime:interior-layer", 0, 0, i as u64))
+    });
+    IDS[code]
 }
 
 /// Formation of crystalline basement below the described strata stack.
 pub fn basement_formation() -> StableId {
-    StableId::derive_u64("deeptime:basement", 0, 0, 0)
+    static ID: LazyLock<StableId> =
+        LazyLock::new(|| StableId::derive_u64("deeptime:basement", 0, 0, 0));
+    *ID
+}
+
+/// Block coordinate of a chunk's first column, rejecting chunks past the `i64` block range.
+pub(super) fn chunk_origin(chunk: i64) -> DeepTimeResult<i64> {
+    chunk.checked_mul(16).ok_or_else(|| {
+        DeepTimeError::invalid_config("chunk origin exceeds the block coordinate range")
+    })
 }
 
 fn payload_f64(v: &serde_json::Value, key: &str, id: StableId) -> DeepTimeResult<f64> {
@@ -601,6 +630,7 @@ impl MaterialEvaluator {
         };
         let run = u64::from_le_bytes(model.run_id.0.0[..8].try_into().expect("8 bytes"));
         let m_nominal = projection.meters_per_unit_nominal();
+        let feature_bvh = Self::build_feature_bvh(&projection, &features, m_nominal, r_model)?;
         Ok(Self {
             has_fluid: model.spec.ocean_water_mass_kg > 0.0,
             detail_seed: splitmix64(run ^ 0x5EED_DE7A_11ED),
@@ -614,7 +644,7 @@ impl MaterialEvaluator {
             climate_temp,
             is_ice,
             features,
-            feature_bvh: OnceLock::new(),
+            feature_bvh,
             channels,
             m_nominal,
         })
@@ -713,29 +743,29 @@ impl MaterialEvaluator {
         ])
     }
 
-    fn stencil(&self, d: [f64; 3]) -> (Stencil, usize, i64, i64) {
-        let (face, xi, eta) = dir_to_face_xi_eta(d);
+    fn stencil_coords(&self, dir: [f64; 3]) -> (usize, f64, f64) {
+        let (face, xi, eta) = dir_to_face_xi_eta(dir);
         let n = self.n as f64;
-        let fi = (xi + 1.0) * 0.5 * n - 0.5;
-        let fj = (eta + 1.0) * 0.5 * n - 0.5;
-        let i0 = fi.floor();
-        let j0 = fj.floor();
-        let (i, j) = (i0 as i64, j0 as i64);
         (
-            Stencil {
-                nodes: [
-                    self.node(face, i, j),
-                    self.node(face, i + 1, j),
-                    self.node(face, i, j + 1),
-                    self.node(face, i + 1, j + 1),
-                ],
-                ti: fi - i0,
-                tj: fj - j0,
-            },
             face,
-            i,
-            j,
+            (xi + 1.0) * 0.5 * n - 0.5,
+            (eta + 1.0) * 0.5 * n - 0.5,
         )
+    }
+
+    fn stencil(&self, dir: [f64; 3]) -> Stencil {
+        let (face, fi, fj) = self.stencil_coords(dir);
+        let (i, j) = (fi.floor() as i64, fj.floor() as i64);
+        Stencil {
+            nodes: [
+                self.node(face, i, j),
+                self.node(face, i + 1, j),
+                self.node(face, i, j + 1),
+                self.node(face, i + 1, j + 1),
+            ],
+            ti: fi - fi.floor(),
+            tj: fj - fj.floor(),
+        }
     }
 
     fn plane(&self, id: FieldId) -> &FieldBuffer {
@@ -749,7 +779,7 @@ impl MaterialEvaluator {
 
     /// Continuous elevation (m) under a planet-frame unit direction.
     pub fn elevation_at_dir(&self, dir: [f64; 3]) -> f64 {
-        let (st, ..) = self.stencil(dir);
+        let st = self.stencil(dir);
         let elev = self.plane(self.elevation);
         st.blend(|c| plane_f64(elev, c)) + self.detail_m(dir)
     }
@@ -794,20 +824,21 @@ impl MaterialEvaluator {
         self.base_column_with_candidates(p, None, 0.0)
     }
 
-    pub(super) fn feature_bvh(&self) -> DeepTimeResult<&FaceSpatialBvh> {
-        self.feature_bvh
-            .get_or_init(|| self.build_feature_bvh())
-            .as_ref()
-            .map_err(Clone::clone)
+    pub(super) fn feature_bvh(&self) -> &FaceSpatialBvh {
+        &self.feature_bvh
     }
 
-    fn build_feature_bvh(&self) -> DeepTimeResult<FaceSpatialBvh> {
-        let vb = self.projection.vertical();
-        let radius = self.model.body_params.radius_m;
-        let supports = self.features.iter().enumerate().flat_map(|(index, f)| {
-            let footprint = (f.footprint_m / self.m_nominal).max(f.rule.min_footprint_units);
+    fn build_feature_bvh(
+        projection: &WorldProjection,
+        features: &[Feature],
+        m_nominal: f64,
+        radius: f64,
+    ) -> DeepTimeResult<FaceSpatialBvh> {
+        let vb = projection.vertical();
+        let supports = features.iter().enumerate().flat_map(|(index, f)| {
+            let footprint = (f.footprint_m / m_nominal).max(f.rule.min_footprint_units);
             let isotropic = f.rule.isotropic_in_realized_units;
-            let cylindrical = self.projection.kind() == ProjectionKind::Cylindrical;
+            let cylindrical = projection.kind() == ProjectionKind::Cylindrical;
             // The net chart Jacobian has operator norm at most 2 * nominal.
             // The cylindrical maximum is nominal. Margins bound rounding in
             // the inverse metric outside the cylindrical polar caps.
@@ -819,7 +850,7 @@ impl MaterialEvaluator {
             let support = DisplacedSupport {
                 index,
                 center_unit: f.pos,
-                angular_radius: scale * footprint * self.m_nominal / radius,
+                angular_radius: scale * footprint * m_nominal / radius,
                 // Depths are surface-relative. In particular an ore winner is
                 // picked before depth tests, so retain the full vertical budget.
                 y_min: vb.min_y,
@@ -833,7 +864,7 @@ impl MaterialEvaluator {
             });
             let polar_cap = |sign| {
                 (isotropic && cylindrical).then(|| DisplacedSupport {
-                    center_unit: self.projection.net_to_planet([0.0, sign, 0.0]),
+                    center_unit: projection.net_to_planet([0.0, sign, 0.0]),
                     // Inside this cap the reference's inverse metric can approach
                     // singularity. Retain all isotropic records there. Outside,
                     // the metric condition number is bounded by 1/sin(0.001)^2.
@@ -845,7 +876,7 @@ impl MaterialEvaluator {
                 .into_iter()
                 .flatten()
         });
-        FaceSpatialBvh::from_displaced_supports(&self.projection, supports)
+        FaceSpatialBvh::from_displaced_supports(projection, supports)
     }
 
     pub(super) fn base_column_with_candidates(
@@ -855,7 +886,7 @@ impl MaterialEvaluator {
         elevation_offset_m: f64,
     ) -> DeepTimeResult<BaseColumnSample> {
         let dir = p.dir_unit;
-        let (st, ..) = self.stencil(dir);
+        let st = self.stencil(dir);
         let cell = self.locate(dir);
         let elev_buf = self.plane(self.elevation);
         let elevation_m = st.blend(|c| plane_f64(elev_buf, c)) + self.detail_m(dir);
@@ -1147,7 +1178,7 @@ impl MaterialEvaluator {
         &self,
         col: &ColumnSample,
         by: i32,
-        host: Option<CrustHost>,
+        compiled: Option<(CrustHost, bool)>,
     ) -> VoxelMaterial {
         let base = &col.base;
         let vb = self.projection.vertical();
@@ -1188,24 +1219,25 @@ impl MaterialEvaluator {
         let depth = base.radial.depth_below_surface_m(y).max(0.0);
         let r = self.model.body_params.radius_m;
         let sample = base.interior.sample_at_depth(depth, r);
-        let mut temp = sample.temperature_k as f64;
         let v = match sample.layer {
             InteriorLayerKind::Crust => {
-                let moho = base.interior.moho_depth_m as f64;
-                temp += base.extension_heat_flux_w_m2 * depth.min(moho) / CRUST_CONDUCTIVITY;
+                let temp = base.crust_temperature(depth, sample.temperature_k);
+                let (host, cave) = compiled.unwrap_or_else(|| {
+                    let below = base.radial.surface_y - y;
+                    let cave = base.fluid.is_none()
+                        && (CAVE_MIN_DEPTH_BLOCKS..=CAVE_MAX_DEPTH_BLOCKS).contains(&below)
+                        && self.cave_at_depth(base.dir_unit, y);
+                    (self.crust_host(base, depth), cave)
+                });
                 let CrustHost {
                     material,
                     formation,
                     ore_grade,
-                } = host.unwrap_or_else(|| self.crust_host(base, depth));
+                } = host;
                 let kind = match material {
                     Some(m) if self.is_ice[m.0 as usize] => VoxelKind::Ice,
                     _ => VoxelKind::Bedrock,
                 };
-                let below = base.radial.surface_y - y;
-                let cave = base.fluid.is_none()
-                    && (CAVE_MIN_DEPTH_BLOCKS..=CAVE_MAX_DEPTH_BLOCKS).contains(&below)
-                    && self.cave_noise(base.dir_unit, y) > CAVE_THRESHOLD;
                 if cave {
                     VoxelMaterial {
                         kind: VoxelKind::Air,
@@ -1213,7 +1245,7 @@ impl MaterialEvaluator {
                         formation_id: formation,
                         ore_grade: 0.0,
                         is_cave: true,
-                        temperature_k: temp as f32,
+                        temperature_k: temp,
                         fallout_kg_m2: 0.0,
                     }
                 } else {
@@ -1223,7 +1255,7 @@ impl MaterialEvaluator {
                         formation_id: formation,
                         ore_grade,
                         is_cave: false,
-                        temperature_k: temp as f32,
+                        temperature_k: temp,
                         fallout_kg_m2: 0.0,
                     }
                 }
@@ -1238,7 +1270,7 @@ impl MaterialEvaluator {
                 formation_id: layer_formation(layer),
                 ore_grade: 0.0,
                 is_cave: false,
-                temperature_k: temp as f32,
+                temperature_k: sample.temperature_k,
                 fallout_kg_m2: 0.0,
             },
         };
@@ -1295,12 +1327,13 @@ impl MaterialEvaluator {
         (None, basement_formation())
     }
 
-    fn cave_noise(&self, dir: [f64; 3], y: f64) -> f64 {
+    pub(super) fn cave_at_depth(&self, dir: [f64; 3], y: f64) -> bool {
         let rule = self.projection.realization().scale_policy.caves;
         let wavelength = (4.0 * rule.min_footprint_units).max(16.0);
         let sea = self.projection.vertical().sea_level_y as f64;
         let radius_blocks = self.model.body_params.radius_m / self.m_nominal + (y - sea);
         super::math::value_noise3(self.cave_seed, scale3(dir, radius_blocks / wavelength))
+            > CAVE_THRESHOLD
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1315,11 +1348,24 @@ impl MaterialEvaluator {
         overlay: Option<&LiveOverlaySnapshot>,
     ) -> DeepTimeResult<CompiledChunk> {
         let view = self.view_with_overlay(overlay)?;
+        let program = super::program::ChunkGeologyProgram::compile_chunk(self, cx, cz)?;
+        Ok(program.execute_with_view(overlay, view))
+    }
+
+    /// Independent point-by-point oracle for the compiled chunk, including its packed form.
+    pub fn compile_chunk_sections_reference(
+        &self,
+        cx: i64,
+        cz: i64,
+        overlay: Option<&LiveOverlaySnapshot>,
+    ) -> DeepTimeResult<CompiledChunk> {
+        let view = self.view_with_overlay(overlay)?;
         let vb = *self.projection.vertical();
+        let (x0, z0) = (chunk_origin(cx)?, chunk_origin(cz)?);
         let mut cols = Vec::with_capacity(256);
         for lz in 0..16 {
             for lx in 0..16 {
-                let (bx, bz) = (cx * 16 + lx, cz * 16 + lz);
+                let (bx, bz) = (x0 + lx, z0 + lz);
                 let base = self.evaluate_base_column(bx, bz)?;
                 cols.push(self.compose(bx, bz, base, overlay));
             }
@@ -1330,66 +1376,9 @@ impl MaterialEvaluator {
             surface_y[k] = c.surface_y;
             ocean_floor_y[k] = c.base.ocean_floor_y;
         }
-        let max_top = surface_y.iter().copied().max().unwrap_or(vb.min_y);
-        let r = self.model.body_params.radius_m;
         let mut sections = Vec::with_capacity(vb.section_count());
         for index in 0..vb.section_count() {
             let y0 = vb.min_y + 16 * index as i32;
-            let y1 = y0 + 15;
-            if y0 > max_top {
-                sections.push(CompiledSection {
-                    index,
-                    y_base: y0,
-                    content: SectionContent::EmptyAir,
-                    temperature_range_k: None,
-                });
-                continue;
-            }
-            // Fast path: every column lies inside one non-crust interior layer.
-            let mut uniform: Option<InteriorLayerKind> = None;
-            let mut fast = y1 < max_top;
-            let (mut t_lo, mut t_hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for c in &cols {
-                if !fast {
-                    break;
-                }
-                if y1 > c.base.ocean_floor_y {
-                    fast = false;
-                    break;
-                }
-                let top = c
-                    .base
-                    .radial
-                    .depth_below_surface_m(y1 as f64 + 0.5)
-                    .max(0.0);
-                let bot = c
-                    .base
-                    .radial
-                    .depth_below_surface_m(y0 as f64 + 0.5)
-                    .max(0.0);
-                let st = c.base.interior.sample_at_depth(top, r);
-                let sb = c.base.interior.sample_at_depth(bot, r);
-                if st.layer != sb.layer
-                    || st.layer == InteriorLayerKind::Crust
-                    || uniform.is_some_and(|u| u != st.layer)
-                {
-                    fast = false;
-                    break;
-                }
-                uniform = Some(st.layer);
-                t_lo = t_lo.min(st.temperature_k.min(sb.temperature_k));
-                t_hi = t_hi.max(st.temperature_k.max(sb.temperature_k));
-            }
-            if fast && uniform.is_some() {
-                let rep = self.voxel_in_column(&cols[0], y0 + 8);
-                sections.push(CompiledSection {
-                    index,
-                    y_base: y0,
-                    content: SectionContent::SingleValue(rep),
-                    temperature_range_k: Some((t_lo, t_hi)),
-                });
-                continue;
-            }
             let mut voxels = Vec::with_capacity(4096);
             for ly in 0..16 {
                 for c in &cols {
@@ -1402,9 +1391,12 @@ impl MaterialEvaluator {
                     (a.0.min(v.temperature_k), a.1.max(v.temperature_k))
                 });
             let first = voxels[0];
-            // `y0 <= max_top`, so at least one voxel is non-air and an all-equal section is a
-            // genuine single block, never open sky.
-            let content = if voxels.iter().all(|v| v.same_block(&first)) {
+            let open_sky = voxels
+                .iter()
+                .all(|v| v.kind == VoxelKind::Air && !v.is_cave);
+            let content = if open_sky {
+                SectionContent::EmptyAir
+            } else if voxels.iter().all(|v| v.same_block(&first)) {
                 SectionContent::SingleValue(voxels[8 * 256])
             } else {
                 SectionContent::Mixed(voxels.into_boxed_slice())
@@ -1413,7 +1405,7 @@ impl MaterialEvaluator {
                 index,
                 y_base: y0,
                 content,
-                temperature_range_k: Some((t_lo, t_hi)),
+                temperature_range_k: (!open_sky).then_some((t_lo, t_hi)),
             });
         }
         Ok(CompiledChunk {
@@ -1431,13 +1423,17 @@ impl MaterialEvaluator {
     // Conservative surface bounds (supercruise, LOD envelopes)
     // -----------------------------------------------------------------------------------------
 
-    /// Min/max elevation (m) over the dilated bilinear stencil around `dir`.
-    fn stencil_envelope(&self, dir: [f64; 3], lo: &mut f64, hi: &mut f64) {
-        let (_, face, i, j) = self.stencil(dir);
+    fn stencil_origin(&self, dir: [f64; 3]) -> (usize, i64, i64) {
+        let (face, i, j) = self.stencil_coords(dir);
+        (face, i.floor() as i64, j.floor() as i64)
+    }
+
+    /// Min/max elevation over the union of the dilated 6x6 stencils with these origins.
+    fn stencil_envelope(&self, face: usize, i: [i64; 2], j: [i64; 2], lo: &mut f64, hi: &mut f64) {
         let elev = self.plane(self.elevation);
-        for dj in -2..=3 {
-            for di in -2..=3 {
-                let v = plane_f64(elev, self.grid_cell(face, i + di, j + dj));
+        for row in j[0] - 2..=j[1] + 3 {
+            for col in i[0] - 2..=i[1] + 3 {
+                let v = plane_f64(elev, self.grid_cell(face, col, row));
                 *lo = lo.min(v);
                 *hi = hi.max(v);
             }
@@ -1476,6 +1472,43 @@ impl MaterialEvaluator {
                 "query_surface_bounds: invalid patch face {face}, u [{u_min}, {u_max}], v [{v_min}, {v_max}]"
             )));
         }
+        // Shortcut, exactly equal to `scan_face_surface_bounds`. With a zero vector part the
+        // orientation matrix is exactly the identity, so the net face is the model face and,
+        // both charts being equiangular, a sample at `(u, v)` has stencil origin
+        // `(floor(u n - 1/2), floor((1 - v) n - 1/2))` up to a few ulps of `tan`/`atan`
+        // round-off. The scan steps by a tenth of a cell along both axes over the full tensor
+        // grid, so it visits every origin pair in the endpoint rectangle and no other. The
+        // union of those dilated stencils is one dilated rectangle. If an endpoint is within
+        // `CHART_TIE` of a face edge or of a cell tie, round-off could move the scan's origin,
+        // so the scan stays authoritative there.
+        const CHART_TIE: f64 = 1e-10;
+        let [qx, qy, qz, _] = self.projection.realization().so3_orientation;
+        if [qx, qy, qz] == [0.0; 3] {
+            let n = self.n as f64;
+            let endpoints = [u_min, u_max, 1.0 - v_max, 1.0 - v_min];
+            let origins = endpoints.map(|t| t * n - 0.5);
+            let inside_face = endpoints
+                .iter()
+                .all(|&t| t > CHART_TIE && t < 1.0 - CHART_TIE);
+            let clear_of_ties = origins
+                .iter()
+                .all(|t| (t - t.round()).abs() > CHART_TIE * n);
+            if inside_face && clear_of_ties {
+                let [i0, i1, j0, j1] = origins.map(|t| t.floor() as i64);
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                self.stencil_envelope(face as usize, [i0, i1], [j0, j1], &mut lo, &mut hi);
+                return Ok(self.envelope_to_y(lo, hi));
+            }
+        }
+        Ok(self.scan_face_surface_bounds(face, [u_min, u_max], [v_min, v_max]))
+    }
+
+    fn scan_face_surface_bounds(
+        &self,
+        face: u8,
+        [u_min, u_max]: [f64; 2],
+        [v_min, v_max]: [f64; 2],
+    ) -> (f32, f32) {
         let step = self.scan_step(std::f64::consts::FRAC_PI_2);
         let nu = ((u_max - u_min) / step).ceil().max(1.0) as u64;
         let nv = ((v_max - v_min) / step).ceil().max(1.0) as u64;
@@ -1486,6 +1519,7 @@ impl MaterialEvaluator {
             } else {
                 v_min + (v_max - v_min) * (a as f64 / nv as f64)
             };
+            let mut previous = None;
             for b in 0..=nu {
                 let u = if b == nu {
                     u_max
@@ -1493,10 +1527,15 @@ impl MaterialEvaluator {
                     u_min + (u_max - u_min) * (b as f64 / nu as f64)
                 };
                 let d = self.projection.face_uv_to_dir(face, u, v);
-                self.stencil_envelope(d, &mut lo, &mut hi);
+                let origin = self.stencil_origin(d);
+                if previous != Some(origin) {
+                    let (f, i, j) = origin;
+                    self.stencil_envelope(f, [i; 2], [j; 2], &mut lo, &mut hi);
+                    previous = Some(origin);
+                }
             }
         }
-        Ok(self.envelope_to_y(lo, hi))
+        self.envelope_to_y(lo, hi)
     }
 
     /// Zero-allocation conservative `(min_y, max_y)` of the base `surface_y` over every
@@ -1526,7 +1565,8 @@ impl MaterialEvaluator {
             loop {
                 if let Ok(p) = self.projection.block_to_sphere(x, z) {
                     any = true;
-                    self.stencil_envelope(p.dir_unit, &mut lo, &mut hi);
+                    let (f, i, j) = self.stencil_origin(p.dir_unit);
+                    self.stencil_envelope(f, [i; 2], [j; 2], &mut lo, &mut hi);
                 }
                 if x == x1 - 1 {
                     break;
@@ -1549,5 +1589,75 @@ impl MaterialEvaluator {
     /// `true` when the projection is a cube cross-net (net faces are the supercruise tiles).
     pub fn is_cube_net(&self) -> bool {
         self.projection.kind() == ProjectionKind::CubeCrossNet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v3::two_age_specimen;
+    use deeptime_model::Realization;
+
+    #[test]
+    fn aligned_stencil_union_matches_projected_surface_bounds() {
+        let model = Arc::new(two_age_specimen(1).unwrap());
+        let p = WorldProjection::new(
+            Realization::orbis_mega(2_097_152),
+            model.body_params.radius_m,
+        )
+        .unwrap();
+        let eval = MaterialEvaluator::new(model, p).unwrap();
+        for face in 0..6 {
+            for (u, v) in [
+                ([0.25, 0.75], [0.25, 0.75]),
+                ([0.02, 0.14], [0.81, 0.97]),
+                ([0.99, 0.99], [0.002, 0.002]),
+            ] {
+                assert_eq!(
+                    eval.query_surface_bounds(face, u[0], u[1], v[0], v[1])
+                        .unwrap(),
+                    eval.scan_face_surface_bounds(face, u, v)
+                );
+            }
+        }
+    }
+
+    /// Patches whose endpoints sit on cell ties, within round-off of a tie, on face edges, or
+    /// at generic positions. The shortcut must agree with the dense scan in every case.
+    #[test]
+    fn surface_bounds_shortcut_matches_scan_at_ties_and_face_edges() {
+        let model = Arc::new(two_age_specimen(1).unwrap());
+        let p = WorldProjection::new(Realization::orbis_mega(65_536), model.body_params.radius_m)
+            .unwrap();
+        let eval = MaterialEvaluator::new(model, p).unwrap();
+        let n = eval.n as f64;
+        let tie = |k: f64| (k + 0.5) / n;
+        let mut key = 0x5EED_u64;
+        let mut next = || {
+            key = splitmix64(key);
+            (key >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut patches = vec![
+            ([tie(3.0), tie(9.0)], [tie(4.0), tie(6.0)]),
+            ([tie(3.0) + 1e-13, tie(9.0) - 1e-13], [0.3, 0.4]),
+            ([tie(3.0) + 1e-6, tie(9.0) - 1e-6], [0.3, 0.4]),
+            ([0.0, 0.05], [0.95, 1.0]),
+            ([1e-12, 0.05], [0.95, 1.0 - 1e-12]),
+            ([0.5, 0.5], [0.5, 0.5]),
+        ];
+        for _ in 0..24 {
+            let (u, v) = (0.9 * next(), 0.9 * next());
+            patches.push(([u, u + 0.1 * next()], [v, v + 0.1 * next()]));
+        }
+        for face in 0..6 {
+            for &(u, v) in &patches {
+                assert_eq!(
+                    eval.query_surface_bounds(face, u[0], u[1], v[0], v[1])
+                        .unwrap(),
+                    eval.scan_face_surface_bounds(face, u, v),
+                    "face {face} u {u:?} v {v:?}"
+                );
+            }
+        }
     }
 }

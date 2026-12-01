@@ -3,15 +3,23 @@
 //! success). A registry is explicitly created and shared with JNI by its u64 ID.
 //! Read functions take the opaque lease acquired for an explicit generation.
 //! Caller-owned output pointers must be aligned, writable and exclusively
-//! accessible. UTF-8 C strings must be terminated. A lease must be released
-//! exactly once after all concurrent readers have finished.
+//! accessible. UTF-8 C strings must be terminated. Each lease is released once.
+//! Leases are table tokens, never dereferenced pointers, so a NULL, forged,
+//! released or double-released lease returns INVALID_CONFIG instead of touching
+//! memory, and a release racing a reader cannot free data the reader still uses.
+//! `src/v3/services_v3.h` declares this ABI. `tests/services_v3_layout.rs` checks it.
 use super::{LeasedPlanetView, PlanetGenerationKey, host};
 use deeptime_model::{DeepTimeError, DeepTimeResult, ErrorCode, InteriorLayerKind};
 use deeptime_synth::v3::ANCHORED_KIND_ORE_DEPOSIT;
 use mic_native_rt::services::{publish as publish_table, version};
 use std::{
+    collections::HashMap,
     ffi::{CStr, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[repr(C)]
@@ -23,6 +31,10 @@ pub struct Address {
     pub generation: u64,
 }
 
+/// Borrows a required NUL-terminated UTF-8 argument for the duration of one call.
+///
+/// # Safety
+/// A non-null `p` must point to a NUL-terminated string that outlives the call.
 unsafe fn string<'a>(p: *const c_char) -> DeepTimeResult<&'a str> {
     if p.is_null() {
         return Err(DeepTimeError::invalid_config("null C string"));
@@ -42,25 +54,85 @@ impl Address {
     }
 }
 
+/// `DtMcLease`: an opaque nonzero token into [`LEASES`].
 type Lease = *const c_void;
-unsafe fn view<'a>(p: Lease) -> DeepTimeResult<&'a LeasedPlanetView> {
-    unsafe { p.cast::<LeasedPlanetView>().as_ref() }
-        .ok_or_else(|| DeepTimeError::invalid_config("null lease"))
+
+/// Tokens are never recycled, so a stale lease cannot alias a newer one.
+static NEXT_LEASE: AtomicUsize = AtomicUsize::new(1);
+static LEASES: LazyLock<RwLock<HashMap<usize, Arc<LeasedPlanetView>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn leases_poisoned<T>(_: std::sync::PoisonError<T>) -> DeepTimeError {
+    DeepTimeError::executor_failure("lease table poisoned")
 }
 
+fn invalid_lease() -> DeepTimeError {
+    DeepTimeError::invalid_config("null, unknown or released lease")
+}
+
+fn lease(view: LeasedPlanetView) -> DeepTimeResult<Lease> {
+    let token = NEXT_LEASE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| DeepTimeError::budget_exceeded("lease tokens exhausted"))?;
+    LEASES
+        .write()
+        .map_err(leases_poisoned)?
+        .insert(token, Arc::new(view));
+    Ok(std::ptr::without_provenance(token))
+}
+
+/// The returned `Arc` keeps the view alive for the call even if another thread
+/// releases the lease concurrently.
+fn view(p: Lease) -> DeepTimeResult<Arc<LeasedPlanetView>> {
+    LEASES
+        .read()
+        .map_err(leases_poisoned)?
+        .get(&p.addr())
+        .cloned()
+        .ok_or_else(invalid_lease)
+}
+
+fn release_lease(p: Lease) -> DeepTimeResult<()> {
+    // The guard is a temporary of this statement, so the view drops after unlocking.
+    let removed = LEASES.write().map_err(leases_poisoned)?.remove(&p.addr());
+    removed.map(drop).ok_or_else(invalid_lease)
+}
+
+/// Runs one exported call. Every service function goes through here so no panic
+/// unwinds into the host, and every failure is reported as its `ErrorCode`.
 fn status(f: impl FnOnce() -> DeepTimeResult<()>) -> u32 {
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
+        Ok(Ok(())) => ErrorCode::Ok as u32,
         Ok(Err(e)) => e.code as u32,
         Err(_) => ErrorCode::ExecutorFailure as u32,
     }
 }
 
+/// Validates a caller-owned output pointer before anything is written through it.
 fn output<T>(p: *mut T) -> DeepTimeResult<*mut T> {
-    if p.is_null() {
-        return Err(DeepTimeError::invalid_config("null output pointer"));
+    if p.is_null() || !p.is_aligned() {
+        return Err(DeepTimeError::invalid_config(
+            "null or misaligned output pointer",
+        ));
     }
     Ok(p)
+}
+
+/// Reduces the periodic x axis before projecting. The synth wrap translation
+/// negates the wrapped multiple of the circumference, which overflows near `i64::MIN`.
+fn wrap_x(v: &LeasedPlanetView, x: i64) -> i64 {
+    x.rem_euclid(v.evaluator.projection().circumference_units())
+}
+
+/// `DtMcInterior::layer` codes, documented in `services_v3.h`.
+const fn layer_code(layer: InteriorLayerKind) -> u32 {
+    match layer {
+        InteriorLayerKind::Crust => 0,
+        InteriorLayerKind::LithosphericMantle => 1,
+        InteriorLayerKind::AsthenosphericMantle => 2,
+        InteriorLayerKind::OuterCoreLiquid => 3,
+        InteriorLayerKind::InnerCoreSolid => 4,
+    }
 }
 
 #[repr(C)]
@@ -77,10 +149,10 @@ pub struct Pin {
 pub struct PlanetService {
     pub create_registry: unsafe extern "C" fn(usize, *mut u64) -> u32,
     pub close_registry: extern "C" fn(u64) -> u32,
-    pub register: unsafe extern "C" fn(Address, *const c_char, *mut u64) -> u32,
+    pub register_planet: unsafe extern "C" fn(Address, *const c_char, *mut u64) -> u32,
     pub unload: unsafe extern "C" fn(Address) -> u32,
     pub acquire: unsafe extern "C" fn(Address, *mut Lease) -> u32,
-    pub release: unsafe extern "C" fn(Lease) -> u32,
+    pub release: extern "C" fn(Lease) -> u32,
     pub pin: unsafe extern "C" fn(Lease, *mut Pin) -> u32,
 }
 
@@ -105,24 +177,19 @@ unsafe extern "C" fn unload(a: Address) -> u32 {
 unsafe extern "C" fn acquire(a: Address, out: *mut Lease) -> u32 {
     status(|| unsafe {
         let out = output(out)?;
-        let lease = host::get(a.registry)?.acquire_view(&a.key()?)?;
-        out.write(Box::into_raw(Box::new(lease)).cast());
+        let view = host::get(a.registry)?.acquire_view(&a.key()?)?;
+        out.write(lease(view)?);
         Ok(())
     })
 }
-unsafe extern "C" fn release(p: Lease) -> u32 {
-    status(|| unsafe {
-        if p.is_null() {
-            return Err(DeepTimeError::invalid_config("null lease"));
-        }
-        drop(Box::from_raw(p.cast_mut().cast::<LeasedPlanetView>()));
-        Ok(())
-    })
+extern "C" fn release(p: Lease) -> u32 {
+    status(|| release_lease(p))
 }
 unsafe extern "C" fn pin(p: Lease, out: *mut Pin) -> u32 {
     status(|| unsafe {
         let v = view(p)?;
-        output(out)?.write(Pin {
+        let out = output(out)?;
+        out.write(Pin {
             planet: v.pin.planet_id.0.0,
             realization: v.pin.realization_id.0.0,
             catalog: v.pin.catalog_digest.0.0,
@@ -174,6 +241,7 @@ pub struct SitesService {
     pub count: unsafe extern "C" fn(Lease, *mut usize) -> u32,
     pub get: unsafe extern "C" fn(Lease, usize, *mut Site) -> u32,
 }
+/// Ore deposits alive at the pinned geological age.
 fn sites(v: &LeasedPlanetView) -> impl Iterator<Item = &deeptime_model::AnchoredHeader> {
     v.model.anchored_headers.iter().filter(|h| {
         h.kind_id == ANCHORED_KIND_ORE_DEPOSIT
@@ -183,13 +251,16 @@ fn sites(v: &LeasedPlanetView) -> impl Iterator<Item = &deeptime_model::Anchored
 }
 unsafe extern "C" fn sites_count(p: Lease, out: *mut usize) -> u32 {
     status(|| unsafe {
-        output(out)?.write(sites(view(p)?).count());
+        let v = view(p)?;
+        let count = sites(&v).count();
+        output(out)?.write(count);
         Ok(())
     })
 }
 unsafe extern "C" fn site(p: Lease, index: usize, out: *mut Site) -> u32 {
     status(|| unsafe {
-        let s = sites(view(p)?)
+        let v = view(p)?;
+        let s = sites(&v)
             .nth(index)
             .ok_or_else(|| DeepTimeError::invalid_config("site index out of range"))?;
         output(out)?.write(Site {
@@ -208,13 +279,13 @@ pub struct ProjectionService {
 }
 unsafe extern "C" fn project(p: Lease, x: i64, z: i64, out: *mut [f64; 3]) -> u32 {
     status(|| unsafe {
-        output(out)?.write(
-            view(p)?
-                .evaluator
-                .projection()
-                .block_to_sphere(x, z)?
-                .dir_unit,
-        );
+        let v = view(p)?;
+        let dir = v
+            .evaluator
+            .projection()
+            .block_to_sphere(wrap_x(&v, x), z)?
+            .dir_unit;
+        output(out)?.write(dir);
         Ok(())
     })
 }
@@ -228,12 +299,10 @@ unsafe extern "C" fn bounds(
     out: *mut [f32; 2],
 ) -> u32 {
     status(|| unsafe {
-        output(out)?.write(
-            view(p)?
-                .evaluator
-                .query_surface_bounds(face, u0, u1, v0, v1)?
-                .into(),
-        );
+        let (lo, hi) = view(p)?
+            .evaluator
+            .query_surface_bounds(face, u0, u1, v0, v1)?;
+        output(out)?.write([lo, hi]);
         Ok(())
     })
 }
@@ -252,13 +321,15 @@ pub struct ProvincesService {
 }
 unsafe extern "C" fn count_provinces(p: Lease, out: *mut usize) -> u32 {
     status(|| unsafe {
-        output(out)?.write(view(p)?.model.provinces.nodes.len());
+        let count = view(p)?.model.provinces.nodes.len();
+        output(out)?.write(count);
         Ok(())
     })
 }
 unsafe extern "C" fn province(p: Lease, index: usize, out: *mut Province) -> u32 {
     status(|| unsafe {
-        let n = view(p)?
+        let v = view(p)?;
+        let n = v
             .model
             .provinces
             .nodes
@@ -289,23 +360,18 @@ pub struct InteriorService {
 unsafe extern "C" fn interior(p: Lease, x: i64, z: i64, depth: f64, out: *mut Interior) -> u32 {
     status(|| unsafe {
         let v = view(p)?;
-        if !depth.is_finite() || !(0.0..=v.model.body_params.radius_m).contains(&depth) {
+        let radius = v.model.body_params.radius_m;
+        // NaN fails the range check too.
+        if !(0.0..=radius).contains(&depth) {
             return Err(DeepTimeError::invalid_config("depth outside planet"));
         }
         let s = v
             .evaluator
-            .evaluate_base_column(x, z)?
+            .evaluate_base_column(wrap_x(&v, x), z)?
             .interior
-            .sample_at_depth(depth, v.model.body_params.radius_m);
-        let layer = match s.layer {
-            InteriorLayerKind::Crust => 0,
-            InteriorLayerKind::LithosphericMantle => 1,
-            InteriorLayerKind::AsthenosphericMantle => 2,
-            InteriorLayerKind::OuterCoreLiquid => 3,
-            InteriorLayerKind::InnerCoreSolid => 4,
-        };
+            .sample_at_depth(depth, radius);
         output(out)?.write(Interior {
-            layer,
+            layer: layer_code(s.layer),
             temperature_k: s.temperature_k,
             pressure_pa: s.pressure_pa,
             gravity_m_s2: s.gravity_m_s2,
@@ -318,7 +384,7 @@ unsafe extern "C" fn interior(p: Lease, x: i64, z: i64, depth: f64, out: *mut In
 pub static PLANET: PlanetService = PlanetService {
     create_registry: create,
     close_registry: close,
-    register,
+    register_planet: register,
     unload,
     acquire,
     release,

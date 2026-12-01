@@ -10,16 +10,18 @@ pub struct DtEvaluatorV3(MaterialEvaluator);
 static EVALUATORS: Handles<DtEvaluatorV3> = Handles::new();
 
 impl DtRealizationV3 {
+    /// Builds the world projection with identity orientation and the default scale
+    /// policy. `WorldProjection::new` validates the remaining realization fields.
     fn projection(&self, radius: f64) -> DeepTimeResult<WorldProjection> {
         let projection = match self.projection {
-            1 => ProjectionKind::CubeCrossNet,
-            2 => ProjectionKind::EquatorialStrip,
-            3 => ProjectionKind::Cylindrical,
+            DT_CUBE_CROSS_NET => ProjectionKind::CubeCrossNet,
+            DT_EQUATORIAL_STRIP => ProjectionKind::EquatorialStrip,
+            DT_CYLINDRICAL => ProjectionKind::Cylindrical,
             _ => return Err(DeepTimeError::invalid_config("unknown projection")),
         };
         let depth_mode = match self.depth_mode {
-            1 => DepthMode::SingleRadialColumn,
-            2 => DepthMode::MultiShell,
+            DT_SINGLE_RADIAL_COLUMN => DepthMode::SingleRadialColumn,
+            DT_MULTI_SHELL => DepthMode::MultiShell,
             _ => return Err(DeepTimeError::invalid_config("unknown depth mode")),
         };
         let height = i64::from(self.max_y) - i64::from(self.min_y) + 1;
@@ -34,6 +36,7 @@ impl DtRealizationV3 {
                 realization_version: Realization::CURRENT_VERSION,
                 projection,
                 circumference_units: self.circumference_units,
+                // Identity quaternion (x, y, z, w).
                 so3_orientation: [0., 0., 0., 1.],
                 scale_policy: Default::default(),
                 max_lod_level: MAX_LOD_LEVEL,
@@ -76,7 +79,8 @@ pub extern "C" fn deeptime_v3_evaluator_free(e: *mut DtEvaluatorV3) -> DtStatus 
 }
 
 impl DtEvaluatorV3 {
-    // Reduce the periodic axis before synth computes its doubled-coordinate wrap translation.
+    /// Reduces the periodic x axis first. The synth wrap translation negates the
+    /// wrapped multiple of the circumference, which overflows for `bx` near `i64::MIN`.
     fn wrap_x(&self, bx: i64) -> i64 {
         bx.rem_euclid(self.0.projection().circumference_units())
     }
@@ -169,21 +173,11 @@ pub unsafe extern "C" fn deeptime_v3_query_voxel(
         let snap = optional_snapshot(overlay)?;
         let v =
             e.0.evaluate_voxel_with_overlay(e.wrap_x(bx), by, bz, snap.as_deref())?;
-        let kind = match v.kind {
-            VoxelKind::Air => 0,
-            VoxelKind::Water => 1,
-            VoxelKind::Ice => 2,
-            VoxelKind::Snow => 3,
-            VoxelKind::Bedrock => 4,
-            VoxelKind::Mantle => 5,
-            VoxelKind::OuterCoreLiquid => 6,
-            VoxelKind::InnerCoreSolid => 7,
-        };
         unsafe {
             out.write(DtVoxelSampleV3 {
                 struct_size: size_of::<DtVoxelSampleV3>() as u32,
-                kind,
-                material_id: v.material_id.map_or(u32::MAX, |m| u32::from(m.0)),
+                kind: voxel_kind_code(v.kind),
+                material_id: v.material_id.map_or(DT_MATERIAL_NONE, |m| u32::from(m.0)),
                 formation_id: v.formation_id.0,
                 ore_grade: v.ore_grade,
                 is_cave: v.is_cave as u8,
@@ -195,6 +189,31 @@ pub unsafe extern "C" fn deeptime_v3_query_voxel(
     })
 }
 
+const fn voxel_kind_code(kind: VoxelKind) -> u32 {
+    match kind {
+        VoxelKind::Air => DT_AIR,
+        VoxelKind::Water => DT_WATER,
+        VoxelKind::Ice => DT_ICE,
+        VoxelKind::Snow => DT_SNOW,
+        VoxelKind::Bedrock => DT_BEDROCK,
+        VoxelKind::Mantle => DT_MANTLE,
+        VoxelKind::OuterCoreLiquid => DT_OUTER_CORE_LIQUID,
+        VoxelKind::InnerCoreSolid => DT_INNER_CORE_SOLID,
+    }
+}
+
+const fn layer_code(layer: InteriorLayerKind) -> u32 {
+    match layer {
+        InteriorLayerKind::Crust => DT_LAYER_CRUST,
+        InteriorLayerKind::LithosphericMantle => DT_LAYER_LITHOSPHERIC_MANTLE,
+        InteriorLayerKind::AsthenosphericMantle => DT_LAYER_ASTHENOSPHERIC_MANTLE,
+        InteriorLayerKind::OuterCoreLiquid => DT_LAYER_OUTER_CORE_LIQUID,
+        InteriorLayerKind::InnerCoreSolid => DT_LAYER_INNER_CORE_SOLID,
+    }
+}
+
+/// Index of the native-grid cell containing `dir`, in `(face, eta, xi)` row-major
+/// order over a `6 * face_res * face_res` plane.
 fn cell(dir: [f64; 3], face_res: u32) -> DeepTimeResult<usize> {
     if !dir.iter().all(|x| x.is_finite()) || dir == [0.; 3] {
         return Err(DeepTimeError::invalid_config(
@@ -206,6 +225,7 @@ fn cell(dir: [f64; 3], face_res: u32) -> DeepTimeResult<usize> {
         return Err(DeepTimeError::corrupt_archive("invalid plane dimensions"));
     }
     let (face, xi, eta) = dir_to_face_xi_eta(dir);
+    // Map a face coordinate in [-1, 1] to [0, n). The +1 edge belongs to the last cell.
     let index = |x: f64| (((x + 1.) * 0.5 * n as f64).floor() as usize).min(n - 1);
     Ok((face * n + index(eta)) * n + index(xi))
 }
@@ -300,17 +320,10 @@ pub unsafe extern "C" fn deeptime_v3_query_interior(
             .get(cell([x, y, z], p.model.face_res)?)
             .ok_or_else(|| DeepTimeError::corrupt_archive("missing interior cell"))?;
         let v = profile.sample_at_depth(depth_m, r);
-        let layer = match v.layer {
-            InteriorLayerKind::Crust => 0,
-            InteriorLayerKind::LithosphericMantle => 1,
-            InteriorLayerKind::AsthenosphericMantle => 2,
-            InteriorLayerKind::OuterCoreLiquid => 3,
-            InteriorLayerKind::InnerCoreSolid => 4,
-        };
         unsafe {
             out.write(DtInteriorSampleV3 {
                 struct_size: size_of::<DtInteriorSampleV3>() as u32,
-                layer,
+                layer: layer_code(v.layer),
                 temperature_k: v.temperature_k,
                 pressure_pa: v.pressure_pa,
                 gravity_m_s2: v.gravity_m_s2,

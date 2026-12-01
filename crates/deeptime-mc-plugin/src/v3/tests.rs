@@ -485,3 +485,195 @@ fn real_java_decodes_two_ages_at_both_world_sizes() {
         }
     }
 }
+
+/// Error edges of the published C service tables: NULL and misaligned outputs,
+/// zero budgets, forged, released and double-released leases, closed registries,
+/// wrong timekeepers, out-of-range indices and depths, and extreme x coordinates.
+#[test]
+fn service_tables_reject_invalid_handles_and_arguments() {
+    use services::{Address, DYNAMICS, INTERIOR, Interior, PLANET, PROJECTION, Pin, SITES, Site};
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    const OK: u32 = ErrorCode::Ok as u32;
+    const INVALID: u32 = ErrorCode::InvalidConfig as u32;
+    const UNKNOWN: u32 = ErrorCode::UnknownPlanet as u32;
+
+    let mut id = 0u64;
+    unsafe {
+        assert_eq!((PLANET.create_registry)(0, &mut id), INVALID, "zero budget");
+        assert_eq!((PLANET.create_registry)(32 << 20, null_mut()), INVALID);
+        let mut storage = [0u64; 2];
+        let misaligned = storage.as_mut_ptr().cast::<u8>().add(4).cast::<u64>();
+        assert_eq!((PLANET.create_registry)(32 << 20, misaligned), INVALID);
+        assert_eq!(storage, [0, 0]);
+        assert_eq!((PLANET.create_registry)(32 << 20, &mut id), OK);
+    }
+    let mut a = Address {
+        registry: id,
+        save: c"save".as_ptr(),
+        dimension: c"dim".as_ptr(),
+        generation: 1,
+    };
+    let key = PlanetGenerationKey::new("save", "dim", 1);
+    let timekeeper = setup(
+        &host::get(id).unwrap(),
+        &key,
+        1,
+        Realization::cylindrical_dev(65_536),
+    )
+    .unwrap();
+
+    let mut lease: *const c_void = null();
+    unsafe {
+        assert_eq!((PLANET.acquire)(a, null_mut()), INVALID);
+        a.save = null();
+        assert_eq!((PLANET.acquire)(a, &mut lease), INVALID, "null save string");
+        a.save = c"save".as_ptr();
+        a.generation = 2;
+        assert_eq!((PLANET.acquire)(a, &mut lease), UNKNOWN);
+        a.generation = 1;
+        assert!(lease.is_null(), "a failed acquire wrote its output");
+        assert_eq!((PLANET.acquire)(a, &mut lease), OK);
+        assert!(!lease.is_null());
+
+        // Leases are tokens: NULL, forged and released values fail explicitly.
+        let mut pin: Pin = std::mem::zeroed();
+        assert_eq!((PLANET.pin)(null(), &mut pin), INVALID);
+        assert_eq!(
+            (PLANET.pin)(std::ptr::without_provenance(usize::MAX), &mut pin),
+            INVALID
+        );
+        assert_eq!((PLANET.pin)(lease, null_mut()), INVALID);
+        assert_eq!((PLANET.release)(null()), INVALID);
+
+        // Extreme x wraps around the circumference instead of overflowing.
+        let mut dir = [f64::NAN; 3];
+        assert_eq!(
+            (PROJECTION.block_to_sphere)(lease, i64::MIN, 0, &mut dir),
+            OK
+        );
+        let mut same = [f64::NAN; 3];
+        assert_eq!((PROJECTION.block_to_sphere)(lease, 0, 0, &mut same), OK);
+        assert_eq!(dir, same);
+        let mut bounds = [f32::NAN; 2];
+        assert_eq!(
+            (PROJECTION.surface_bounds)(lease, 4, 0.5, 0.5, 0.5, 0.5, null_mut()),
+            INVALID
+        );
+        assert_eq!(
+            (PROJECTION.surface_bounds)(lease, 4, 0.5, 0.5, 0.5, 0.5, &mut bounds),
+            OK
+        );
+        assert!(bounds[0] <= bounds[1]);
+
+        let mut sample: Interior = std::mem::zeroed();
+        sample.layer = u32::MAX;
+        for depth in [-1., f64::NAN, f64::INFINITY, 1e9] {
+            assert_eq!(
+                (INTERIOR.sample)(lease, 0, 0, depth, &mut sample),
+                INVALID,
+                "{depth}"
+            );
+        }
+        assert_eq!(sample.layer, u32::MAX, "a rejected sample wrote its output");
+        assert_eq!(
+            (INTERIOR.sample)(lease, i64::MIN, 0, 1000., &mut sample),
+            OK
+        );
+        assert_eq!(sample.layer, 0, "crust");
+
+        let mut count = usize::MAX;
+        let mut site: Site = std::mem::zeroed();
+        assert_eq!((SITES.count)(lease, &mut count), OK);
+        assert_eq!((SITES.get)(lease, count, &mut site), INVALID);
+
+        // Clock ownership, command parsing and a closed registry.
+        let mut epoch = u64::MAX;
+        assert_eq!(
+            (DYNAMICS.advance)(a, timekeeper + 1, 0, 1, &mut epoch),
+            INVALID
+        );
+        assert_eq!(
+            (DYNAMICS.advance)(a, timekeeper, 1, 1, &mut epoch),
+            INVALID,
+            "stale day"
+        );
+        assert_eq!(epoch, u64::MAX);
+        assert_eq!((DYNAMICS.command_json)(a, null()), INVALID);
+        assert_eq!((DYNAMICS.command_json)(a, c"{\"seq\":".as_ptr()), INVALID);
+        assert_eq!((PLANET.close_registry)(id), OK);
+        assert_eq!((PLANET.close_registry)(id), UNKNOWN, "double close");
+        assert_eq!((DYNAMICS.advance)(a, timekeeper, 0, 1, &mut epoch), UNKNOWN);
+
+        // The lease outlives its registry, then fails explicitly once released.
+        assert_eq!((PLANET.pin)(lease, &mut pin), OK);
+        assert_eq!(pin.base_epoch, 1);
+        assert_eq!((PLANET.release)(lease), OK);
+        assert_eq!((PLANET.release)(lease), INVALID, "double release");
+        assert_eq!((PLANET.pin)(lease, &mut pin), INVALID, "use after release");
+        assert_eq!(
+            (SITES.count)(lease, &mut count),
+            INVALID,
+            "use after release"
+        );
+    }
+}
+
+#[test]
+fn concurrent_readers_survive_a_racing_release() {
+    use services::{PLANET, PROJECTION};
+    use std::ffi::c_void;
+    let id = host::create(32 << 20).unwrap();
+    let key = PlanetGenerationKey::new("race", "dim", 1);
+    setup(
+        &host::get(id).unwrap(),
+        &key,
+        1,
+        Realization::cylindrical_dev(65_536),
+    )
+    .unwrap();
+    let a = services::Address {
+        registry: id,
+        save: c"race".as_ptr(),
+        dimension: c"dim".as_ptr(),
+        generation: 1,
+    };
+    let mut lease: *const c_void = std::ptr::null();
+    assert_eq!(unsafe { (PLANET.acquire)(a, &mut lease) }, 0);
+    let token = lease.addr();
+    let codes = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(move || {
+                    let lease = std::ptr::without_provenance::<c_void>(token);
+                    let mut dir = [0.; 3];
+                    (0..200)
+                        .map(|x| unsafe { (PROJECTION.block_to_sphere)(lease, x, 0, &mut dir) })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        assert_eq!((PLANET.release)(lease), 0);
+        readers
+            .into_iter()
+            .flat_map(|r| r.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    // Each read either finished on the live view or saw the release explicitly.
+    assert!(
+        codes
+            .iter()
+            .all(|&c| c == 0 || c == ErrorCode::InvalidConfig as u32)
+    );
+    assert_eq!((PLANET.release)(lease), ErrorCode::InvalidConfig as u32);
+    host::close(id).unwrap();
+}
+
+#[test]
+fn maximal_budget_admits_and_advances_a_generation() {
+    let r = PlanetRegistry::new(usize::MAX);
+    let k = PlanetGenerationKey::new("save", "dim", 9);
+    setup(&r, &k, 1, Realization::cylindrical_dev(65_536)).unwrap();
+    // A cap of usize::MAX still has to account every pinned byte exactly.
+    assert_eq!(r.step_overlay(&k, 1).unwrap(), 1);
+}

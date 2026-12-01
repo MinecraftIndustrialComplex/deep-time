@@ -11,13 +11,14 @@
 //! Hashes and stable IDs are hex strings so 64-bit and 256-bit identities survive JavaScript.
 
 use super::store::{RunListing, StudioStoreService};
-use super::wire;
+use super::{ui, wire};
 use deeptime_format::v3::ContainerProfile;
 use deeptime_model::{
     AnchoredKindId, ContentHash, DeepTimeError, DeepTimeResult, DiffSemantics, ErrorCode,
     FieldBuffer, InteriorPointSample, InteriorProfile, LayerCatalog, LayerDesc, LayerGroup,
     MaterialId, ProjectionKind, ReadModel, Realization, StableId, VerticalBudget,
 };
+use deeptime_synth::v3::projection::{dir_to_face_xi_eta, net_tile_face};
 use deeptime_synth::v3::{
     ANCHORED_KIND_DIP_DOMAIN, ANCHORED_KIND_INTRUSIVE_CONTACT, ANCHORED_KIND_ORE_DEPOSIT,
     MaterialEvaluator, VoxelKind, WorldProjection,
@@ -33,6 +34,10 @@ pub const API_VERSION: &str = "deeptime-studio/v3";
 pub const DEFAULT_PROBE_RADIUS_M: f64 = 100_000.0;
 /// Default `sections` of the probe when the query omits it (the Orbis 191-section column).
 pub const DEFAULT_PROBE_SECTIONS: u32 = 191;
+/// Cell order of every dense plane published by the API (`PlaneResponse`, `DiffResponse`).
+pub const CELL_ORDER: &str = "cell = (face * face_res + j) * face_res + i; faces 0:+X 1:-X 2:+Y \
+     3:-Y 4:+Z 5:-Z (north pole +Y); i follows the face xi axis and j the face eta axis of the \
+     equiangular cubed sphere, each in 0..face_res";
 
 /// Compile-time description of one serialized API type.
 pub trait ApiType {
@@ -297,6 +302,54 @@ api_struct! {
 }
 
 api_struct! {
+    /// One stored dense field plane, every cell in [`CELL_ORDER`]. Non-finite cells are `null`.
+    pub struct PlaneResponse {
+        pub run_id: String,
+        pub epoch: u64,
+        pub sim_time_s: f64,
+        pub field: String,
+        pub field_id: u32,
+        pub dtype: String,
+        pub si_unit: String,
+        pub diff: DiffSemantics,
+        pub face_res: u32,
+        pub cell_count: usize,
+        pub cell_order: String,
+        /// Smallest finite value, `null` when no cell is finite.
+        pub min: Option<f64>,
+        /// Largest finite value, `null` when no cell is finite.
+        pub max: Option<f64>,
+        pub non_finite_cells: u64,
+        pub values: Vec<Option<f64>>,
+    }
+}
+
+api_struct! {
+    /// Block column of a geographic point under one realization, and the plane cell under it.
+    pub struct LocateResponse {
+        pub run_id: String,
+        pub epoch: u64,
+        pub lat_deg: f64,
+        pub lon_deg: f64,
+        pub projection: ProjectionKind,
+        pub circumference_units: i64,
+        pub bx: i64,
+        pub bz: i64,
+        pub cx: i64,
+        pub cz: i64,
+        /// Net-frame cube face of the block (`0:+X 1:-X 2:+Y 3:-Y 4:+Z 5:-Z`).
+        pub face: u8,
+        /// Plane cell (see [`CELL_ORDER`]) containing the requested point.
+        pub cell: u32,
+        pub block_dir_unit: [f64; 3],
+        pub block_lat_deg: f64,
+        pub block_lon_deg: f64,
+        /// Great-circle distance from the requested point to the block centre.
+        pub offset_m: f64,
+    }
+}
+
+api_struct! {
     pub struct DiffSide {
         pub run_id: String,
         pub epoch: u64,
@@ -471,6 +524,8 @@ pub fn type_docs() -> Vec<TypeDoc> {
         type_doc::<EventDto>(),
         type_doc::<ProvenanceDto>(),
         type_doc::<ProbeResponse>(),
+        type_doc::<PlaneResponse>(),
+        type_doc::<LocateResponse>(),
         type_doc::<DiffSide>(),
         type_doc::<ContinuousDiff>(),
         type_doc::<CategoricalDiff>(),
@@ -587,6 +642,30 @@ pub fn schema() -> ApiSchema {
                 ProbeResponse::NAME,
             ),
             endpoint(&format!("{epoch_path}/slice"), slice, OCTET, "DTVA v2"),
+            endpoint(
+                &format!("{epoch_path}/plane"),
+                vec![p(
+                    "field",
+                    "string",
+                    true,
+                    "FieldCatalog name of a stored plane, e.g. surface.elevation_m",
+                )],
+                JSON,
+                PlaneResponse::NAME,
+            ),
+            endpoint(
+                &format!("{epoch_path}/locate"),
+                {
+                    let mut q = vec![
+                        p("lat", "f64", true, "geodetic latitude in degrees, -90..90"),
+                        p("lon", "f64", true, "longitude in degrees east of +Z"),
+                    ];
+                    q.extend(realization_params(false).into_iter().take(2));
+                    q
+                },
+                JSON,
+                LocateResponse::NAME,
+            ),
             endpoint(
                 "/api/v3/diff",
                 vec![
@@ -1245,6 +1324,163 @@ fn slice(svc: &StudioStoreService, run_id: &str, epoch: u64, q: &Query) -> ApiRe
     })
 }
 
+fn plane(
+    svc: &StudioStoreService,
+    run_id: &str,
+    epoch: u64,
+    q: &Query,
+) -> ApiResult<PlaneResponse> {
+    q.only(&["field"])?;
+    let field: String = q.req("field")?;
+    let m = svc.snapshot(run_id, epoch)?;
+    let desc = m.field_catalog.get_by_name(&field)?;
+    let stored = m.fields.get(&desc.id).ok_or_else(|| {
+        ApiError::from(DeepTimeError::unknown_field(&format!(
+            "{field} (no stored plane in {run_id} epoch {epoch})"
+        )))
+    })?;
+    let cells = m.cell_count();
+    if stored.face_res != m.face_res || stored.buffer.len() != cells {
+        return Err(DeepTimeError::corrupt_archive(format!(
+            "field '{field}' plane has face_res {} and {} values; the snapshot grid has face_res \
+             {} and {cells} cells",
+            stored.face_res,
+            stored.buffer.len(),
+            m.face_res
+        ))
+        .into());
+    }
+    let buf = &stored.buffer;
+    let (mut min, mut max, mut non_finite) = (f64::INFINITY, f64::NEG_INFINITY, 0u64);
+    let values: Vec<Option<f64>> = (0..cells)
+        .map(|i| {
+            let v = raw_f64(buf, i);
+            if v.is_finite() {
+                min = min.min(v);
+                max = max.max(v);
+                Some(v)
+            } else {
+                non_finite += 1;
+                None
+            }
+        })
+        .collect();
+    let any = non_finite < cells as u64;
+    Ok(PlaneResponse {
+        run_id: run_id.to_string(),
+        epoch: m.epoch,
+        sim_time_s: m.sim_time_s,
+        field,
+        field_id: desc.id.0,
+        dtype: format!("{:?}", desc.dtype).to_lowercase(),
+        si_unit: desc.si_unit.clone(),
+        diff: desc.diff,
+        face_res: m.face_res,
+        cell_count: cells,
+        cell_order: CELL_ORDER.to_string(),
+        min: any.then_some(min),
+        max: any.then_some(max),
+        non_finite_cells: non_finite,
+        values,
+    })
+}
+
+/// Plane cell containing planet-frame direction `d` (same rule as the evaluator's lookup).
+pub fn plane_cell(face_res: u32, d: [f64; 3]) -> u32 {
+    let (face, xi, eta) = dir_to_face_xi_eta(d);
+    let n = i64::from(face_res);
+    let nf = f64::from(face_res);
+    let i = (((xi + 1.0) * 0.5 * nf).floor() as i64).clamp(0, n - 1);
+    let j = (((eta + 1.0) * 0.5 * nf).floor() as i64).clamp(0, n - 1);
+    ((face as i64 * n + j) * n + i) as u32
+}
+
+fn lat_lon_deg(d: [f64; 3]) -> (f64, f64) {
+    let lat = d[1].clamp(-1.0, 1.0).asin().to_degrees();
+    let lon = d[0].atan2(d[2]).to_degrees();
+    (lat, lon)
+}
+
+fn locate(
+    svc: &StudioStoreService,
+    run_id: &str,
+    epoch: u64,
+    q: &Query,
+) -> ApiResult<LocateResponse> {
+    q.only(&["lat", "lon", "proj", "circ"])?;
+    let lat_deg: f64 = q.req("lat")?;
+    let lon_deg: f64 = q.req("lon")?;
+    if !lat_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) || !lon_deg.is_finite() {
+        return Err(ApiError::bad_request(
+            "lat must be finite in -90..90 and lon must be finite",
+        ));
+    }
+    let projection = parse_projection(&q.req::<String>("proj")?)?;
+    let circ: i64 = q.req("circ")?;
+    let m = svc.snapshot(run_id, epoch)?;
+    let mut realization = Realization::orbis_mega(circ);
+    realization.projection = projection;
+    let proj = WorldProjection::new(realization, m.body_params.radius_m)?;
+    let (lat, lon) = (lat_deg.to_radians(), lon_deg.to_radians());
+    let dir = [lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()];
+    let s = proj.face_size();
+    let net_block = |row_required: Option<i64>| -> ApiResult<(i64, i64)> {
+        let (face, u, v) = proj.dir_to_face_uv(dir);
+        let (col, row) = (0..4)
+            .flat_map(|c| (0..3).map(move |r| (c, r)))
+            .find(|&(c, r)| net_tile_face(c, r) == Some(face))
+            .ok_or_else(|| {
+                ApiError::from(DeepTimeError::invalid_config(format!(
+                    "net face {face} has no cross-net tile"
+                )))
+            })?;
+        if row_required.is_some_and(|r| r != row) {
+            return Err(ApiError::bad_request(format!(
+                "({lat_deg}, {lon_deg}) lies on polar cap face {face}, outside the equatorial strip"
+            )));
+        }
+        let local = |t: f64| ((t * s as f64).floor() as i64).clamp(0, s - 1);
+        Ok((col * s + local(u), row * s + local(v)))
+    };
+    let (bx, bz) = match projection {
+        ProjectionKind::CubeCrossNet => net_block(None)?,
+        ProjectionKind::EquatorialStrip => {
+            let (bx, bz) = net_block(Some(1))?;
+            (bx, bz - 3 * s / 2)
+        }
+        ProjectionKind::Cylindrical => {
+            use std::f64::consts::TAU;
+            let d = proj.planet_to_net(dir);
+            let w = circ as f64;
+            let lon_net = d[0].atan2(d[2]).rem_euclid(TAU);
+            let lat_net = d[1].clamp(-1.0, 1.0).asin();
+            let bx = ((lon_net / TAU * w).floor() as i64).rem_euclid(circ);
+            let bz = ((-lat_net / TAU * w).floor() as i64).clamp(-circ / 4, circ / 4 - 1);
+            (bx, bz)
+        }
+    };
+    let pt = proj.block_to_sphere(bx, bz)?;
+    let (block_lat_deg, block_lon_deg) = lat_lon_deg(pt.dir_unit);
+    Ok(LocateResponse {
+        run_id: run_id.to_string(),
+        epoch: m.epoch,
+        lat_deg,
+        lon_deg,
+        projection,
+        circumference_units: circ,
+        bx,
+        bz,
+        cx: bx.div_euclid(16),
+        cz: bz.div_euclid(16),
+        face: pt.face,
+        cell: plane_cell(m.face_res, dir),
+        block_dir_unit: pt.dir_unit,
+        block_lat_deg,
+        block_lon_deg,
+        offset_m: great_circle_m(dir, pt.dir_unit, m.body_params.radius_m)?,
+    })
+}
+
 fn raw_categorical(buf: &FieldBuffer, i: usize) -> u64 {
     match buf {
         FieldBuffer::F32(v) => u64::from(v[i].to_bits()),
@@ -1414,6 +1650,20 @@ fn route(svc: &StudioStoreService, path: &str, q: &Query) -> ApiResult<ApiRespon
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let no_query = |q: &Query| q.only(&[]);
     match segs.as_slice() {
+        [""] | ["index.html"] => {
+            no_query(q)?;
+            Ok(ui::response(&ui::INDEX))
+        }
+        ["ui", name] => match ui::find(name) {
+            Some(asset) => {
+                no_query(q)?;
+                Ok(ui::response(asset))
+            }
+            None => Err(ApiError {
+                status: 404,
+                error: DeepTimeError::invalid_config(format!("no UI asset at '{path}'")),
+            }),
+        },
         ["api", "v3", "schema"] => {
             no_query(q)?;
             Ok(json_response(200, &schema()))
@@ -1445,6 +1695,14 @@ fn route(svc: &StudioStoreService, path: &str, q: &Query) -> ApiResult<ApiRespon
         ["api", "v3", "runs", run, "epochs", epoch, "slice"] => {
             slice(svc, run, parse_epoch(epoch)?, q)
         }
+        ["api", "v3", "runs", run, "epochs", epoch, "plane"] => Ok(json_response(
+            200,
+            &plane(svc, run, parse_epoch(epoch)?, q)?,
+        )),
+        ["api", "v3", "runs", run, "epochs", epoch, "locate"] => Ok(json_response(
+            200,
+            &locate(svc, run, parse_epoch(epoch)?, q)?,
+        )),
         ["api", "v3", "diff"] => Ok(json_response(200, &diff(svc, q)?)),
         _ => Err(ApiError {
             status: 404,

@@ -18,6 +18,7 @@ pub mod rng;
 pub mod session;
 pub mod structure;
 pub mod surface;
+pub mod v3;
 
 pub use climate::{ClimateState, KoppenClass, VolatilePhase};
 pub use dynamics::{Impulse, PlanetDynamics, TracerField, TracerSpec};

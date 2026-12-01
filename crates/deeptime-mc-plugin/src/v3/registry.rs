@@ -8,6 +8,7 @@ use deeptime_model::{
 use deeptime_synth::v3::{MaterialEvaluator, WorldProjection};
 use mic_native_rt::snapshot::SnapshotCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,19 +47,22 @@ struct Writer {
 }
 
 impl Writer {
+    /// Bytes still pinned by this generation: every overlay and palette that a
+    /// lease or the current publication still holds, plus queued command payloads.
     fn reserved(&mut self) -> usize {
         self.overlays.retain(|(v, _)| v.strong_count() != 0);
         self.palettes.retain(|(v, _)| v.strong_count() != 0);
         self.overlays
             .iter()
-            .map(|(_, n)| n)
-            .chain(self.palettes.iter().map(|(_, n)| n))
-            .chain(self.pending.iter().map(|(_, n)| n))
-            .sum()
+            .map(|(_, n)| *n)
+            .chain(self.palettes.iter().map(|(_, n)| *n))
+            .chain(self.pending.iter().map(|(_, n)| *n))
+            .fold(0, usize::saturating_add)
     }
 }
 
-static NEXT_TIMEKEEPER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Timekeeper tokens stay below `i64::MAX` so Java can hold them in a `long`.
+static NEXT_TIMEKEEPER: AtomicU64 = AtomicU64::new(1);
 
 struct Planet {
     timekeeper: u64,
@@ -142,13 +146,19 @@ fn fixed_bytes(model: &ReadModel, engine: &LiveDynamicsEngine) -> DeepTimeResult
     Ok(n)
 }
 
-fn check_budget(limit: usize, needed: usize) -> DeepTimeResult<()> {
-    if needed > limit {
-        Err(DeepTimeError::budget_exceeded(format!(
+/// Rejects a change whose estimated resident bytes (the sum of `parts`) exceed the
+/// per-planet cap. Nothing pinned is ever evicted to make room: the caller gets
+/// RESOURCE_BUDGET_EXCEEDED and the generation keeps its previous publication.
+/// A sum that overflows `usize` is over every budget.
+fn check_budget(limit: usize, parts: &[usize]) -> DeepTimeResult<()> {
+    match parts.iter().try_fold(0usize, |sum, &n| sum.checked_add(n)) {
+        Some(needed) if needed <= limit => Ok(()),
+        Some(needed) => Err(DeepTimeError::budget_exceeded(format!(
             "planet needs {needed} bytes, configured limit is {limit}"
-        )))
-    } else {
-        Ok(())
+        ))),
+        None => Err(DeepTimeError::budget_exceeded(format!(
+            "planet byte estimate overflows usize, configured limit is {limit}"
+        ))),
     }
 }
 
@@ -232,18 +242,16 @@ impl PlanetRegistry {
                 ));
             }
             let fixed_bytes = fixed_bytes(&model, &engine)?;
-            check_budget(self.max_bytes_per_planet, fixed_bytes)?;
+            check_budget(self.max_bytes_per_planet, &[fixed_bytes])?;
             let evaluator = Arc::new(MaterialEvaluator::new(model, projection)?);
             let overlay = Arc::new(engine.snapshot());
             evaluator.view_with_overlay(Some(&overlay))?;
             let bytes = overlay_bytes(&overlay);
-            check_budget(self.max_bytes_per_planet, fixed_bytes.saturating_add(bytes))?;
+            check_budget(self.max_bytes_per_planet, &[fixed_bytes, bytes])?;
             let timekeeper = NEXT_TIMEKEEPER
-                .fetch_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |id| (id < i64::MAX as u64).then(|| id + 1),
-                )
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                    (id < i64::MAX as u64).then(|| id + 1)
+                })
                 .map_err(|_| DeepTimeError::budget_exceeded("timekeeper handles exhausted"))?;
             Ok(Arc::new(Planet {
                 timekeeper,
@@ -342,7 +350,7 @@ impl PlanetRegistry {
             let bytes = palette.bytes();
             check_budget(
                 self.max_bytes_per_planet,
-                p.fixed_bytes + w.reserved() + bytes,
+                &[p.fixed_bytes, w.reserved(), bytes],
             )?;
             let palette = Arc::new(palette);
             w.palettes.push((Arc::downgrade(&palette), bytes));
@@ -367,7 +375,7 @@ impl PlanetRegistry {
             if new {
                 check_budget(
                     self.max_bytes_per_planet,
-                    p.fixed_bytes + w.reserved() + charge,
+                    &[p.fixed_bytes, w.reserved(), charge],
                 )?;
             }
             w.engine.apply_command(cmd)?;
@@ -414,27 +422,34 @@ impl PlanetRegistry {
                 * size_of::<deeptime_live::MagmaPulse>();
             check_budget(
                 self.max_bytes_per_planet,
-                p.fixed_bytes + w.reserved() + bytes + pulse_growth,
+                &[p.fixed_bytes, w.reserved(), bytes, pulse_growth],
             )?;
             // The engine may fail after applying a command or changing tracer mass.
-            // Save only its coarse live state so a failed advance is retryable.
+            // Restore this checkpoint on failure so the generation keeps its previous
+            // state and the caller can decide whether to advance again.
             let checkpoint = w.engine.to_bytes();
             let trial = w.engine.step_days(days).and_then(|snapshot| {
                 // A restored checkpoint may contain queued pulses that preceded
                 // registration. Charge their actual publication before committing.
                 check_budget(
                     self.max_bytes_per_planet,
-                    p.fixed_bytes
-                        + w.reserved()
-                        + overlay_bytes(&snapshot)
-                        + snapshot.magma_pulses.len() * size_of::<deeptime_live::MagmaPulse>(),
+                    &[
+                        p.fixed_bytes,
+                        w.reserved(),
+                        overlay_bytes(&snapshot),
+                        snapshot.magma_pulses.len() * size_of::<deeptime_live::MagmaPulse>(),
+                    ],
                 )?;
                 Ok(snapshot)
             });
             let overlay = match trial {
                 Ok(overlay) => overlay,
                 Err(error) => {
-                    w.engine = LiveDynamicsEngine::from_bytes(&checkpoint)?;
+                    w.engine = LiveDynamicsEngine::from_bytes(&checkpoint).map_err(|restore| {
+                        DeepTimeError::executor_failure(format!(
+                            "{error}; restoring the pre-advance checkpoint also failed: {restore}"
+                        ))
+                    })?;
                     return Err(error);
                 }
             };
@@ -449,5 +464,25 @@ impl PlanetRegistry {
             });
             Ok(epoch)
         })
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::check_budget;
+    use deeptime_model::ErrorCode;
+
+    #[test]
+    fn budget_checks_reject_overflowing_and_oversized_sums() {
+        assert!(check_budget(10, &[4, 6]).is_ok());
+        assert_eq!(
+            check_budget(10, &[4, 7]).unwrap_err().code,
+            ErrorCode::ResourceBudgetExceeded
+        );
+        // A wrapped sum would look tiny. It must count as over every budget.
+        assert_eq!(
+            check_budget(usize::MAX, &[usize::MAX, 2]).unwrap_err().code,
+            ErrorCode::ResourceBudgetExceeded
+        );
     }
 }

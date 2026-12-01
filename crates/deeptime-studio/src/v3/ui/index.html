@@ -1,0 +1,100 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Deep Time Studio v3 | Scientific Workbench</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+  <script type="module" src="/ui/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark"></span><b>DEEP TIME</b><span class="dim">STUDIO v3</span></div>
+    <label class="field"><span>run</span><select id="run"></select></label>
+    <label class="field"><span>epoch</span>
+      <button id="epoch-prev" class="icon" title="previous epoch">&lt;</button>
+      <select id="epoch"></select>
+      <button id="epoch-next" class="icon" title="next epoch">&gt;</button>
+    </label>
+    <div id="epoch-info" class="readout mono"></div>
+    <div class="spacer"></div>
+    <div class="seg" id="view-mode" role="group" aria-label="map projection">
+      <button data-mode="globe" class="on">Globe</button>
+      <button data-mode="net">Cube net 4s x 3s</button>
+      <button data-mode="equirect">Equirect</button>
+    </div>
+    <label class="field"><span>realization</span>
+      <select id="proj">
+        <option value="cube">cube cross-net</option>
+        <option value="strip">equatorial strip</option>
+        <option value="cyl">cylindrical</option>
+      </select>
+    </label>
+    <label class="field"><span>circ</span>
+      <select id="circ">
+        <option value="65536">65,536</option>
+        <option value="524288">524,288</option>
+        <option value="1048576">1,048,576</option>
+        <option value="2097152">2,097,152</option>
+      </select>
+    </label>
+    <label class="field"><span>sections</span>
+      <select id="sections">
+        <option value="80">80 (y -256..1023)</option>
+        <option value="191" selected>191 (y -2032..1023)</option>
+      </select>
+    </label>
+    <span id="status" class="pill">starting</span>
+  </header>
+
+  <div id="banner" class="banner" hidden>
+    <span id="banner-text" class="mono"></span>
+    <button id="banner-close" class="icon" title="dismiss">x</button>
+  </div>
+
+  <main class="workbench">
+    <aside class="catalog">
+      <div class="catalog-head">
+        <h2>Layers <span id="layer-count" class="dim"></span></h2>
+        <input id="layer-filter" type="search" placeholder="filter layers or fields" autocomplete="off">
+      </div>
+      <nav id="layers" class="layer-list"></nav>
+    </aside>
+
+    <section class="stage">
+      <div class="hud top">
+        <div>
+          <div id="layer-title" class="title">no layer</div>
+          <div id="layer-sub" class="dim mono"></div>
+        </div>
+        <div id="layer-note" class="note" hidden></div>
+      </div>
+      <canvas id="map" class="map"></canvas>
+      <div class="hud bottom">
+        <div class="legend">
+          <span id="cb-lo" class="mono"></span>
+          <canvas id="colorbar" width="320" height="12"></canvas>
+          <span id="cb-hi" class="mono"></span>
+          <span id="cb-meta" class="dim mono"></span>
+        </div>
+        <div id="cursor" class="readout mono">move over the map</div>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <div class="tabs" role="tablist">
+        <button data-tab="probe" class="on">Probe</button>
+        <button data-tab="slicer">3D Slicer</button>
+        <button data-tab="diff">A/B Diff</button>
+        <button data-tab="failures">Failures <span id="failure-count"></span></button>
+      </div>
+      <div id="tab-probe" class="tab on"></div>
+      <div id="tab-slicer" class="tab"></div>
+      <div id="tab-diff" class="tab"></div>
+      <div id="tab-failures" class="tab"></div>
+    </aside>
+  </main>
+</body>
+</html>

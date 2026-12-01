@@ -6,6 +6,7 @@ use deeptime_live::{
 };
 use std::sync::{Mutex, MutexGuard};
 
+/// Size-prefixed overlay command input. `origin` is required for every kind.
 #[repr(C)]
 pub struct DtOverlayCommandV3 {
     pub struct_size: u32,
@@ -23,11 +24,15 @@ pub struct DtOverlayCommandV3 {
     pub heat_w_m2: f32,
 }
 
+/// The engine and the snapshot it last published. Snapshot handles share `current`,
+/// so stepping never mutates data that an acquired snapshot can observe.
 struct Published {
     engine: LiveDynamicsEngine,
     current: Arc<LiveOverlaySnapshot>,
 }
+/// Opaque `DtOverlayEngineV3` handle target. The mutex serializes engine operations.
 pub struct DtOverlayEngineV3(Mutex<Published>);
+/// Opaque `DtOverlaySnapshotV3` handle target: an immutable published snapshot.
 pub type DtOverlaySnapshotV3 = LiveOverlaySnapshot;
 static ENGINES: Handles<DtOverlayEngineV3> = Handles::new();
 static SNAPSHOTS: Handles<DtOverlaySnapshotV3> = Handles::new();
@@ -102,14 +107,14 @@ pub unsafe extern "C" fn deeptime_v3_overlay_apply_command(
         let e = ENGINES.get(e)?;
         let mut state = e.lock()?;
         let action = match c.kind {
-            1 => LiveAction::SolarFluxMultiplier {
+            DT_SOLAR_MULTIPLIER => LiveAction::SolarFluxMultiplier {
                 factor: c.solar_multiplier,
             },
-            2 => LiveAction::StratosphericAerosol {
+            DT_STRATOSPHERIC_AEROSOL => LiveAction::StratosphericAerosol {
                 mass_tg: c.aerosol_mass_tg,
                 tau_days: c.decay_days,
             },
-            3 => {
+            DT_POINT_RELEASE => {
                 let tracer = unsafe { string_arg(c.tracer)? };
                 if !state.engine.tracer_names().contains(&tracer) {
                     return Err(DeepTimeError::invalid_config(format!(
@@ -122,7 +127,7 @@ pub unsafe extern "C" fn deeptime_v3_overlay_apply_command(
                     mass_kg: c.mass_kg,
                 }
             }
-            4 => LiveAction::MagmaThermalPulse {
+            DT_MAGMA_PULSE => LiveAction::MagmaThermalPulse {
                 pos_unit: c.dir_unit,
                 radius_m: c.radius_m,
                 heat_w_m2: c.heat_w_m2,

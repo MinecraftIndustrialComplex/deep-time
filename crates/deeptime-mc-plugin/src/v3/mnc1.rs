@@ -3,8 +3,8 @@ use super::registry::LeasedPlanetView;
 use deeptime_model::{CatalogDigest, DeepTimeError, DeepTimeResult, ReadModel};
 use deeptime_synth::v3::{SectionContent, VoxelKind, VoxelMaterial};
 use mic_native_bridge::{
-    BridgeError, ChunkColumnWriter, ChunkHeader, DecodedBiomes, KIND_BIOME, KIND_BLOCK_STATE,
-    RegistryTable, SECTION_BLOCKS,
+    BridgeError, CHUNK_COLUMNS, ChunkColumnWriter, ChunkHeader, DecodedBiomes, KIND_BIOME,
+    KIND_BLOCK_STATE, RegistryTable, SECTION_BLOCKS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -140,11 +140,30 @@ impl PinnedPalette {
     }
 }
 
+/// MNC1 frame sizes written by `ChunkColumnWriter` (mic-native-bridge `section.rs`).
+mod frame_size {
+    use super::{CHUNK_COLUMNS, SECTION_BLOCKS};
+    /// Magic, version, section count, chunk x and z, min section, padding, flags, tick.
+    pub const HEADER: usize = 4 + 2 + 2 + 4 + 4 + 2 + 2 + 4 + 8;
+    /// Surface and ocean-floor `i16` heightmaps.
+    pub const HEIGHTMAPS: usize = 2 * CHUNK_COLUMNS * size_of::<i16>();
+    /// Single-biome payload: mode byte and one `u16` biome ID.
+    const BIOME: usize = 1 + 2;
+    pub const EMPTY_AIR_SECTION: usize = 1 + BIOME;
+    pub const SINGLE_VALUE_SECTION: usize = 1 + 2 + BIOME;
+    /// Worst-case paletted section: mode, `u16` palette length, one `u16` palette
+    /// entry per block, then 16-bit indices for every block.
+    pub const MIXED_SECTION_MAX: usize = 1 + 2 + 2 * SECTION_BLOCKS + 2 * SECTION_BLOCKS + BIOME;
+}
+
+/// Converts a coordinate or count to its MNC1 wire integer type, or fails explicitly.
 fn wire<T, U: TryFrom<T>>(v: T) -> DeepTimeResult<U> {
     U::try_from(v)
         .map_err(|_| DeepTimeError::invalid_config("coordinate or count outside MNC1 wire range"))
 }
 
+/// Encodes one chunk column of the leased generation with a single biome, using the
+/// view's pinned overlay epoch as the MNC1 planet tick.
 pub fn encode_chunk_mnc1(
     view: &LeasedPlanetView,
     palette: &PinnedPalette,
@@ -169,22 +188,22 @@ pub fn encode_chunk_mnc1(
     let chunk = view
         .evaluator
         .compile_chunk_sections(cx, cz, Some(&view.overlay))?;
-    let mut surface = [0i16; 256];
-    let mut ocean = [0i16; 256];
-    for i in 0..256 {
+    let mut surface = [0i16; CHUNK_COLUMNS];
+    let mut ocean = [0i16; CHUNK_COLUMNS];
+    for i in 0..CHUNK_COLUMNS {
         surface[i] = wire(chunk.surface_y[i])?;
         ocean[i] = wire(chunk.ocean_floor_y[i])?;
     }
-    // Header, two heightmaps, then a bounded worst-case payload only for genuinely mixed sections.
-    let capacity = 32
-        + 4 * 256
+    // Reserve the worst-case payload only for genuinely mixed sections.
+    let capacity = frame_size::HEADER
+        + frame_size::HEIGHTMAPS
         + chunk
             .sections
             .iter()
             .map(|s| match s.content {
-                SectionContent::EmptyAir => 4,
-                SectionContent::SingleValue(_) => 6,
-                SectionContent::Mixed(_) => 6 + 4 * SECTION_BLOCKS,
+                SectionContent::EmptyAir => frame_size::EMPTY_AIR_SECTION,
+                SectionContent::SingleValue(_) => frame_size::SINGLE_VALUE_SECTION,
+                SectionContent::Mixed(_) => frame_size::MIXED_SECTION_MAX,
             })
             .sum::<usize>();
     let biome = DecodedBiomes::Single(palette.biome);
@@ -215,4 +234,52 @@ pub fn encode_chunk_mnc1(
     let len = writer.finish().map_err(bridge_error)?;
     frame.truncate(len);
     Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Length of a frame holding `sections` sections written by `write`.
+    fn frame_len(
+        sections: u16,
+        write: impl FnOnce(&mut ChunkColumnWriter<'_>) -> Result<(), BridgeError>,
+    ) -> usize {
+        let mut buf = vec![0; 1 << 16];
+        let header = ChunkHeader {
+            chunk_x: 0,
+            chunk_z: 0,
+            min_section_y: 0,
+            section_count: sections,
+            planet_tick: 0,
+            flags: 0,
+        };
+        let heights = [0; CHUNK_COLUMNS];
+        let mut writer = ChunkColumnWriter::begin(&mut buf, header, &heights, &heights).unwrap();
+        write(&mut writer).unwrap();
+        writer.finish().unwrap()
+    }
+
+    /// The capacity bound must match what the bridge writer really emits, or a
+    /// mixed chunk could overflow the frame and fail with a bridge error.
+    #[test]
+    fn frame_size_constants_match_the_bridge_writer() {
+        let biome = DecodedBiomes::Single(7);
+        let base = frame_size::HEADER + frame_size::HEIGHTMAPS;
+        assert_eq!(frame_len(0, |_| Ok(())), base);
+        assert_eq!(
+            frame_len(1, |w| w.write_empty_air_section(&biome)),
+            base + frame_size::EMPTY_AIR_SECTION
+        );
+        assert_eq!(
+            frame_len(1, |w| w.write_single_value_section(3, &biome)),
+            base + frame_size::SINGLE_VALUE_SECTION
+        );
+        // Every block distinct forces the widest (16-bit) paletted encoding.
+        let distinct: [u16; SECTION_BLOCKS] = std::array::from_fn(|i| i as u16);
+        assert_eq!(
+            frame_len(1, |w| w.write_blocks_auto(&distinct, u16::MAX, &biome)),
+            base + frame_size::MIXED_SECTION_MAX
+        );
+    }
 }

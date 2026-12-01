@@ -41,7 +41,7 @@
 //! the map is isotropic at the equator. The east-west metric shrinks exactly as `cos(lat)`.
 
 use super::math::{
-    add3, cross3, dot3, floor_div, mat_vec, norm3, quat_to_matrix, scale3, sin_cos, sub3, tan,
+    add3, cross3, dot3, mat_vec, norm3, quat_to_matrix, scale3, sin_cos, sub3, tan,
     unit3,
 };
 use deeptime_model::{
@@ -484,9 +484,17 @@ impl WorldProjection {
                 "block z {bz} lies outside the projection range [{z0}, {z1})"
             )));
         }
-        let k = floor_div(bx, c);
-        let wrap = CellIsometry::translation(-k * c, 0);
-        let bxw = bx - k * c;
+        let bxw = bx.rem_euclid(c);
+        let shift = i128::from(bxw) - i128::from(bx);
+        let dx = i64::try_from(shift)
+            .ok()
+            .filter(|d| d.checked_mul(2).is_some())
+            .ok_or_else(|| {
+                DeepTimeError::invalid_config(format!(
+                    "block x {bx} wrap shift {shift} exceeds representable i64 isometry range"
+                ))
+            })?;
+        let wrap = CellIsometry::translation(dx, 0);
         if self.kind() != ProjectionKind::CubeCrossNet {
             return Ok(SeamBandCell {
                 canonical_bx: bxw,
@@ -519,7 +527,7 @@ impl WorldProjection {
             )));
         }
         let mut iso = glue.after(&wrap);
-        let (mut cx, cz) = iso.apply(bx, bz);
+        let (mut cx, cz) = glue.apply(bxw, bz);
         if cx >= c {
             iso = CellIsometry::translation(-c, 0).after(&iso);
             cx -= c;

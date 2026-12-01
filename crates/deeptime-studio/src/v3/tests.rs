@@ -8,8 +8,8 @@ use super::server::{StudioServerConfig, StudioV3Server};
 use super::store::{
     StudioStoreConfig, StudioStoreService, estimate_read_model_bytes, validate_run_id,
 };
-use super::wire;
-use deeptime_format::v3::dtva::{DtvaReader, Encoding};
+use super::{ui, wire};
+use deeptime_format::v3::dtva::{DtvaReader, Encoding, SECTION_VOLUME};
 use deeptime_format::v3::{ContainerProfile, ContainerStore};
 use deeptime_model::{
     AdvectionRule, ContentHash, DenseFieldPlane, DiffSemantics, ErrorCode, FailureBundleHeader,
@@ -930,4 +930,715 @@ fn child_runs_are_isolated_processes_with_status_and_cancellation() {
         ErrorCode::InvalidConfig
     );
     fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dense planes and geographic location
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn plane_endpoint_serves_stored_planes_exactly_and_is_published() {
+    let env = Env::new("plane");
+    let m = two_age_specimen(2).unwrap();
+    for field in [
+        "surface.elevation_m",
+        "surface.rock_id",
+        "climate.mean_temp_k",
+    ] {
+        let (p, raw): (PlaneResponse, Value) = env.json(&format!(
+            "/api/v3/runs/two-age/epochs/2/plane?field={field}"
+        ));
+        assert_keys::<PlaneResponse>(&raw);
+        let desc = m.field_catalog.get_by_name(field).unwrap();
+        let buf = &m.fields[&desc.id].buffer;
+        let want: Vec<f64> = (0..m.cell_count())
+            .map(|i| match buf {
+                FieldBuffer::F32(v) => f64::from(v[i]),
+                FieldBuffer::F64(v) => v[i],
+                FieldBuffer::U16(v) => f64::from(v[i]),
+                FieldBuffer::U32(v) => f64::from(v[i]),
+            })
+            .collect();
+        assert_eq!(p.field, field);
+        assert_eq!(p.field_id, desc.id.0);
+        assert_eq!(p.si_unit, desc.si_unit);
+        assert_eq!(p.diff, desc.diff);
+        assert_eq!((p.epoch, p.face_res), (2, m.face_res));
+        assert_eq!(p.sim_time_s, m.sim_time_s);
+        assert_eq!(p.cell_count, m.cell_count());
+        assert_eq!(p.cell_order, CELL_ORDER);
+        assert_eq!(p.non_finite_cells, 0);
+        let got: Vec<f64> = p.values.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(got, want, "{field}");
+        let min = want.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = want.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!((p.min, p.max), (Some(min), Some(max)));
+    }
+    let (p, _): (PlaneResponse, Value) =
+        env.json("/api/v3/runs/two-age/epochs/1/plane?field=surface.rock_id");
+    assert_eq!(p.dtype, "u16");
+    assert_eq!(p.diff, DiffSemantics::CategoricalExact);
+    // A non-comparable plane is still readable; only diffing it is undefined.
+    let (nc, _): (PlaneResponse, Value) = env.json(&format!(
+        "/api/v3/runs/two-age-variant/epochs/1/plane?field={NON_COMPARABLE_FIELD}"
+    ));
+    assert!(
+        nc.values
+            .iter()
+            .all(|v| *v == Some(f64::from(0x00ff_8800u32)))
+    );
+
+    let base = "/api/v3/runs/two-age/epochs/1/plane";
+    assert_eq!(
+        env.error(&format!("{base}?field=surface.nope"), 400)
+            .error
+            .code,
+        "UnknownField"
+    );
+    let e = env.error(&format!("{base}?field=carrier.age_s"), 400);
+    assert!(
+        e.error.message.contains("no stored plane"),
+        "{}",
+        e.error.message
+    );
+    env.error(base, 400);
+    env.error(&format!("{base}?field=surface.rock_id&layer=x"), 400);
+    env.error(
+        "/api/v3/runs/two-age/epochs/7/plane?field=surface.rock_id",
+        404,
+    );
+    env.error("/api/v3/runs/../epochs/1/plane?field=surface.rock_id", 400);
+
+    let s = schema();
+    let ep = s
+        .endpoints
+        .iter()
+        .find(|e| e.path == "/api/v3/runs/{run_id}/epochs/{epoch}/plane")
+        .expect("plane endpoint published");
+    assert_eq!(ep.response_type, "PlaneResponse");
+    assert_eq!(ep.query.len(), 1);
+    assert!(ep.query[0].required && ep.query[0].name == "field");
+    assert!(s.types.iter().any(|t| t.name == "PlaneResponse"));
+    assert!(s.types.iter().any(|t| t.name == "LocateResponse"));
+}
+
+fn lat_lon(d: [f64; 3]) -> (f64, f64) {
+    (d[1].asin().to_degrees(), d[0].atan2(d[2]).to_degrees())
+}
+
+#[test]
+fn locate_inverts_every_projection_and_agrees_with_the_probe_column() {
+    let env = Env::new("locate");
+    let circ = 65_536i64;
+    let m = two_age_specimen(1).unwrap();
+    let s = circ / 4;
+    for (proj, kind, blocks) in [
+        (
+            "cube",
+            ProjectionKind::CubeCrossNet,
+            vec![
+                ore_block(circ),
+                (s / 2, s / 2),
+                (s / 2, 2 * s + s / 3),
+                (s + 17, s + 1000),
+                (3 * s + 5, 2 * s - 9),
+                (4 * s - 1, s),
+            ],
+        ),
+        (
+            "strip",
+            ProjectionKind::EquatorialStrip,
+            vec![(0, 0), (s + 3, -s / 2 + 2), (3 * s, s / 2 - 1), (1234, 77)],
+        ),
+        (
+            "cyl",
+            ProjectionKind::Cylindrical,
+            vec![
+                (0, 0),
+                (circ - 1, -circ / 4),
+                (777, circ / 4 - 1),
+                (circ / 2, -5),
+            ],
+        ),
+    ] {
+        let p = WorldProjection::new(
+            realization(kind, circ, VerticalBudget::orbis_radial_191()),
+            m.body_params.radius_m,
+        )
+        .unwrap();
+        for (bx, bz) in blocks {
+            let pt = p.block_to_sphere(bx, bz).unwrap();
+            let (lat, lon) = lat_lon(pt.dir_unit);
+            let (l, raw): (LocateResponse, Value) = env.json(&format!(
+                "/api/v3/runs/two-age/epochs/1/locate?lat={lat}&lon={lon}&proj={proj}&circ={circ}"
+            ));
+            assert_keys::<LocateResponse>(&raw);
+            assert_eq!((l.bx, l.bz), (bx, bz), "{proj} ({bx}, {bz})");
+            assert_eq!((l.cx, l.cz), (bx.div_euclid(16), bz.div_euclid(16)));
+            assert_eq!(l.projection, kind);
+            assert_eq!(l.face, pt.face);
+            assert!(l.offset_m < 1.0, "{proj} offset {}", l.offset_m);
+            assert_eq!(l.cell, plane_cell(m.face_res, pt.dir_unit));
+        }
+    }
+
+    // The located cell is the probe's own column cell.
+    let (bx, bz) = ore_block(circ);
+    let pt = WorldProjection::new(
+        realization(
+            ProjectionKind::CubeCrossNet,
+            circ,
+            VerticalBudget::tall_80(),
+        ),
+        m.body_params.radius_m,
+    )
+    .unwrap()
+    .block_to_sphere(bx, bz)
+    .unwrap();
+    let (lat, lon) = lat_lon(pt.dir_unit);
+    let (l, _): (LocateResponse, Value) = env.json(&format!(
+        "/api/v3/runs/two-age/epochs/1/locate?lat={lat}&lon={lon}&proj=cube&circ={circ}"
+    ));
+    let (probe, _): (ProbeResponse, Value) = env.json(&format!(
+        "/api/v3/runs/two-age/epochs/1/probe?bx={}&bz={}&proj=cube&circ={circ}&sections=80",
+        l.bx, l.bz
+    ));
+    assert_eq!(probe.column.cell, l.cell);
+    assert_eq!(probe.column.dir_unit, l.block_dir_unit);
+
+    // An arbitrary point lands within one block of its block centre.
+    let (l, _): (LocateResponse, Value) = env.json(&format!(
+        "/api/v3/runs/two-age/epochs/1/locate?lat=12.5&lon=-71.25&proj=cube&circ={circ}"
+    ));
+    let block_m = std::f64::consts::TAU * m.body_params.radius_m / circ as f64;
+    assert!(l.offset_m <= 2.0 * block_m, "offset {} m", l.offset_m);
+
+    let base = format!("/api/v3/runs/two-age/epochs/1/locate?proj=cube&circ={circ}");
+    env.error(&format!("{base}&lat=91&lon=0"), 400);
+    env.error(&format!("{base}&lat=NaN&lon=0"), 400);
+    env.error(&format!("{base}&lat=0"), 400);
+    env.error(&format!("{base}&lat=0&lon=0&sections=80"), 400);
+    let e = env.error(
+        &format!("/api/v3/runs/two-age/epochs/1/locate?lat=89&lon=0&proj=strip&circ={circ}"),
+        400,
+    );
+    assert!(
+        e.error.message.contains("equatorial strip"),
+        "{}",
+        e.error.message
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Embedded workbench front end
+// ---------------------------------------------------------------------------------------------
+
+fn assert_ui_headers(r: &Resp, target: &str) {
+    assert!(
+        r.headers
+            .iter()
+            .all(|(k, _)| !k.starts_with("access-control-")),
+        "{target} sent a CORS header: {:?}",
+        r.headers
+    );
+    assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        r.header("content-security-policy"),
+        Some(ui::CONTENT_SECURITY_POLICY)
+    );
+    assert_eq!(r.header("x-frame-options"), Some("DENY"));
+}
+
+/// Relative ES-module imports of a script (`from "./x.js"` and `import "./x.js"`).
+fn module_imports(js: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for marker in ["from \"./", "import \"./"] {
+        let mut rest = js;
+        while let Some(i) = rest.find(marker) {
+            rest = &rest[i + marker.len()..];
+            let end = rest.find('"').unwrap();
+            out.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+    }
+    out
+}
+
+#[test]
+fn workbench_shell_and_assets_are_served_offline_without_cors() {
+    let env = Env::new("ui");
+    for target in ["/", "/index.html"] {
+        let r = env.get(target);
+        assert_eq!(r.status, 200, "{target}");
+        assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+        assert_ui_headers(&r, target);
+        assert_eq!(r.body, ui::INDEX.body.as_bytes());
+    }
+    let html = ui::INDEX.body;
+    assert!(html.contains("href=\"/ui/styles.css\""));
+    assert!(html.contains("<script type=\"module\" src=\"/ui/app.js\"></script>"));
+
+    let names: BTreeSet<&str> = ui::ASSETS.iter().map(|a| a.name).collect();
+    for want in [
+        "index.html",
+        "styles.css",
+        "app.js",
+        "api_client.js",
+        "dtva_decoder.js",
+        "viewport.js",
+        "slicer_view.js",
+        "diff_and_failures.js",
+    ] {
+        assert!(names.contains(want), "{want} missing from the allowlist");
+    }
+    for asset in ui::ASSETS {
+        let target = format!("/ui/{}", asset.name);
+        let r = env.get(&target);
+        assert_eq!(r.status, 200, "{target}");
+        let want_type = match asset.name.rsplit('.').next().unwrap() {
+            "js" => "text/javascript; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "html" => "text/html; charset=utf-8",
+            other => panic!("unexpected asset extension {other}"),
+        };
+        assert_eq!(r.header("content-type"), Some(want_type), "{target}");
+        assert_ui_headers(&r, &target);
+        assert_eq!(r.body, asset.body.as_bytes(), "{target}");
+        let body = asset.body;
+        assert!(
+            !body.contains("http://") && !body.contains("https://"),
+            "{target} references an external URL"
+        );
+        assert!(
+            !body.contains("//cdn") && !body.contains("@import"),
+            "{target}"
+        );
+        assert!(
+            !body.contains('\u{2014}') && !body.contains('\u{2013}'),
+            "{target} contains an em or en dash"
+        );
+        assert!(
+            body.contains("SPDX-License-Identifier: MPL-2.0"),
+            "{target}"
+        );
+        // Every relative module import resolves inside the allowlist.
+        for import in module_imports(body) {
+            assert!(names.contains(import.as_str()), "{target} imports {import}");
+        }
+    }
+
+    // The client only names endpoints the schema publishes.
+    let client = ui::find("api_client.js").unwrap().body;
+    let published: BTreeSet<String> = schema().endpoints.into_iter().map(|e| e.path).collect();
+    let mut used = 0;
+    let mut rest = client;
+    while let Some(i) = rest.find("\"/api/v3/") {
+        rest = &rest[i + 1..];
+        let end = rest.find('"').unwrap();
+        let path = &rest[..end];
+        assert!(
+            published.contains(path),
+            "api_client.js calls unpublished {path}"
+        );
+        used += 1;
+        rest = &rest[end..];
+    }
+    let mut all: Vec<&String> = published.iter().collect();
+    all.retain(|p| !client.contains(&format!("\"{p}\"")));
+    assert!(all.is_empty(), "endpoints without a client method: {all:?}");
+    assert!(used >= published.len());
+
+    // The decoder's reserved codes are exactly the wire codes.
+    let dec = ui::find("dtva_decoder.js").unwrap().body;
+    for (code, name, _) in wire::RESERVED_CODES {
+        let line = format!("{}: 0x{code:04x},", name.to_uppercase());
+        assert!(dec.contains(&line), "dtva_decoder.js lacks {line}");
+    }
+    assert!(dec.contains("export const FIRST_RESERVED_CODE = RESERVED.INNER_CORE;"));
+    assert_eq!(wire::FIRST_RESERVED_CODE, wire::WIRE_INNER_CORE);
+
+    // Only GET, and queries on assets are rejected rather than ignored.
+    for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+        let r = request(env.addr(), method, "/");
+        assert_eq!(r.status, 405, "{method} /");
+    }
+    env.error("/ui/app.js?v=2", 400);
+}
+
+#[test]
+fn workbench_asset_paths_outside_the_allowlist_are_404() {
+    let env = Env::new("ui-traversal");
+    for target in [
+        "/ui/../Cargo.toml",
+        "/ui/..%2fCargo.toml",
+        "/ui/%2e%2e/Cargo.toml",
+        "/ui/%2e%2e%2fCargo.toml",
+        "/ui/..",
+        "/ui/",
+        "/ui",
+        "/ui/mod.rs",
+        "/ui/APP.JS",
+        "/ui/app.js/",
+        "/ui/./app.js",
+        "/ui/sub/app.js",
+        "/ui/app.js%00",
+        "/ui//etc/passwd",
+        "/../Cargo.toml",
+        "/index.htm",
+        "/styles.css",
+        "/src/v3/ui/app.js",
+    ] {
+        let r = env.get(target);
+        assert_eq!(r.status, 404, "{target}");
+        assert!(
+            r.headers
+                .iter()
+                .all(|(k, _)| !k.starts_with("access-control-"))
+        );
+        assert_eq!(
+            r.header("content-type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert!(!String::from_utf8_lossy(&r.body).contains("[package]"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JavaScript DTVA v2 decoder
+// ---------------------------------------------------------------------------------------------
+
+fn find_node() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join("node"))
+        .find(|p| p.is_file())
+}
+
+/// SHA-256 hex over each voxel record re-encoded as its 15-byte DTVA word, in voxel order;
+/// `"empty"` for an Empty section. The JS harness computes the same digest from its decode.
+fn section_digest(sec: &deeptime_format::v3::dtva::Section<'_>) -> String {
+    if sec.encoding() == Encoding::Empty {
+        return "empty".to_string();
+    }
+    let mut bytes = Vec::with_capacity(SECTION_VOLUME * 15);
+    for i in 0..SECTION_VOLUME {
+        let v = sec.voxel(i).unwrap();
+        bytes.extend_from_slice(&v.material_id.0.to_le_bytes());
+        bytes.extend_from_slice(&v.ore_grade.to_le_bytes());
+        bytes.push(u8::from(v.is_cave));
+        bytes.extend_from_slice(&v.formation_id.0.to_le_bytes());
+    }
+    ContentHash::of_bytes(&bytes).to_hex()
+}
+
+const NODE_HARNESS: &str = r#"
+import { readFileSync } from "node:fs";
+import { decodeDtva, sha256, toHex, ENCODING_NAMES, DtvaError } from "./dtva_decoder.js";
+import { planeCell } from "./sphere.js";
+const [, , streamPath, dirsPath] = process.argv;
+const bytes = new Uint8Array(readFileSync(streamPath));
+const c = decodeDtva(bytes, { verify: true });
+const sections = c.sections.map((s) => {
+  if (s.encoding === 0) return { coords: s.coords, encoding: ENCODING_NAMES[s.encoding], digest: "empty" };
+  const buf = new Uint8Array(4096 * 15);
+  const dv = new DataView(buf.buffer);
+  for (let i = 0; i < 4096; i++) {
+    const v = s.voxel(i);
+    dv.setUint16(i * 15, v.materialId, true);
+    dv.setFloat32(i * 15 + 2, v.oreGrade, true);
+    dv.setUint8(i * 15 + 6, v.isCave ? 1 : 0);
+    dv.setBigUint64(i * 15 + 7, BigInt("0x" + v.formationId), true);
+  }
+  return { coords: s.coords, encoding: ENCODING_NAMES[s.encoding], digest: toHex(sha256(buf)) };
+});
+const corrupt = (at) => {
+  const b = bytes.slice();
+  b[at] ^= 1;
+  try { decodeDtva(b); return "accepted"; } catch (e) { return e instanceof DtvaError ? e.message : "other:" + e.message; }
+};
+const dirs = JSON.parse(readFileSync(dirsPath, "utf8"));
+console.log(JSON.stringify({
+  version: c.version,
+  pin: { ...c.pin, baseEpoch: Number(c.pin.baseEpoch), overlayEpoch: Number(c.pin.overlayEpoch) },
+  sectionCount: c.sectionCount,
+  minY: c.minY,
+  maxY: c.maxY,
+  tally: c.encodingTally,
+  sections,
+  abc: toHex(sha256(new TextEncoder().encode("abc"))),
+  corruptHeader: corrupt(10),
+  // First frame starts after the 126-byte header and 32-byte pin: flip a coordinate byte, then
+  // the first payload byte (the bottom section is a Uniform core frame).
+  corruptFrame: corrupt(126 + 32 + 3),
+  corruptPayload: corrupt(126 + 32 + 33),
+  corruptLength: corrupt(bytes.length - 32 - 8),
+  truncated: (() => { try { decodeDtva(bytes.subarray(0, bytes.length - 1)); return "accepted"; } catch (e) { return e.message; } })(),
+  cells: dirs.dirs.map((d) => planeCell(dirs.face_res, d)),
+}));
+"#;
+
+#[test]
+fn js_dtva_decoder_matches_the_rust_reader_bit_for_bit() {
+    let node = find_node();
+    let dir = temp_root("js-dtva");
+    for name in ["dtva_decoder.js", "sphere.js"] {
+        fs::write(dir.join(name), ui::find(name).unwrap().body).unwrap();
+    }
+    fs::write(dir.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    fs::write(dir.join("harness.mjs"), NODE_HARNESS).unwrap();
+    let m = two_age_specimen(1).unwrap();
+    // Directions spread over every face plus exact face-boundary ties.
+    let mut dirs: Vec<[f64; 3]> = vec![
+        [1.0, 1.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ];
+    for k in 0..200 {
+        let t = k as f64 * 0.731;
+        dirs.push([
+            t.sin() * (1.3 * t).cos(),
+            (0.7 * t).cos(),
+            (2.1 * t).sin() + 0.1,
+        ]);
+    }
+    let want_cells: Vec<u32> = dirs.iter().map(|d| plane_cell(m.face_res, *d)).collect();
+    fs::write(
+        dir.join("dirs.json"),
+        serde_json::to_vec(&serde_json::json!({ "face_res": m.face_res, "dirs": dirs })).unwrap(),
+    )
+    .unwrap();
+
+    for (circ, vertical) in [
+        (65_536i64, VerticalBudget::tall_80()),
+        (2_097_152, VerticalBudget::orbis_radial_191()),
+    ] {
+        let ev = evaluator(1, circ, vertical);
+        let (bx, bz) = ore_block(circ);
+        let chunk = ev
+            .compile_chunk_sections(bx.div_euclid(16), bz.div_euclid(16), None)
+            .unwrap();
+        let stream = wire::encode_chunk(&chunk).unwrap();
+        let mut reader = DtvaReader::new(stream.as_slice()).unwrap();
+        let pin = reader.pin();
+        let mut want = Vec::new();
+        while let Some(sec) = reader.next_borrowed_section().unwrap() {
+            let enc = match sec.encoding() {
+                Encoding::Empty => "empty",
+                Encoding::Uniform => "uniform",
+                Encoding::Paletted => "paletted",
+                Encoding::Dense => "dense",
+            };
+            want.push(serde_json::json!({
+                "coords": sec.coords,
+                "encoding": enc,
+                "digest": section_digest(&sec),
+            }));
+        }
+        assert_eq!(want.len(), vertical.section_count());
+        let Some(node) = &node else {
+            eprintln!("node not on PATH: JS decoder execution skipped (structural checks ran)");
+            continue;
+        };
+        let path = dir.join(format!("stream-{circ}.dtva"));
+        fs::write(&path, &stream).unwrap();
+        let out = std::process::Command::new(node)
+            .current_dir(&dir)
+            .arg("harness.mjs")
+            .arg(&path)
+            .arg(dir.join("dirs.json"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "node harness failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(got["version"], 2);
+        assert_eq!(got["pin"]["planetId"], pin.planet_id.0.to_hex());
+        assert_eq!(got["pin"]["realizationId"], pin.realization_id.0.to_hex());
+        assert_eq!(got["pin"]["catalogDigest"], pin.catalog_digest.0.to_hex());
+        assert_eq!(got["pin"]["baseEpoch"], pin.base_epoch);
+        assert_eq!(got["pin"]["overlayEpoch"], pin.overlay_epoch);
+        assert_eq!(got["sectionCount"], want.len());
+        assert_eq!(got["minY"], vertical.min_y);
+        assert_eq!(got["maxY"], vertical.max_y);
+        assert_eq!(got["sections"], Value::Array(want));
+        assert_eq!(
+            got["abc"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(got["corruptHeader"], "DTVA header digest mismatch");
+        for key in ["corruptFrame", "corruptPayload"] {
+            assert_eq!(
+                got[key], "DTVA section digest mismatch at ordinal 0",
+                "{key}"
+            );
+        }
+        // The top section is Empty air, so this byte is its payload length.
+        assert_eq!(got["corruptLength"], "invalid DTVA tag or frame length");
+        assert_ne!(got["truncated"], "accepted");
+        let cells: Vec<u32> = serde_json::from_value(got["cells"].clone()).unwrap();
+        assert_eq!(
+            cells, want_cells,
+            "JS planeCell differs from the API cell order"
+        );
+        let tally = &got["tally"];
+        assert!(tally["paletted"].as_u64().unwrap() + tally["dense"].as_u64().unwrap() > 0);
+        assert!(tally["empty"].as_u64().unwrap() > 0);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const CLIENT_HARNESS: &str = r#"
+import { ApiClient, ApiError } from "./api_client.js";
+const [, , base, circ, bx, bz, ysJson] = process.argv;
+const api = new ApiClient(base);
+const out = {};
+const schema = await api.bootstrap();
+out.api_version = schema.api_version;
+out.layers = (await api.layers()).layer_count;
+const runs = await api.runs();
+out.runs = runs.runs.map((r) => r.run_id);
+out.rejected = runs.rejected.map((r) => r.name);
+const s = await api.summary("two-age", 1);
+out.present = s.fields.filter((f) => f.present).map((f) => f.name).sort();
+const p = await api.plane("two-age", 1, "surface.elevation_m");
+out.plane = { n: p.values.length, isFloat64: p.values instanceof Float64Array, first: p.values[0], min: p.min };
+const r = { proj: "cube", circ: Number(circ), sections: 80 };
+const pr = await api.probe("two-age", 1, { bx: Number(bx), bz: Number(bz), ...r });
+const loc = await api.locate("two-age", 1, { lat: Math.asin(pr.column.dir_unit[1]) * 180 / Math.PI,
+  lon: Math.atan2(pr.column.dir_unit[0], pr.column.dir_unit[2]) * 180 / Math.PI, proj: "cube", circ: Number(circ) });
+out.locate = [loc.bx, loc.bz, loc.cell, pr.column.cell];
+const sl = await api.slice("two-age", 1, { cx: loc.cx, cz: loc.cz, ...r });
+const lx = ((loc.bx % 16) + 16) % 16;
+const lz = ((loc.bz % 16) + 16) % 16;
+out.slice = { sections: sl.chunk.sectionCount, verified: sl.chunk.verified, minY: sl.chunk.minY,
+  column: JSON.parse(ysJson).map((y) => { const v = sl.chunk.voxel(lx, y, lz); return [v.materialId, v.isCave, v.oreGrade]; }) };
+const d = await api.diff({ run_a: "two-age", epoch_a: 1, run_b: "two-age-variant", epoch_b: 1, field: "surface.rock_id" });
+out.diff = d.categorical.mismatch_count;
+const f = await api.failures("two-age");
+out.failures = f.failures.map((x) => x.header.failing_stage);
+const refusal = async (fn) => { try { await fn(); return "accepted"; } catch (e) { return e instanceof ApiError ? [e.status, e.code] : String(e); } };
+out.nonComparable = await refusal(() => api.diff({ run_a: "two-age-variant", epoch_a: 1, run_b: "two-age-variant", epoch_b: 1, field: "studio_test.label_rgb" }));
+out.unknownParam = await refusal(() => api.json("/api/v3/runs/{run_id}/epochs/{epoch}/plane", { run_id: "two-age", epoch: 1 }, { field: "surface.rock_id", typo: 1 }));
+out.missingParam = await refusal(() => api.json("/api/v3/diff", {}, { run_a: "two-age" }));
+out.unpublished = await refusal(() => api.json("/api/v3/secret"));
+out.missingPlane = await refusal(() => api.plane("two-age", 1, "carrier.age_s"));
+console.log(JSON.stringify(out));
+"#;
+
+#[test]
+fn js_api_client_drives_every_endpoint_against_the_live_server() {
+    let env = Env::new("js-client");
+    let Some(node) = find_node() else {
+        eprintln!("node not on PATH: JS client execution skipped");
+        return;
+    };
+    let dir = temp_root("js-client");
+    for a in ui::ASSETS {
+        fs::write(dir.join(a.name), a.body).unwrap();
+    }
+    fs::write(dir.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    fs::write(dir.join("client.mjs"), CLIENT_HARNESS).unwrap();
+    // Every module parses as an ES module.
+    for a in ui::ASSETS.iter().filter(|a| a.name.ends_with(".js")) {
+        let out = std::process::Command::new(&node)
+            .current_dir(&dir)
+            .args(["--check", a.name])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            a.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let circ = 65_536i64;
+    let (bx, bz) = ore_block(circ);
+    let ev = evaluator(1, circ, VerticalBudget::tall_80());
+    let base = ev.evaluate_base_column(bx, bz).unwrap();
+    let ys = [
+        base.surface_y + 2,
+        base.surface_y,
+        base.ocean_floor_y,
+        base.ocean_floor_y - 3,
+        base.moho_y,
+        VerticalBudget::tall_80().min_y,
+    ];
+    let want_column: Vec<(u16, bool, f64)> = ys
+        .iter()
+        .map(|&y| {
+            let v = wire::wire_voxel(&ev.evaluate_voxel_with_overlay(bx, y, bz, None).unwrap())
+                .unwrap();
+            (v.material_id.0, v.is_cave, f64::from(v.ore_grade))
+        })
+        .collect();
+    let out = std::process::Command::new(&node)
+        .current_dir(&dir)
+        .arg("client.mjs")
+        .arg(format!("http://{}", env.addr()))
+        .args([circ.to_string(), bx.to_string(), bz.to_string()])
+        .arg(serde_json::to_string(&ys).unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "client harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let m = two_age_specimen(1).unwrap();
+    assert_eq!(got["api_version"], API_VERSION);
+    assert_eq!(got["layers"], 58);
+    assert_eq!(got["runs"], serde_json::json!([RUN, VARIANT]));
+    assert_eq!(got["rejected"], serde_json::json!(["not-a-container"]));
+    assert_eq!(
+        got["present"],
+        serde_json::json!([
+            "climate.mean_temp_k",
+            "surface.elevation_m",
+            "surface.rock_id"
+        ])
+    );
+    let elev = m
+        .field_catalog
+        .get_by_name("surface.elevation_m")
+        .unwrap()
+        .id;
+    let FieldBuffer::F32(v) = &m.fields[&elev].buffer else {
+        panic!("elevation is F32");
+    };
+    assert_eq!(got["plane"]["n"], m.cell_count());
+    assert_eq!(got["plane"]["isFloat64"], true);
+    assert_eq!(got["plane"]["first"], f64::from(v[0]));
+    let loc: Vec<i64> = serde_json::from_value(got["locate"].clone()).unwrap();
+    assert_eq!(&loc[..2], &[bx, bz]);
+    assert_eq!(loc[2], loc[3], "locate cell equals the probe column cell");
+    assert_eq!(got["slice"]["sections"], 80);
+    assert_eq!(got["slice"]["verified"], true);
+    assert_eq!(got["slice"]["minY"], VerticalBudget::tall_80().min_y);
+    let column: Vec<(u16, bool, f64)> =
+        serde_json::from_value(got["slice"]["column"].clone()).unwrap();
+    assert_eq!(column, want_column);
+    assert_eq!(column[0].0, wire::WIRE_AIR);
+    assert!(column[3].2 > 0.5, "ore voxel");
+    assert_eq!(got["diff"], VARIANT_ROCK_CELLS.len());
+    assert_eq!(got["failures"], serde_json::json!(["tectonics"]));
+    assert_eq!(
+        got["nonComparable"],
+        serde_json::json!([422, "InvalidConfig"])
+    );
+    assert_eq!(got["unknownParam"], serde_json::json!([0, "Contract"]));
+    assert_eq!(got["missingParam"], serde_json::json!([0, "Contract"]));
+    assert_eq!(got["unpublished"], serde_json::json!([0, "Contract"]));
+    assert_eq!(
+        got["missingPlane"],
+        serde_json::json!([400, "UnknownField"])
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

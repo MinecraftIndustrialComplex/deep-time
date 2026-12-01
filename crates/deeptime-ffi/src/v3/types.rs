@@ -1,4 +1,44 @@
 // SPDX-License-Identifier: MPL-2.0
+//! `#[repr(C)]` mirrors of the structs and enumerations in `include/deeptime_v3.h`.
+//! `tests/c_layout.rs` compiles the header against these definitions and fails on
+//! any size, offset or constant mismatch.
+
+/// `epoch_or_latest` value that selects the newest epoch published in a container.
+pub const DT_EPOCH_LATEST: u64 = u64::MAX;
+/// `DtVoxelSampleV3::material_id` for a voxel without a catalog material.
+pub const DT_MATERIAL_NONE: u32 = u32::MAX;
+
+/// `DtRealizationV3::projection` values.
+pub const DT_CUBE_CROSS_NET: u32 = 1;
+pub const DT_EQUATORIAL_STRIP: u32 = 2;
+pub const DT_CYLINDRICAL: u32 = 3;
+
+/// `DtRealizationV3::depth_mode` values.
+pub const DT_SINGLE_RADIAL_COLUMN: u32 = 1;
+pub const DT_MULTI_SHELL: u32 = 2;
+
+/// `DtVoxelSampleV3::kind` values.
+pub const DT_AIR: u32 = 0;
+pub const DT_WATER: u32 = 1;
+pub const DT_ICE: u32 = 2;
+pub const DT_SNOW: u32 = 3;
+pub const DT_BEDROCK: u32 = 4;
+pub const DT_MANTLE: u32 = 5;
+pub const DT_OUTER_CORE_LIQUID: u32 = 6;
+pub const DT_INNER_CORE_SOLID: u32 = 7;
+
+/// `DtInteriorSampleV3::layer` values.
+pub const DT_LAYER_CRUST: u32 = 0;
+pub const DT_LAYER_LITHOSPHERIC_MANTLE: u32 = 1;
+pub const DT_LAYER_ASTHENOSPHERIC_MANTLE: u32 = 2;
+pub const DT_LAYER_OUTER_CORE_LIQUID: u32 = 3;
+pub const DT_LAYER_INNER_CORE_SOLID: u32 = 4;
+
+/// `DtOverlayCommandV3::kind` values.
+pub const DT_SOLAR_MULTIPLIER: u32 = 1;
+pub const DT_STRATOSPHERIC_AEROSOL: u32 = 2;
+pub const DT_POINT_RELEASE: u32 = 3;
+pub const DT_MAGMA_PULSE: u32 = 4;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DtRealizationV3 {

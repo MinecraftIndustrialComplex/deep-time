@@ -1,15 +1,39 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Interval-first chunk compilation over an immutable evaluator pin.
+//!
+//! The compiled path must reproduce `MaterialEvaluator::compile_chunk_sections_reference`
+//! bit for bit, including section packing and temperature ranges (Gate #6). It skips work
+//! only where one of these certificates proves the skipped voxels:
+//!
+//! 1. **Host runs.** Every per-voxel crust decision (`crust_host`, the strata walk, ore and
+//!    contact intervals) is a threshold on depth, and depth is monotone in `y`. Binary searches
+//!    with the reference's own comparisons and summation order find each change, so a run
+//!    holds one host exactly.
+//! 2. **Cave masks.** The cave window is a monotone interval in `y`, at most 93 voxels tall.
+//!    Its noise bits are evaluated once per column with the reference expression.
+//! 3. **Uniform rock.** A section is one block if every column holds one layer there. For the
+//!    crust that also means one host run and an all-clear or all-carved cave mask. Its
+//!    temperature range then comes from the two endpoints, because each layer's geotherm
+//!    branch is monotone in depth. When the crust conduction and extension-heating terms have
+//!    opposite signs, the range is taken over every voxel instead.
+//! 4. **Cover spans.** Water, sea ice, ocean ice and snow fill contiguous intervals with
+//!    identical identity channels and the column's air temperature.
+//! 5. **Fallout.** The only overlay input that changes a rock voxel is fallout on the top
+//!    voxel, so a section holding a fallout-bearing top is always evaluated voxel by voxel.
+//!
+//! Anything not certified goes through `mixed_section`. That evaluates every voxel with the
+//! reference voxel function and only reuses the host and cave bits proved above.
 
 use super::evaluator::{
     BaseColumnSample, CAVE_MAX_DEPTH_BLOCKS, CAVE_MIN_DEPTH_BLOCKS, ColumnSample, CompiledChunk,
     CompiledSection, CrustHost, MaterialEvaluator, SectionContent, VoxelKind, VoxelMaterial,
+    chunk_origin,
 };
 use super::mesoscale::{MesoscaleInputs, MesoscaleRefinement};
 use super::projection::{ProjectedPoint, guarded_interfaces};
 use super::sdf::{SdfModifier, SdfModifiers};
 use deeptime_live::LiveOverlaySnapshot;
-use deeptime_model::{DeepTimeError, DeepTimeResult, ProjectionKind, VerticalBudget};
+use deeptime_model::{DeepTimeResult, PlanetView, ProjectionKind, VerticalBudget};
 use std::ops::Range;
 
 type MesoscaleSampler<'a> = dyn Fn([f64; 3]) -> DeepTimeResult<MesoscaleInputs> + 'a;
@@ -54,32 +78,84 @@ impl Geotherm {
     }
 }
 
+/// Cave carving decisions of one column's crust, one bit per voxel from `start`.
+///
+/// The reference carves a crust voxel when the column is dry, its center lies
+/// `CAVE_MIN_DEPTH_BLOCKS..=CAVE_MAX_DEPTH_BLOCKS` below the continuous surface, and the cave
+/// noise passes. The depth window is monotone in `y` and spans at most 93 voxel centers, so the
+/// whole decision fits in a `u128`.
+struct CaveMask {
+    start: i64,
+    bits: u128,
+}
+
+impl CaveMask {
+    fn compile(eval: &MaterialEvaluator, base: &BaseColumnSample, crust: Range<i64>) -> Self {
+        let mut mask = Self {
+            start: crust.start,
+            bits: 0,
+        };
+        if base.fluid.is_none() {
+            // Same expression as the reference: `radial.surface_y - (by + 0.5)`.
+            let below = |y| base.radial.surface_y - (y as f64 + 0.5);
+            mask.start = first_true(crust.start, crust.end, |y| {
+                below(y) <= CAVE_MAX_DEPTH_BLOCKS
+            });
+            let end = first_true(mask.start, crust.end, |y| below(y) < CAVE_MIN_DEPTH_BLOCKS);
+            debug_assert!(end - mask.start <= 128, "cave window exceeds 128 voxels");
+            for y in mask.start..end {
+                if eval.cave_at_depth(base.dir_unit, y as f64 + 0.5) {
+                    mask.bits |= 1 << (y - mask.start);
+                }
+            }
+        }
+        mask
+    }
+
+    /// Bit `k` of the result says whether the column is carved at `y0 + k`.
+    fn section_bits(&self, y0: i32) -> u16 {
+        match i64::from(y0) - self.start {
+            offset @ -15..=-1 => (self.bits << -offset) as u16,
+            offset @ 0..=127 => (self.bits >> offset) as u16,
+            _ => 0,
+        }
+    }
+}
+
 struct ColumnProgram {
-    base: BaseColumnSample,
+    sample: ColumnSample,
     geotherm: Geotherm,
     crust_start: i64,
     host_runs: Vec<HostRun>,
+    caves: CaveMask,
     canonical_xz: [f64; 2],
     modifiers: Vec<usize>,
 }
 
 impl ColumnProgram {
+    /// The reference voxel depth: `radial.depth_below_surface_m(by + 0.5).max(0.0)`. Monotone
+    /// non-increasing in `y`, which every binary search below relies on.
     fn depth(base: &BaseColumnSample, y: i64) -> f64 {
         base.radial.depth_below_surface_m(y as f64 + 0.5).max(0.0)
     }
 
     fn from_base(
         eval: &MaterialEvaluator,
-        base: BaseColumnSample,
+        sample: ColumnSample,
         point: &ProjectedPoint,
         modifiers: &[(SdfModifier, Option<VoxelKind>)],
         interior_sections: &mut [Range<i64>; 4],
     ) -> Self {
+        let base = sample.base;
         let vb = eval.projection().vertical();
         let min_y = i64::from(vb.min_y);
         let rock_end = i64::from(base.ocean_floor_y) + 1;
         let r = eval.model().body_params.radius_m;
         let (moho, lab, cmb, icb) = guarded_interfaces(&base.interior);
+        // Walk up through inner core, outer core, asthenosphere and lithospheric mantle. Each
+        // layer ends at the first voxel shallower than its top interface, the comparison
+        // `InteriorProfile::sample_at_depth` makes on the same clamped depth. Narrow the
+        // chunk-wide whole-section range of each layer to this column's run.
         let mut start = min_y;
         for (depth, section_range) in [icb, cmb, lab, moho].into_iter().zip(interior_sections) {
             let end = first_true(start, rock_end, |y| Self::depth(&base, y).min(r) < depth);
@@ -88,7 +164,11 @@ impl ColumnProgram {
             start = end;
         }
 
-        let mut host_runs = Vec::new();
+        // `start..rock_end` is the crust. Cut it wherever a `crust_host` comparison flips,
+        // using the same predicate on the same depth: the contact top (`depth >= top`), the
+        // ore interval (`top <= depth <= bottom`), and each strata boundary
+        // (`depth - dip < sum`, summed in `stratum`'s order). Adjacent equal hosts merge.
+        let mut host_runs: Vec<HostRun> = Vec::new();
         if start < rock_end {
             let mut cuts = Vec::new();
             let mut cut = |p: &dyn Fn(f64) -> bool| {
@@ -118,10 +198,14 @@ impl ColumnProgram {
             cuts.dedup();
             let mut y = start;
             for end in cuts.into_iter().chain([rock_end]) {
-                host_runs.push(HostRun {
-                    end,
-                    host: eval.crust_host(&base, Self::depth(&base, y)),
-                });
+                let host = eval.crust_host(&base, Self::depth(&base, y));
+                if let Some(last) = host_runs.last_mut()
+                    && last.host.same_block(host)
+                {
+                    last.end = end;
+                } else {
+                    host_runs.push(HostRun { end, host });
+                }
                 y = end;
             }
         }
@@ -152,9 +236,10 @@ impl ColumnProgram {
                 lab,
                 cmb,
             },
-            base,
+            sample,
             crust_start: start,
             host_runs,
+            caves: CaveMask::compile(eval, &base, start..rock_end),
             canonical_xz,
             modifiers,
         }
@@ -168,6 +253,148 @@ impl ColumnProgram {
         self.host_runs
             .get(self.host_runs.partition_point(|run| run.end <= y))
             .copied()
+    }
+
+    /// Temperature range of the section at `y0` in this column, if the whole section is one
+    /// crust block identical to `rep`. The caller guarantees that `y0..y0 + 16` lies in this
+    /// column's crust.
+    fn uniform_crust_temperatures(
+        &self,
+        eval: &MaterialEvaluator,
+        y0: i32,
+        rep: VoxelMaterial,
+    ) -> Option<(f32, f32)> {
+        let y1 = y0 + 15;
+        let run = self.host_run(y0)?;
+        let caves = self.caves.section_bits(y0);
+        if run.end <= i64::from(y1) || (caves != 0 && caves != u16::MAX) {
+            return None;
+        }
+        // One host and one cave state over the section, inside the crust: every voxel has the
+        // identity of `y0`.
+        let host = Some((run.host, caves != 0));
+        let top = eval.voxel_with_host(&self.sample, y0, host);
+        if !top.same_block(&rep) {
+            return None;
+        }
+
+        // Crust temperature is `f32(f64(geotherm) + ext * min(depth, moho) / k)`. The crust lies
+        // above the LAB, on the first geotherm branch, which is monotone with the sign of
+        // `mantle - surface`. The extension term is monotone with the sign of `ext`. Rounding
+        // keeps monotone sums monotone, so when the two signs agree (or one term is constant)
+        // the section endpoints are the extrema.
+        let base = &self.sample.base;
+        let gradient = base.interior.mantle_temp_k - base.interior.surface_temp_k;
+        let ext = base.extension_heat_flux_w_m2;
+        let monotone =
+            ext.is_finite() && (ext == 0.0 || gradient == 0.0 || (ext > 0.0) == (gradient > 0.0));
+        if monotone {
+            let bottom = eval.voxel_with_host(&self.sample, y1, host);
+            let (a, b) = (top.temperature_k, bottom.temperature_k);
+            return Some((a.min(b), a.max(b)));
+        }
+        // Opposing terms can put the extremum inside the section after rounding. Sample the
+        // scalar temperature of every voxel; the identity is already certified.
+        let radius = eval.model().body_params.radius_m;
+        let mut range = (f32::INFINITY, f32::NEG_INFINITY);
+        for y in y0..=y1 {
+            let d = Self::depth(base, i64::from(y));
+            let t = base.crust_temperature(d, self.geotherm.interior_k(d, radius));
+            range = (range.0.min(t), range.1.max(t));
+        }
+        Some(range)
+    }
+}
+
+/// Compiled host and cave bit of voxel `y`, given the cave bits of the section from `y0`, in
+/// the form `voxel_with_host` takes. `None` outside the crust host runs, where the voxel
+/// function evaluates the reference host itself.
+fn compiled_host(run: Option<HostRun>, caves: u16, y0: i32, y: i32) -> Option<(CrustHost, bool)> {
+    run.map(|r| (r.host, caves & (1 << (y - y0)) != 0))
+}
+
+/// Section indices wholly contained in an absolute, half-open voxel interval.
+fn whole_sections(start: i64, end: i64, min_y: i64) -> Range<usize> {
+    ((start - min_y + 15) / 16) as usize..((end - min_y) / 16) as usize
+}
+
+/// A section certified to hold one block identity in every voxel.
+#[derive(Clone, Copy)]
+struct UniformSection {
+    /// The reference representative: column 0 at `y0 + 8`.
+    voxel: VoxelMaterial,
+    /// Exact `(min, max)` voxel temperature over the section.
+    temperature_range_k: (f32, f32),
+}
+
+/// The common water, ice and snow intervals across the composed columns, as half-open
+/// absolute `y` ranges. A column with no voxels of a kind makes that kind's intersection empty.
+///
+/// Above the solid floor the reference fills `(floor, sea_top - sea_ice]` with water, the rest
+/// of the sea with ice (sea ice, or a frozen ocean), then `(base top, top + snow]` with snow.
+/// All three use the identity of `VoxelMaterial::air` with only the kind changed, and the
+/// column's air temperature. The only other identity input is fallout on the top voxel, which
+/// `fallout_sections` excludes.
+struct CoverSpans {
+    spans: [Range<i64>; 3],
+    temperatures: (f32, f32),
+    /// Sections that hold the top voxel of a column with nonzero fallout bits.
+    fallout_sections: Vec<bool>,
+}
+
+impl CoverSpans {
+    fn new(cols: &[ColumnSample], vb: &VerticalBudget) -> Self {
+        let mut spans = std::array::from_fn(|_| i64::from(vb.min_y)..i64::from(vb.max_y) + 1);
+        let mut temperatures = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut fallout_sections = vec![false; vb.section_count()];
+        for col in cols {
+            let floor_end = i64::from(col.base.ocean_floor_y) + 1;
+            let fluid_end = i64::from(col.base.surface_y) + 1;
+            let water_end = if col.base.fluid == Some(VoxelKind::Water) {
+                fluid_end - i64::from(col.sea_ice_voxels)
+            } else {
+                floor_end
+            };
+            let snow_end = i64::from(col.surface_y) + 1;
+            let runs = [
+                floor_end..water_end,
+                water_end..fluid_end,
+                fluid_end..snow_end,
+            ];
+            for (common, run) in spans.iter_mut().zip(runs) {
+                common.start = common.start.max(run.start);
+                common.end = common.end.min(run.end);
+            }
+            let t = col.overlay.map_or(col.base.surface_temp_k, |o| o.temp_k);
+            temperatures = (temperatures.0.min(t), temperatures.1.max(t));
+            if col.overlay.is_some_and(|o| o.fallout_kg_m2.to_bits() != 0) {
+                fallout_sections[((col.surface_y - vb.min_y) / 16) as usize] = true;
+            }
+        }
+        Self {
+            spans,
+            temperatures,
+            fallout_sections,
+        }
+    }
+
+    fn contains_section(&self, y0: i32) -> bool {
+        let y0 = i64::from(y0);
+        self.spans
+            .iter()
+            .any(|span| span.start <= y0 && y0 + 16 <= span.end)
+    }
+
+    fn uniform_section(
+        &self,
+        eval: &MaterialEvaluator,
+        cols: &[ColumnSample],
+        y0: i32,
+    ) -> Option<UniformSection> {
+        self.contains_section(y0).then(|| UniformSection {
+            voxel: eval.voxel_in_column(&cols[0], y0 + 8),
+            temperature_range_k: self.temperatures,
+        })
     }
 }
 
@@ -190,7 +417,7 @@ pub struct ChunkGeologyProgram<'eval> {
     cx: i64,
     cz: i64,
     columns: Vec<ColumnProgram>,
-    interior_sections: [Range<i64>; 4],
+    uniform_rock: Vec<Option<UniformSection>>,
     sdf: Vec<(SdfModifier, Option<VoxelKind>)>,
     sdf_sections: Vec<bool>,
 }
@@ -214,11 +441,6 @@ impl<'eval> ChunkGeologyProgram<'eval> {
     ) -> DeepTimeResult<Self> {
         let projection = evaluator.projection();
         let vb = projection.vertical();
-        let chunk_origin = |c: i64| {
-            c.checked_mul(16).ok_or_else(|| {
-                DeepTimeError::invalid_config("chunk origin exceeds the block coordinate range")
-            })
-        };
         let (bx, bz) = (chunk_origin(cx)?, chunk_origin(cz)?);
         let mut points = Vec::with_capacity(256);
         let mut face_bounds = [None::<([f64; 2], [f64; 2])>; 6];
@@ -241,7 +463,7 @@ impl<'eval> ChunkGeologyProgram<'eval> {
                 points.push(p);
             }
         }
-        let index = evaluator.feature_bvh()?;
+        let index = evaluator.feature_bvh();
         let mut candidates = Vec::new();
         let y_range = [vb.min_y, vb.max_y];
         if cylindrical {
@@ -277,7 +499,7 @@ impl<'eval> ChunkGeologyProgram<'eval> {
         let mut interior_sections = std::array::from_fn(|_| 0..vb.section_count() as i64);
         let mut columns = Vec::with_capacity(256);
         let mut sdf_sections = vec![false; vb.section_count()];
-        for p in points {
+        for (i, p) in points.into_iter().enumerate() {
             let offset = match options.mesoscale {
                 Some((refinement, sample)) => {
                     refinement.elevation_offset_m(p.dir_unit, sample(p.dir_unit)?)?
@@ -285,8 +507,9 @@ impl<'eval> ChunkGeologyProgram<'eval> {
                 None => 0.0,
             };
             let base = evaluator.base_column_with_candidates(&p, Some(&candidates), offset)?;
+            let sample = evaluator.compose(bx + (i % 16) as i64, bz + (i / 16) as i64, base, None);
             let column =
-                ColumnProgram::from_base(evaluator, base, &p, &sdf, &mut interior_sections);
+                ColumnProgram::from_base(evaluator, sample, &p, &sdf, &mut interior_sections);
             for &modifier in &column.modifiers {
                 let bounds = sdf[modifier].0.bounds();
                 let lo = ((bounds.min()[1] - 0.5).ceil() as i64).max(i64::from(vb.min_y));
@@ -300,12 +523,13 @@ impl<'eval> ChunkGeologyProgram<'eval> {
             columns.push(column);
         }
 
+        let uniform_rock = Self::compile_uniform_rock(evaluator, &columns, interior_sections);
         Ok(Self {
             evaluator,
             cx,
             cz,
             columns,
-            interior_sections,
+            uniform_rock,
             sdf,
             sdf_sections,
         })
@@ -313,40 +537,48 @@ impl<'eval> ChunkGeologyProgram<'eval> {
 
     pub fn execute(&self, overlay: Option<&LiveOverlaySnapshot>) -> DeepTimeResult<CompiledChunk> {
         let view = self.evaluator.view_with_overlay(overlay)?;
+        Ok(self.execute_with_view(overlay, view))
+    }
+
+    pub(super) fn execute_with_view(
+        &self,
+        overlay: Option<&LiveOverlaySnapshot>,
+        view: PlanetView,
+    ) -> CompiledChunk {
         let vb = self.evaluator.projection().vertical();
         let cols: [_; 256] = std::array::from_fn(|i| {
-            self.evaluator.compose(
-                self.cx * 16 + (i % 16) as i64,
-                self.cz * 16 + (i / 16) as i64,
-                self.columns[i].base,
-                overlay,
-            )
+            let col = self.columns[i].sample;
+            match overlay {
+                Some(snap) => self.evaluator.compose(col.bx, col.bz, col.base, Some(snap)),
+                None => col,
+            }
         });
         let mut surface_y = cols.map(|c| c.surface_y);
         let mut ocean_floor_y = cols.map(|c| c.base.ocean_floor_y);
         let max_top = *surface_y.iter().max().expect("nonempty chunk lattice");
-        let max_floor = *ocean_floor_y.iter().max().expect("nonempty chunk lattice");
+        let cover = CoverSpans::new(&cols, vb);
         let mut sections = Vec::with_capacity(vb.section_count());
         let mut changed = [false; 256];
         for (index, &sdf_mixed) in self.sdf_sections.iter().enumerate() {
             let y_base = vb.min_y + 16 * index as i32;
-            let y_top = y_base + 15;
+            // Every column is non-air (or cave air) up to its own top, so a section is open sky
+            // exactly when it starts above the highest top.
             let (mut content, mut temperature_range_k) = if y_base > max_top {
                 (SectionContent::EmptyAir, None)
-            } else if y_top < max_top
-                && self
-                    .interior_sections
-                    .iter()
-                    .any(|r| r.contains(&(index as i64)))
-            {
-                let range = self.interior_temperatures(y_base, y_top);
-                let rep = self.evaluator.voxel_in_column(&cols[0], y_base + 8);
-                (SectionContent::SingleValue(rep), Some(range))
-            } else if let Some((rep, range)) = self.uniform_shallow(&cols, y_base, y_top, max_floor)
-            {
-                (SectionContent::SingleValue(rep), Some(range))
             } else {
-                self.mixed_section(&cols, y_base)
+                let certified = if cover.fallout_sections[index] {
+                    None
+                } else {
+                    self.uniform_rock[index]
+                        .or_else(|| cover.uniform_section(self.evaluator, &cols, y_base))
+                };
+                match certified {
+                    Some(uniform) => (
+                        SectionContent::SingleValue(uniform.voxel),
+                        Some(uniform.temperature_range_k),
+                    ),
+                    None => self.mixed_section(&cols, y_base),
+                }
             };
             if sdf_mixed && self.apply_sdf_section(&mut content, y_base, &mut changed) {
                 // SDF operations preserve temperatures. A section opened in the sky
@@ -367,7 +599,7 @@ impl<'eval> ChunkGeologyProgram<'eval> {
                 (surface_y[i], ocean_floor_y[i]) = modified_tops(&sections, i, vb);
             }
         }
-        Ok(CompiledChunk {
+        CompiledChunk {
             cx: self.cx,
             cz: self.cz,
             view,
@@ -375,93 +607,139 @@ impl<'eval> ChunkGeologyProgram<'eval> {
             sections,
             surface_y,
             ocean_floor_y,
-        })
-    }
-
-    fn interior_temperatures(&self, y0: i32, y1: i32) -> (f32, f32) {
-        let radius = self.evaluator.model().body_params.radius_m;
-        self.columns
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), col| {
-                let temp = |y| {
-                    col.geotherm
-                        .interior_k(ColumnProgram::depth(&col.base, i64::from(y)), radius)
-                };
-                let (top, bottom) = (temp(y1), temp(y0));
-                (lo.min(top.min(bottom)), hi.max(top.max(bottom)))
-            })
-    }
-
-    fn uniform_shallow(
-        &self,
-        cols: &[ColumnSample],
-        y0: i32,
-        y1: i32,
-        max_floor: i32,
-    ) -> Option<(VoxelMaterial, (f32, f32))> {
-        let rep = self.evaluator.voxel_in_column(&cols[0], y0 + 8);
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (column, col) in self.columns.iter().zip(cols) {
-            if y0 <= max_floor {
-                let run = column.host_run(y0)?;
-                if run.end <= i64::from(y1) {
-                    return None;
-                }
-                let base = &col.base;
-                let below = |y| base.radial.surface_y - (f64::from(y) + 0.5);
-                if base.fluid.is_none()
-                    && below(y0) >= CAVE_MIN_DEPTH_BLOCKS
-                    && below(y1) <= CAVE_MAX_DEPTH_BLOCKS
-                {
-                    return None;
-                }
-                let geotherm = base.interior.mantle_temp_k - base.interior.surface_temp_k;
-                let ext = base.extension_heat_flux_w_m2;
-                // Like-signed thermal terms are monotone inside the crust. Use exact
-                // mixed evaluation if competing gradients can cancel near a rounded extremum.
-                if !ext.is_finite() || (ext != 0.0 && (ext > 0.0) != (geotherm > 0.0)) {
-                    return None;
-                }
-            }
-            if (y0..=y1).contains(&col.surface_y)
-                && col.overlay.is_some_and(|o| o.fallout_kg_m2.to_bits() != 0)
-            {
-                return None;
-            }
-            // Above every solid floor, each fluid/ice/snow/air interval is contiguous.
-            // Equal endpoint identities therefore certify the entire interval.
-            let a = self.evaluator.voxel_in_column(col, y0);
-            let b = self.evaluator.voxel_in_column(col, y1);
-            if !a.same_block(&rep) || !b.same_block(&rep) {
-                return None;
-            }
-            lo = lo.min(a.temperature_k).min(b.temperature_k);
-            hi = hi.max(a.temperature_k).max(b.temperature_k);
         }
-        Some((rep, (lo, hi)))
     }
 
+    /// Certifies the uniform rock sections once per program. Rock identity and temperature
+    /// never depend on the overlay; the fallout exception is applied in `execute_with_view`.
+    ///
+    /// Deep layers: a section inside one non-crust layer in every column has that layer's
+    /// identity everywhere. Each geotherm branch is affine in depth, so monotone after
+    /// rounding, and a layer stays on one branch except at its exact top interface. The
+    /// branches meet exactly at the CMB (`x / x == 1`). At the LAB the first branch can end
+    /// one f64 ulp away from `mantle_k`, far below the change over one voxel. The endpoints of
+    /// each column's section are therefore its temperature extrema.
+    ///
+    /// Crust: every section above all columns' crust bases and below all solid tops is
+    /// certified per column by `ColumnProgram::uniform_crust_temperatures`.
+    fn compile_uniform_rock(
+        evaluator: &MaterialEvaluator,
+        columns: &[ColumnProgram],
+        interior: [Range<i64>; 4],
+    ) -> Vec<Option<UniformSection>> {
+        let vb = evaluator.projection().vertical();
+        let min_y = i64::from(vb.min_y);
+        let radius = evaluator.model().body_params.radius_m;
+        let section_y0 = |index: usize| vb.min_y + 16 * index as i32;
+        // The reference packs a uniform section as column 0 at `y0 + 8`.
+        let first = &columns[0].sample;
+        let representative = |index| evaluator.voxel_in_column(first, section_y0(index) + 8);
+        let mut result = vec![None; vb.section_count()];
+
+        for range in interior {
+            let range = range.start as usize..range.end.max(range.start) as usize;
+            for index in range.clone() {
+                result[index] = Some(UniformSection {
+                    voxel: representative(index),
+                    temperature_range_k: (f32::INFINITY, f32::NEG_INFINITY),
+                });
+            }
+            // Column-major order keeps each column's radial coefficients hot.
+            for col in columns {
+                let temp = |y: i32| {
+                    let depth = ColumnProgram::depth(&col.sample.base, i64::from(y));
+                    col.geotherm.interior_k(depth, radius)
+                };
+                for index in range.clone() {
+                    let y0 = section_y0(index);
+                    let (a, b) = (temp(y0), temp(y0 + 15));
+                    let (lo, hi) = &mut result[index]
+                        .as_mut()
+                        .expect("interior section has a representative")
+                        .temperature_range_k;
+                    *lo = lo.min(a.min(b));
+                    *hi = hi.max(a.max(b));
+                }
+            }
+        }
+
+        let crust_base = columns
+            .iter()
+            .map(|col| col.crust_start)
+            .max()
+            .expect("chunk has columns");
+        let solid_end = columns
+            .iter()
+            .map(|col| i64::from(col.sample.base.ocean_floor_y) + 1)
+            .min()
+            .expect("chunk has columns");
+        for index in whole_sections(crust_base, solid_end, min_y) {
+            let y0 = section_y0(index);
+            let voxel = representative(index);
+            let range =
+                columns
+                    .iter()
+                    .try_fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), col| {
+                        let (a, b) = col.uniform_crust_temperatures(evaluator, y0, voxel)?;
+                        Some((lo.min(a), hi.max(b)))
+                    });
+            result[index] = range.map(|temperature_range_k| UniformSection {
+                voxel,
+                temperature_range_k,
+            });
+        }
+        result
+    }
+
+    /// Evaluates every voxel of the section at `y0` with the reference voxel function, reusing
+    /// only the compiled host runs and cave bits. Packs like the reference: `SingleValue` of
+    /// column 0 at `y0 + 8` when every identity matches, else `Mixed`.
     fn mixed_section(
         &self,
         cols: &[ColumnSample],
         y0: i32,
     ) -> (SectionContent, Option<(f32, f32)>) {
-        let mut voxels = Vec::with_capacity(4096);
+        let caves: [_; 256] = std::array::from_fn(|i| self.columns[i].caves.section_bits(y0));
+        let voxel_at = |i: usize, y: i32, run: Option<HostRun>| {
+            let host = compiled_host(run, caves[i], y0, y);
+            self.evaluator.voxel_with_host(&cols[i], y, host)
+        };
+        let first = self.evaluator.voxel_in_column(&cols[0], y0);
+        let mut voxels = Vec::new();
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         let mut runs: [_; 256] = std::array::from_fn(|i| self.columns[i].host_run(y0));
         for y in y0..=y0 + 15 {
-            for ((column, col), run) in self.columns.iter().zip(cols).zip(&mut runs) {
+            for (i, (column, run)) in self.columns.iter().zip(&mut runs).enumerate() {
+                // Advance the cached run when `y` enters the crust or leaves the run.
                 let yy = i64::from(y);
                 if yy == column.crust_start || run.is_some_and(|r| r.end == yy) {
                     *run = column.host_run(y);
                 }
-                let voxel = self.evaluator.voxel_with_host(col, y, run.map(|r| r.host));
+                let voxel = voxel_at(i, y, *run);
                 lo = lo.min(voxel.temperature_k);
                 hi = hi.max(voxel.temperature_k);
+                if voxels.is_empty() {
+                    if first.same_block(&voxel) {
+                        continue;
+                    }
+                    // The first identity change makes the section mixed. Only now rebuild the
+                    // skipped prefix, with its exact per-voxel temperatures.
+                    voxels.reserve_exact(4096);
+                    for skipped in 0..(y - y0) as usize * 256 + i {
+                        let py = y0 + (skipped / 256) as i32;
+                        let ci = skipped % 256;
+                        voxels.push(voxel_at(ci, py, self.columns[ci].host_run(py)));
+                    }
+                }
                 voxels.push(voxel);
             }
         }
-        (pack_section(voxels.into_boxed_slice()), Some((lo, hi)))
+        let content = if voxels.is_empty() {
+            SectionContent::SingleValue(self.evaluator.voxel_in_column(&cols[0], y0 + 8))
+        } else {
+            SectionContent::Mixed(voxels.into_boxed_slice())
+        };
+        (content, Some((lo, hi)))
     }
 
     fn apply_sdf_section(
@@ -516,14 +794,6 @@ impl<'eval> ChunkGeologyProgram<'eval> {
     }
 }
 
-fn pack_section(voxels: Box<[VoxelMaterial]>) -> SectionContent {
-    if voxels.iter().all(|v| v.same_block(&voxels[0])) {
-        SectionContent::SingleValue(voxels[8 * 256])
-    } else {
-        SectionContent::Mixed(voxels)
-    }
-}
-
 fn section_voxel(content: &SectionContent, index: usize) -> VoxelMaterial {
     match content {
         SectionContent::EmptyAir => VoxelMaterial::air(0.0),
@@ -559,4 +829,134 @@ fn modified_tops(sections: &[CompiledSection], i: usize, vb: &VerticalBudget) ->
         }
     }
     (non_air.unwrap_or(below_budget), below_budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v3::{RadialMap, WorldProjection, two_age_specimen};
+    use deeptime_model::{DepthMode, Realization};
+    use std::sync::Arc;
+
+    #[test]
+    fn cave_mask_section_bits_match_every_voxel_bit() {
+        let bits = 0x8000_0000_0000_0001_dead_beef_0f0f_a5a5u128;
+        let mask = CaveMask { start: 100, bits };
+        let carved = |y: i64| (0..128).contains(&(y - 100)) && bits >> (y - 100) & 1 == 1;
+        for y0 in 60..260 {
+            let expected = (0..16).fold(0u16, |acc, k| acc | (u16::from(carved(y0 + k)) << k));
+            assert_eq!(mask.section_bits(y0 as i32), expected, "section at {y0}");
+        }
+    }
+
+    #[test]
+    fn all_uniform_benchmark_sections_have_compiled_certificates() {
+        let model = Arc::new(two_age_specimen(1).unwrap());
+        for (circ, vb, singles) in [
+            (65_536, VerticalBudget::tall_80(), 17),
+            (2_097_152, VerticalBudget::orbis_radial_191(), 127),
+        ] {
+            let mut r = Realization::orbis_mega(circ);
+            r.vertical = vb;
+            let p = WorldProjection::new(r, model.body_params.radius_m).unwrap();
+            let cx = p.face_size() / 32;
+            let eval = MaterialEvaluator::new(model.clone(), p).unwrap();
+            let program = ChunkGeologyProgram::compile_chunk(&eval, cx, 3 * cx).unwrap();
+            let cols: Vec<_> = program.columns.iter().map(|c| c.sample).collect();
+            let cover = CoverSpans::new(&cols, &vb);
+            let reference = eval
+                .compile_chunk_sections_reference(cx, 3 * cx, None)
+                .unwrap();
+            let mut certified = 0;
+            for section in reference.sections {
+                let uniform = program.uniform_rock[section.index].is_some()
+                    || cover.contains_section(section.y_base);
+                assert_eq!(
+                    uniform,
+                    matches!(section.content, SectionContent::SingleValue(_)),
+                    "section {} at {circ}",
+                    section.index
+                );
+                certified += usize::from(uniform);
+            }
+            assert_eq!(certified, singles);
+        }
+    }
+
+    #[test]
+    fn deep_shell_section_runs_match_every_point_and_temperature_extremum() {
+        let model = Arc::new(two_age_specimen(1).unwrap());
+        let radius = model.body_params.radius_m;
+        let mut r = Realization::orbis_mega(2_097_152);
+        r.vertical.depth_mode = DepthMode::MultiShell;
+        let vb = r.vertical;
+        let p = WorldProjection::new(r, radius).unwrap();
+        let cx = p.face_size() / 32;
+        let cz = 3 * cx;
+        let eval = MaterialEvaluator::new(model, p).unwrap();
+
+        // The public multi-shell chunk entry point selects shell zero. Exercise
+        // the same compiler with the full solid radial spans of shells 1 and 2.
+        for (level, kind) in [
+            (1, VoxelKind::OuterCoreLiquid),
+            (2, VoxelKind::InnerCoreSolid),
+        ] {
+            let mut ranges = std::array::from_fn(|_| 0..vb.section_count() as i64);
+            let mut columns = Vec::new();
+            for z in 0..16 {
+                for x in 0..16 {
+                    let (bx, bz) = (cx * 16 + x, cz * 16 + z);
+                    let point = eval.projection().block_to_sphere(bx, bz).unwrap();
+                    let mut base = eval.evaluate_base_column(bx, bz).unwrap();
+                    base.radial =
+                        RadialMap::shell(&vb, level, base.elevation_m, &base.interior, radius)
+                            .unwrap();
+                    base.ocean_floor_y = vb.max_y;
+                    base.surface_y = vb.max_y;
+                    base.fluid = None;
+                    let sample = eval.compose(bx, bz, base, None);
+                    columns.push(ColumnProgram::from_base(
+                        &eval,
+                        sample,
+                        &point,
+                        &[],
+                        &mut ranges,
+                    ));
+                }
+            }
+            let uniform_rock = ChunkGeologyProgram::compile_uniform_rock(&eval, &columns, ranges);
+            let program = ChunkGeologyProgram {
+                evaluator: &eval,
+                cx,
+                cz,
+                columns,
+                uniform_rock,
+                sdf: Vec::new(),
+                sdf_sections: vec![false; vb.section_count()],
+            };
+            let fast = program.execute(None).unwrap();
+            assert_eq!(fast.sections.len(), 191);
+            for section in fast.sections {
+                let SectionContent::SingleValue(rep) = section.content else {
+                    panic!(
+                        "deep shell {level} section {} must be uniform",
+                        section.index
+                    );
+                };
+                assert_eq!(rep.kind, kind);
+                let center = eval.voxel_in_column(&program.columns[0].sample, section.y_base + 8);
+                assert_eq!(rep.temperature_k.to_bits(), center.temperature_k.to_bits());
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for y in section.y_base..=section.y_base + 15 {
+                    for col in &program.columns {
+                        let v = eval.voxel_in_column(&col.sample, y);
+                        assert!(rep.same_block(&v));
+                        lo = lo.min(v.temperature_k);
+                        hi = hi.max(v.temperature_k);
+                    }
+                }
+                assert_eq!(section.temperature_range_k, Some((lo, hi)));
+            }
+        }
+    }
 }

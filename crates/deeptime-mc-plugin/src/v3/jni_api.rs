@@ -18,6 +18,18 @@ fn invalid(e: impl ToString) -> DeepTimeError {
     DeepTimeError::invalid_config(e.to_string())
 }
 
+/// Registry handles are positive `u64`s. A negative Java `long` is never a handle.
+fn registry_id(id: i64) -> DeepTimeResult<u64> {
+    id.try_into().map_err(invalid)
+}
+
+fn registry(id: i64) -> DeepTimeResult<std::sync::Arc<super::PlanetRegistry>> {
+    host::get(registry_id(id)?)
+}
+
+/// Runs one JNI entry point. Panics never unwind into the JVM. Deep Time errors
+/// return `-code`, a JNI failure (such as a pending Java exception) returns
+/// `-INVALID_CONFIG`, and a panic returns `-EXECUTOR_FAILURE`.
 fn guard<'a, T: From<i32>>(
     mut env: EnvUnowned<'a>,
     f: impl FnOnce(&mut Env<'a>) -> DeepTimeResult<T>,
@@ -97,7 +109,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
     id: i64,
 ) -> i32 {
     guard(env, |_| {
-        host::close(id as u64)?;
+        host::close(registry_id(id)?)?;
         Ok(0)
     })
 }
@@ -113,7 +125,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
 ) -> i64 {
     guard(env, |e| {
         host::register(
-            id as u64,
+            registry_id(id)?,
             key(e, &save, &dim, generation)?,
             &config.try_to_string(e).map_err(invalid)?,
         )?
@@ -135,7 +147,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
     days: i32,
 ) -> i32 {
     guard(env, |e| {
-        host::get(id as u64)?.advance(
+        registry(id)?.advance(
             &key(e, &save, &dim, generation)?,
             Some((
                 timekeeper.try_into().map_err(invalid)?,
@@ -157,7 +169,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
     generation: i64,
 ) -> i32 {
     guard(env, |e| {
-        host::get(id as u64)?.unload_planet(&key(e, &save, &dim, generation)?)?;
+        registry(id)?.unload_planet(&key(e, &save, &dim, generation)?)?;
         Ok(0)
     })
 }
@@ -178,7 +190,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
     bindings: JString<'_>,
 ) -> i32 {
     guard(env, |e| {
-        let registry = host::get(id as u64)?;
+        let registry = registry(id)?;
         let k = key(e, &save, &dim, generation)?;
         let v = registry.acquire_view(&k)?;
         let config =
@@ -209,7 +221,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
     out: JByteBuffer<'_>,
 ) -> i32 {
     guard(env, |e| {
-        let v = host::get(id as u64)?.acquire_view(&key(e, &save, &dim, generation)?)?;
+        let v = registry(id)?.acquire_view(&key(e, &save, &dim, generation)?)?;
         let palette = v
             .palette
             .as_deref()
@@ -237,7 +249,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
     out: JFloatArray<'_>,
 ) -> i32 {
     guard(env, |e| {
-        let v = host::get(id as u64)?.acquire_view(&key(e, &save, &dim, generation)?)?;
+        let v = registry(id)?.acquire_view(&key(e, &save, &dim, generation)?)?;
         let (lo, hi) =
             v.evaluator
                 .query_surface_bounds(face.try_into().map_err(invalid)?, u0, u1, v0, v1)?;
@@ -260,7 +272,7 @@ pub extern "system" fn Java_com_minecraftindustrialcomplex_deeptime_DeepTimeNati
     out: JByteBuffer<'_>,
 ) -> i32 {
     guard(env, |e| {
-        let v = host::get(id as u64)?.acquire_view(&key(e, &save, &dim, generation)?)?;
+        let v = registry(id)?.acquire_view(&key(e, &save, &dim, generation)?)?;
         write(e, &out, &deeptime_live::export_cubemap(&v.overlay)?)
     })
 }
