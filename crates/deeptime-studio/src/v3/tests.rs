@@ -2341,3 +2341,301 @@ fn js_api_client_launches_and_cancels_jobs_against_the_interactive_server() {
     assert_eq!(got["est"], serde_json::json!([8, "1m 15s", "1:05"]));
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------------------------
+// JavaScript map rendering: true colour, smooth sampling, hillshade
+// ---------------------------------------------------------------------------------------------
+
+const RENDER_HARNESS: &str = r#"
+import { categorical, colorInto, colorOf, hypsometric, isRgb8, styleFor } from "./colormaps.js";
+import { bilinear, cellDirs, faceXiEtaInto, ghostMap, hillshadeK, nearestCell, padPlane, reliefShade, terrainGradient } from "./raster.js";
+import { cellCenterDir, dirToFaceXiEta, faceXiEtaToDir, planeCell } from "./sphere.js";
+globalThis.ResizeObserver = class { observe() {} };
+globalThis.requestAnimationFrame = () => 0;
+const { Viewport } = await import("./viewport.js");
+const out = {};
+
+// Deterministic directions (xorshift) so the harness output is stable.
+let seed = 0x9e3779b9;
+const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+const randDir = () => {
+  const z = 2 * rnd() - 1;
+  const t = 2 * Math.PI * rnd();
+  const r = Math.sqrt(1 - z * z);
+  return [r * Math.cos(t), r * Math.sin(t), z];
+};
+
+// rgb8 unpacking.
+const triples = [[255, 0, 128], [12, 200, 7], [0, 0, 0], [255, 255, 255], [1, 2, 3], [128, 64, 32]];
+const rgbStyle = styleFor({ key: "satellite_rgb climate.satellite_rgb", unit: "rgb8", kind: "rgb" });
+out.rgbStyle = [rgbStyle.kind, styleFor({ unit: "rgb8" }).kind];
+out.rgbDetect = [isRgb8({ si_unit: "rgb8" }), isRgb8({ field: "climate.satellite_rgb" }), isRgb8({ unit: "rgb8" }), isRgb8({ si_unit: "m", field: "surface.elevation_m" })];
+out.rgb = triples.map(([r, g, b]) => colorOf(rgbStyle, (r << 16) | (g << 8) | b, 0, 0));
+const buf = new Uint8ClampedArray(3);
+out.rgbInto = triples.map(([r, g, b]) => { colorInto(rgbStyle, (r << 16) | (g << 8) | b, 0, 0, buf, 0); return [...buf]; });
+out.rgbNoData = colorOf(rgbStyle, NaN, 0, 0);
+out.hypso = [hypsometric(-11000), hypsometric(-0.0001), hypsometric(0), hypsometric(6000)].map((c) => c.map(Math.round));
+
+// Allocation-free face lookup agrees with sphere.js.
+let faceErr = 0;
+const fxe = new Float64Array(3);
+for (let k = 0; k < 4000; k++) {
+  const d = randDir();
+  const [f, xi, eta] = dirToFaceXiEta(d);
+  faceXiEtaInto(d[0], d[1], d[2], fxe);
+  faceErr = Math.max(faceErr, f === fxe[0] ? Math.max(Math.abs(xi - fxe[1]), Math.abs(eta - fxe[2])) : 99);
+  if (nearestCell(16, fxe[0], fxe[1], fxe[2]) !== planeCell(16, d)) faceErr = 99;
+}
+out.faceErr = faceErr;
+
+// Ghost map: interior entries are the cell itself; ghost weights are a partition of unity on
+// one neighbouring face, and each ghost direction lies just across the edge.
+const n = 16;
+const m = n + 2;
+const gm = ghostMap(n);
+const cellRad = Math.PI / 2 / n;
+let interiorOk = true;
+let weightErr = 0;
+let ghostOneFace = true;
+for (let f = 0; f < 6; f++) {
+  for (let pj = 0; pj < m; pj++) {
+    for (let pi = 0; pi < m; pi++) {
+      const e = (f * m + pj) * m + pi;
+      const i = pi - 1;
+      const j = pj - 1;
+      const w = gm.weights.subarray(e * 4, e * 4 + 4);
+      weightErr = Math.max(weightErr, Math.abs(w[0] + w[1] + w[2] + w[3] - 1), ...[...w].map((x) => (x < 0 ? -x : 0)));
+      if (i >= 0 && i < n && j >= 0 && j < n) {
+        if (gm.cells[e * 4] !== (f * n + j) * n + i || w[0] !== 1) interiorOk = false;
+        continue;
+      }
+      const faces = new Set([...gm.cells.subarray(e * 4, e * 4 + 4)].map((c) => Math.floor(c / (n * n))));
+      if (faces.size !== 1 || faces.has(f)) ghostOneFace = false;
+    }
+  }
+}
+out.ghost = [interiorOk, weightErr < 1e-12, ghostOneFace];
+
+// Bilinear: exact on a field linear in cell index, constant everywhere incl. edges and corners.
+const lin = new Float64Array(6 * n * n);
+for (let f = 0; f < 6; f++) for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) lin[(f * n + j) * n + i] = 3 * i + 5 * j + 100 * f;
+const linPad = padPlane(lin, n);
+const at = (fx, fy) => [(fx + 0.5) * 2 / n - 1, (fy + 0.5) * 2 / n - 1];
+out.linear = [bilinear(linPad, n, 4, ...at(2.25, 3.5)), bilinear(linPad, n, 4, ...at(7, 9)), bilinear(linPad, n, 1, ...at(10.75, 0.5))];
+const flatPad = padPlane(new Float64Array(6 * n * n).fill(7), n);
+let flatErr = 0;
+for (let f = 0; f < 6; f++) for (const xi of [-1, -0.99, 0, 0.999, 1]) for (const eta of [-1, -0.97, 0.3, 1]) flatErr = Math.max(flatErr, Math.abs(bilinear(flatPad, n, f, xi, eta) - 7));
+out.flatErr = flatErr;
+const holes = new Float64Array(lin);
+holes[(4 * n + 3) * n + 2] = NaN;
+const holesPad = padPlane(holes, n);
+out.nanNearest = bilinear(holesPad, n, 4, ...at(2.1, 2.9));
+out.nanNeighbour = Number.isFinite(bilinear(holesPad, n, 4, ...at(1.4, 2.4)));
+
+// Smooth global field: bilinear tracks it far better than nearest, across all face edges.
+const axis = [0.3, 0.5, 0.81];
+const al = Math.hypot(...axis);
+const truth = (d) => (1000 * (d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2])) / al;
+const field = new Float64Array(6 * n * n);
+for (let c = 0; c < field.length; c++) field[c] = truth(cellCenterDir(n, c));
+const fieldPad = padPlane(field, n);
+let biErr = 0;
+let nearErr = 0;
+let edgeJump = 0;
+for (let k = 0; k < 6000; k++) {
+  const d = randDir();
+  faceXiEtaInto(d[0], d[1], d[2], fxe);
+  biErr = Math.max(biErr, Math.abs(bilinear(fieldPad, n, fxe[0], fxe[1], fxe[2]) - truth(d)));
+  nearErr = Math.max(nearErr, Math.abs(field[nearestCell(n, fxe[0], fxe[1], fxe[2])] - truth(d)));
+}
+for (let f = 0; f < 6; f++) {
+  for (let s = 0; s < 40; s++) {
+    const eta = -0.95 + 1.9 * (s / 39);
+    // Two directions a hair inside face f and a hair across its +xi edge on the neighbour.
+    const a = faceXiEtaToDir(f, 1 - 1e-7, eta);
+    const b = faceXiEtaToDir(f, 1 + 1e-5, eta);
+    faceXiEtaInto(a[0], a[1], a[2], fxe);
+    const va = bilinear(fieldPad, n, fxe[0], fxe[1], fxe[2]);
+    faceXiEtaInto(b[0], b[1], b[2], fxe);
+    if (fxe[0] === f) edgeJump = 1e9;
+    const vb = bilinear(fieldPad, n, fxe[0], fxe[1], fxe[2]);
+    edgeJump = Math.max(edgeJump, Math.abs(va - vb));
+  }
+}
+out.smooth = [biErr, nearErr, edgeJump];
+
+// Hillshade gradient math.
+out.hill = [hillshadeK(0, 0, 1), hillshadeK(0.8, -0.8, 1) > 1, hillshadeK(-0.8, 0.8, 1) < 1, hillshadeK(0.5, 0.5, 0)];
+const dirs = cellDirs(n);
+const plane = (fn) => { const p = new Float64Array(6 * n * n); for (let c = 0; c < p.length; c++) p[c] = fn([dirs[c * 3], dirs[c * 3 + 1], dirs[c * 3 + 2]]); return p; };
+const centre = (4 * n + n / 2) * n + n / 2;
+const east = plane((d) => 3000 + 2000 * d[0]);
+const west = plane((d) => 3000 - 2000 * d[0]);
+const north = plane((d) => 3000 + 2000 * d[1]);
+const gE = terrainGradient(east, n);
+const gN = terrainGradient(north, n);
+out.gradE = [gE[centre * 2] / (2000 * cellRad), gE[centre * 2 + 1] / (2000 * cellRad)];
+out.gradN = [gN[centre * 2] / (2000 * cellRad), gN[centre * 2 + 1] / (2000 * cellRad)];
+out.shadeDir = [reliefShade(east, n)[centre] > 1, reliefShade(west, n)[centre] < 1, reliefShade(north, n)[centre] < 1];
+const level = reliefShade(new Float64Array(6 * n * n).fill(500), n);
+out.flatShade = Math.max(...level.map((k) => Math.abs(k - 1)));
+const coast = plane((d) => (d[0] > 0 ? 100 : -4000));
+const coastK = reliefShade(coast, n);
+let landCoast = 0;
+for (let c = 0; c < coast.length; c++) if (coast[c] > 0) landCoast = Math.max(landCoast, Math.abs(coastK[c] - 1));
+out.landCoast = landCoast;
+let edgeShade = 0;
+const gEast = terrainGradient(east, n);
+for (let c = 0; c < east.length; c++) edgeShade = Math.max(edgeShade, Math.hypot(gEast[c * 2], gEast[c * 2 + 1]) / (2000 * cellRad));
+out.edgeShade = edgeShade;
+
+// Viewport sampling: discrete planes are never blended, even with Smooth on.
+const fakeCanvas = { addEventListener() {}, getContext: () => ({ clearRect() {}, fillRect() {}, putImageData() {}, createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }) }), width: 64, height: 4 };
+const vp = new Viewport(fakeCanvas, fakeCanvas, {});
+vp.setMode("net");
+const W = 192;
+const H = 144;
+const pixels = (opts) => {
+  vp.setSmooth(opts.smooth);
+  vp.setSource(opts.src);
+  const d = new Uint8ClampedArray(W * H * 4);
+  vp.rasterize(d, W, H, vp.layout(W, H), vp.basis());
+  const set = new Set();
+  for (let o = 0; o < d.length; o += 4) set.add(`${d[o]},${d[o + 1]},${d[o + 2]}`);
+  return set;
+};
+const allowed = (colors) => new Set([...colors, "12,15,20", "20,24,31"]);
+const subsetOf = (a, b) => [...a].every((x) => b.has(x));
+const n8 = 8;
+const codes = new Float64Array(6 * n8 * n8).map((_, c) => (c * 7) % 23);
+const codeColors = allowed([...codes].map((v) => categorical(v).join(",")));
+const steps8 = new Float64Array(6 * n8 * n8).map((_, c) => (c % 3) * 1500 - 1000);
+const base = { faceRes: n8, unit: "1", key: "test", label: "t" };
+const elevBase = { ...base, unit: "m", key: "elevation_m surface.elevation_m" };
+const catSmooth = pixels({ smooth: true, src: { ...base, values: codes, kind: "categorical" } });
+const maskSmooth = pixels({ smooth: true, src: { ...base, values: codes.map((v) => v & 1), kind: "mask", min: 0, max: 1 } });
+const maskColors = allowed(["44,52,64", "255,138,30"]);
+const angles = new Float64Array(6 * n8 * n8).map((_, c) => (c % 13) / 2 - 3);
+const angSmooth = pixels({ smooth: true, src: { ...base, values: angles, kind: "angle", unit: "rad", min: -3.2, max: 3.2 } });
+vp.setSource({ ...base, values: angles, kind: "angle", unit: "rad", min: -3.2, max: 3.2 });
+const angColors = allowed([...angles].map((v) => colorOf(vp.style, v, -3.2, 3.2).join(",")));
+const contSmooth = pixels({ smooth: true, src: { ...elevBase, values: steps8, kind: "continuous" } });
+const contNearest = pixels({ smooth: false, src: { ...elevBase, values: steps8, kind: "continuous" } });
+const contColors = allowed([...steps8].map((v) => hypsometric(v).map(Math.round).join(",")));
+const packed = new Float64Array(6 * n8 * n8).map((_, c) => ((c * 37) % 256 << 16) | ((c * 11) % 256 << 8) | (c % 256));
+const rgbNearest = pixels({ smooth: false, src: { ...base, values: packed, unit: "rgb8", kind: "rgb" } });
+const rgbColors = allowed([...packed].map((v) => [(v >>> 16) & 255, (v >>> 8) & 255, v & 255].join(",")));
+const rgbSmooth = pixels({ smooth: true, src: { ...base, values: packed, unit: "rgb8", kind: "rgb" } });
+out.discrete = [subsetOf(catSmooth, codeColors), subsetOf(maskSmooth, maskColors), subsetOf(angSmooth, angColors), catSmooth.size > 10];
+out.continuous = [subsetOf(contNearest, contColors), subsetOf(contSmooth, contColors), contSmooth.size > contNearest.size];
+out.rgbView = [subsetOf(rgbNearest, rgbColors), subsetOf(rgbSmooth, rgbColors)];
+vp.setSource({ ...elevBase, values: steps8, kind: "continuous", relief: { values: plane((d) => 3000 + 2000 * d[0]).subarray(0, 6 * n * n), faceRes: n, preset: "overlay" } });
+out.reliefWired = vp.shade !== null && vp.shade.n === n;
+console.log(JSON.stringify(out));
+"#;
+
+#[test]
+fn js_map_renderer_unpacks_true_color_smooths_continuous_and_never_blends_discrete_planes() {
+    let Some(node) = find_node() else {
+        eprintln!("node not on PATH: JS render harness skipped");
+        return;
+    };
+    let dir = temp_root("js-render");
+    for a in ui::ASSETS {
+        fs::write(dir.join(a.name), a.body).unwrap();
+    }
+    fs::write(dir.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    fs::write(dir.join("render.mjs"), RENDER_HARNESS).unwrap();
+    let out = std::process::Command::new(&node)
+        .current_dir(&dir)
+        .arg("render.mjs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "render harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+    eprintln!("render harness: {got}");
+    let f = |v: &Value| v.as_f64().unwrap();
+
+    // rgb8 planes unpack exactly; they are never hashed into categorical colours.
+    assert_eq!(got["rgbStyle"], serde_json::json!(["rgb", "rgb"]));
+    assert_eq!(
+        got["rgbDetect"],
+        serde_json::json!([true, true, true, false])
+    );
+    let want = serde_json::json!([
+        [255, 0, 128],
+        [12, 200, 7],
+        [0, 0, 0],
+        [255, 255, 255],
+        [1, 2, 3],
+        [128, 64, 32]
+    ]);
+    assert_eq!(got["rgb"], want);
+    assert_eq!(got["rgbInto"], want);
+    assert_eq!(got["rgbNoData"], serde_json::json!([38, 42, 50]));
+    assert_eq!(
+        got["hypso"],
+        serde_json::json!([[4, 13, 38], [188, 228, 238], [45, 106, 64], [248, 250, 252]])
+    );
+
+    // Allocation-free face lookup and the ghost ring match the projection.
+    assert!(f(&got["faceErr"]) < 1e-12, "{}", got["faceErr"]);
+    assert_eq!(got["ghost"], serde_json::json!([true, true, true]));
+
+    // Bilinear interpolation.
+    assert!(
+        (f(&got["linear"][0]) - 424.25).abs() < 1e-9,
+        "{}",
+        got["linear"]
+    );
+    assert!((f(&got["linear"][1]) - (3.0 * 7.0 + 5.0 * 9.0 + 400.0)).abs() < 1e-9);
+    assert!((f(&got["linear"][2]) - (3.0 * 10.75 + 5.0 * 0.5 + 100.0)).abs() < 1e-9);
+    assert!(f(&got["flatErr"]) < 1e-9);
+    assert_eq!(
+        got["nanNearest"],
+        Value::Null,
+        "NaN nearest cell stays no data"
+    );
+    assert_eq!(got["nanNeighbour"], true);
+    let (bi, near, jump) = (
+        f(&got["smooth"][0]),
+        f(&got["smooth"][1]),
+        f(&got["smooth"][2]),
+    );
+    assert!(
+        bi < 0.25 * near,
+        "bilinear {bi} not much better than nearest {near}"
+    );
+    assert!(jump < 0.1 * near, "face-edge jump {jump} (nearest {near})");
+
+    // Hillshade: flat is exactly 1, sun-facing slopes brighten, the gradient is metres per cell.
+    assert_eq!(got["hill"], serde_json::json!([1, true, true, 1]));
+    assert!((f(&got["gradE"][0]) - 1.0).abs() < 0.03, "{}", got["gradE"]);
+    assert!(f(&got["gradE"][1]).abs() < 0.03, "{}", got["gradE"]);
+    assert!(f(&got["gradN"][0]).abs() < 0.03, "{}", got["gradN"]);
+    assert!((f(&got["gradN"][1]) - 1.0).abs() < 0.03, "{}", got["gradN"]);
+    assert_eq!(got["shadeDir"], serde_json::json!([true, true, true]));
+    assert!(f(&got["flatShade"]) < 1e-6);
+    assert!(
+        f(&got["landCoast"]) < 0.15,
+        "coastline step shaded as a cliff: {}",
+        got["landCoast"]
+    );
+    assert!(
+        f(&got["edgeShade"]) < 1.1,
+        "gradient spikes at face edges: {}",
+        got["edgeShade"]
+    );
+
+    // Viewport: categorical, mask and angle pixels are always exact cell colours with Smooth on;
+    // continuous and true colour blend only when Smooth is on.
+    assert_eq!(got["discrete"], serde_json::json!([true, true, true, true]));
+    assert_eq!(got["continuous"], serde_json::json!([true, false, true]));
+    assert_eq!(got["rgbView"], serde_json::json!([true, false]));
+    assert_eq!(got["reliefWired"], true);
+    let _ = fs::remove_dir_all(&dir);
+}

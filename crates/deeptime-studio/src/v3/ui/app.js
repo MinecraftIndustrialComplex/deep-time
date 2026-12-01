@@ -4,7 +4,7 @@
 // Geological Time Player, and launching / following live simulation jobs.
 
 import { ApiClient } from "./api_client.js";
-import { fmt } from "./colormaps.js";
+import { fmt, isRgb8 } from "./colormaps.js";
 import { DiffPanel, FailuresPanel } from "./diff_and_failures.js";
 import { el, setChildren } from "./dom.js";
 import { formatElapsed, jobPhrase, NewRunDialog } from "./run_launcher.js";
@@ -19,6 +19,15 @@ const POLL_MS = 1200;
 /** Plane cache capacity: (run, epoch, field) planes kept in memory for smooth playback. */
 const PLANE_CACHE = 128;
 const SUMMARY_CACHE = 256;
+
+/** Field the browser hillshades from. */
+const ELEVATION = "surface.elevation_m";
+/** Stored packed sRGB satellite plane. */
+const SATELLITE = "climate.satellite_rgb";
+/** Layers that get terrain and bathymetry hillshade when Relief is on, with their preset. */
+const RELIEF_LAYERS = { elevation_m: "overlay", bathymetry_m: "overlay", shaded_relief: "relief", satellite_rgb: "satellite" };
+/** Stored planes preferred over a layer's catalog dependencies when the snapshot has them. */
+const PREFERRED_SOURCES = { satellite_rgb: [SATELLITE] };
 
 const GROUP_TITLES = {
   topography: "Topography", tectonics: "Tectonics", mantle: "Mantle", flexure: "Flexure",
@@ -51,6 +60,10 @@ class Workbench {
     this.polling = false;
     this.lockedRange = null;
     this.noRunsBanner = false;
+    // True once the layer came from the URL, a click, or the first-snapshot default.
+    this.layerPinned = false;
+    this.smooth = true;
+    this.relief = true;
   }
 
   // -------------------------------------------------------------------------------------------
@@ -138,13 +151,32 @@ class Workbench {
   readHash() {
     const p = new URLSearchParams(location.hash.slice(1));
     this.hashState = { run: p.get("run"), epoch: p.get("epoch"), layer: p.get("layer"), view: p.get("view") };
-    if (this.hashState.layer) this.layerKey = this.hashState.layer;
+    if (this.hashState.layer) {
+      this.layerKey = this.hashState.layer;
+      this.layerPinned = true;
+    }
     if (this.hashState.view) this.setMode(this.hashState.view);
+    this.setSmooth(p.get("smooth") !== "0");
+    this.setRelief(p.get("relief") !== "0");
   }
 
   writeHash() {
     const p = new URLSearchParams({ run: this.runId || "", epoch: String(this.epoch ?? ""), layer: this.layerKey, view: this.viewport.mode });
+    if (!this.smooth) p.set("smooth", "0");
+    if (!this.relief) p.set("relief", "0");
     history.replaceState(null, "", `#${p}`);
+  }
+
+  setSmooth(on) {
+    this.smooth = on;
+    $("opt-smooth").checked = on;
+    this.viewport.setSmooth(on);
+  }
+
+  setRelief(on) {
+    this.relief = on;
+    $("opt-relief").checked = on;
+    this.viewport.setAtmosphere(on);
   }
 
   wireControls() {
@@ -181,6 +213,15 @@ class Workbench {
     for (const b of document.querySelectorAll("#view-mode button")) {
       b.addEventListener("click", () => { this.setMode(b.dataset.mode); this.writeHash(); });
     }
+    $("opt-smooth").addEventListener("change", () => {
+      this.setSmooth($("opt-smooth").checked);
+      this.writeHash();
+    });
+    $("opt-relief").addEventListener("change", () => {
+      this.setRelief($("opt-relief").checked);
+      this.writeHash();
+      if (this.summary) this.selectLayer(this.layerKey).catch((e) => this.error(e, "layer"));
+    });
     for (const id of ["proj", "circ", "sections"]) {
       $(id).addEventListener("change", () => {
         if (this.pick) this.probeAt(this.pick).catch((e) => this.error(e, "probe"));
@@ -255,8 +296,13 @@ class Workbench {
     $("epoch-info").textContent = `${summary.era}  t ${fmt(summary.sim_time_s, "s")}  N ${summary.face_res}  ` +
       `${summary.cell_count} cells  ${summary.event_count} events  planet ${summary.planet_id.slice(0, 12)}`;
     if (!light) {
-      this.diff.setFields(summary.fields, "surface.elevation_m");
+      this.diff.setFields(summary.fields, ELEVATION);
       this.diff.preset(runId, epoch);
+    }
+    if (!this.layerPinned) {
+      // First snapshot shown with no #layer: true colour when stored, else elevation.
+      this.layerKey = hasPlane(summary, SATELLITE) ? "satellite_rgb" : "elevation_m";
+      this.layerPinned = true;
     }
     this.renderLayers();
     await this.selectLayer(this.layerKey);
@@ -274,7 +320,10 @@ class Workbench {
     return cachedLoad(this.planes, `${runId}|${epoch}|${field}`, () => this.api.plane(runId, epoch, field));
   }
 
-  /** Warms the summary and the current layer's plane of `epoch` (errors surface on display). */
+  /**
+   * Warms the summary, the current layer's plane and (when hillshaded) the elevation plane of
+   * `epoch` (errors surface on display).
+   */
   prefetch(epoch) {
     const runId = this.runId;
     const layer = this.layers.find((l) => l.key === this.layerKey);
@@ -282,10 +331,17 @@ class Workbench {
     this.summaryOf(runId, epoch)
       .then((s) => {
         const f = backingIn(s, layer);
-        if (f) return this.planeOf(runId, epoch, f.name);
-        return null;
+        const loads = [];
+        if (f) loads.push(this.planeOf(runId, epoch, f.name));
+        if (this.wantsRelief(layer) && hasPlane(s, ELEVATION)) loads.push(this.planeOf(runId, epoch, ELEVATION));
+        return Promise.all(loads);
       })
       .catch(() => {});
+  }
+
+  /** Whether `layer` is drawn with hillshade (shaded relief always is). */
+  wantsRelief(layer) {
+    return layer.key in RELIEF_LAYERS && (this.relief || layer.key === "shaded_relief");
   }
 
   /** Stored field backing a layer in this snapshot, or null. */
@@ -318,7 +374,10 @@ class Workbench {
             class: `layer ${l.key === this.layerKey ? "on" : ""} ${f ? "" : "absent"}`,
             title: `${l.title}\nkey ${l.key}  unit ${l.si_unit}  diff ${l.diff}\nsources: ${l.dependencies.join(", ")}` +
               (f ? `\nstored: ${f.name}` : "\nno source plane stored in this snapshot"),
-            onclick: () => this.selectLayer(l.key).catch((e) => this.error(e, "layer")),
+            onclick: () => {
+              this.layerPinned = true;
+              this.selectLayer(l.key).catch((e) => this.error(e, "layer"));
+            },
           },
           el("span", { class: "lid mono" }, String(l.id).padStart(2, "0")),
           el("span", { class: "lt" }, l.title),
@@ -348,31 +407,50 @@ class Workbench {
       return;
     }
     const seq = this.seq;
-    const p = await this.plane(f.name);
+    const relief = this.wantsRelief(layer) && hasPlane(this.summary, ELEVATION);
+    const [p, elev] = await Promise.all([
+      this.plane(f.name),
+      // Hillshade is an enhancement: a failed elevation load leaves the layer unshaded.
+      relief ? this.plane(ELEVATION).catch(() => null) : null,
+    ]);
     if (seq !== this.seq || this.layerKey !== layer.key) return;
-    const kind = p.diff === "categorical_exact" ? "categorical" : p.diff === "angle_wrap_rad" ? "angle" : "continuous";
+    // Decided by the served plane, never the layer alone: a fallback source is not packed sRGB.
+    const rgb = isRgb8(p);
+    let kind = rgb ? "rgb" : p.diff === "categorical_exact" ? "categorical" : p.diff === "angle_wrap_rad" ? "angle" : "continuous";
     let values = p.values;
     let note = null;
     let min = p.min;
     let max = p.max;
+    let derived = "";
     const identity = layer.dependencies.length === 1 && p.si_unit === layer.si_unit;
-    if (layer.key === "bathymetry_m" && p.field === "surface.elevation_m") {
+    if (layer.key === "bathymetry_m" && p.field === ELEVATION) {
       values = p.values.map((v) => (v < 0 ? v : NaN));
       min = null;
       max = null;
       note = "Derived in the browser from surface.elevation_m: cells at or above sea level are shown as no data.";
+    } else if (layer.key === "shaded_relief" && p.field === ELEVATION) {
+      kind = "relief";
+      derived = "  shaded relief from surface.elevation_m (sun az 315 deg alt 45 deg, slope per cell spacing)";
+    } else if (layer.key === "satellite_rgb" && rgb) {
+      derived = "  true color, packed sRGB unpacked exactly";
     } else if (!identity) {
       note = `Source field view: the ${layer.key} layer kernel is not served by the v3 API yet, so this map shows its stored source plane ${p.field} [${p.si_unit}] unchanged.`;
     }
-    if (this.player.lockRange && kind !== "categorical" && min !== null && max !== null) {
+    if (this.player.lockRange && kind !== "categorical" && kind !== "rgb" && min !== null && max !== null) {
       const lockKey = `${this.runId}|${layer.key}|${p.field}`;
       if (!this.lockedRange || this.lockedRange.key !== lockKey) this.lockedRange = { key: lockKey, min, max };
       min = this.lockedRange.min;
       max = this.lockedRange.max;
     }
+    const reliefSrc = elev && elev.face_res && elev.values
+      ? { values: elev.values, faceRes: elev.face_res, preset: RELIEF_LAYERS[layer.key] }
+      : null;
     this.showSource(
-      { values, faceRes: p.face_res, key: `${layer.key} ${p.field}`, unit: p.si_unit, kind, min, max, label: layer.title },
-      { title: layer.title, sub: `${sub}  source ${p.field} (${p.dtype}, ${p.non_finite_cells} non-finite)`, note },
+      {
+        values, faceRes: p.face_res, key: `${layer.key} ${p.field}`, unit: p.si_unit, kind, min, max,
+        label: layer.title, relief: reliefSrc,
+      },
+      { title: layer.title, sub: `${sub}  source ${p.field} (${p.dtype}, ${p.non_finite_cells} non-finite)${derived}`, note },
     );
   }
 
@@ -383,7 +461,12 @@ class Workbench {
     $("layer-note").textContent = note || "";
     this.viewport.setSource(src);
     const lg = this.viewport.legend();
-    if (lg) {
+    if (lg && lg.kind === "rgb") {
+      // Packed sRGB has no numeric scale: the bar is a key of typical surface colours.
+      $("cb-lo").textContent = "ocean";
+      $("cb-hi").textContent = "ice";
+      $("cb-meta").textContent = `${lg.style}  exact stored colours`;
+    } else if (lg) {
       $("cb-lo").textContent = fmt(lg.lo, lg.unit);
       $("cb-hi").textContent = fmt(lg.hi, lg.unit);
       $("cb-meta").textContent = `${lg.style}  data ${fmt(lg.dataMin)}..${fmt(lg.dataMax)}`;
@@ -665,10 +748,15 @@ class Workbench {
   }
 }
 
+/** Whether a snapshot summary stores a dense plane of `name`. */
+function hasPlane(summary, name) {
+  return !!summary && summary.fields.some((x) => x.name === name && x.present);
+}
+
 /** Stored field backing a layer in a snapshot summary, or null. */
 function backingIn(summary, layer) {
   if (!summary) return null;
-  for (const dep of layer.dependencies) {
+  for (const dep of [...(PREFERRED_SOURCES[layer.key] || []), ...layer.dependencies]) {
     const f = summary.fields.find((x) => x.name === dep && x.present);
     if (f) return f;
   }
