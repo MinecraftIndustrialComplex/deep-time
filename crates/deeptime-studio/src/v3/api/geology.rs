@@ -9,6 +9,11 @@
 //! map describes the simulated planet itself, not one game projection of it.
 
 use super::*;
+use deeptime_model::AnchoredHeader;
+use deeptime_physics::minerals::census::{DepositCensus, EVENT_DEPOSIT_CENSUS, KindCensus};
+
+/// Anchored kind of engine mineral bodies (`deeptime_core::v3::export::KIND_ORE_DEPOSIT`).
+const KIND_MINERAL_BODY: AnchoredKindId = deeptime_core::v3::export::KIND_ORE_DEPOSIT;
 
 /// Default number of samples of a cross-section when the query omits `n`.
 pub const DEFAULT_SECTION_SAMPLES: u32 = 256;
@@ -210,10 +215,21 @@ api_struct! {
         pub distance_m: f64,
         /// Great-circle distance of the record from the line (m).
         pub off_line_m: f64,
-        /// Mineral lens depth range below the solid surface of the record's own cell (m), from
-        /// its host formation, offset and thickness; `null` for other kinds.
+        /// Depth range below the solid surface of the record's own cell (m): a mineral body's
+        /// `top_depth_m` / `bottom_depth_m` when its payload carries them, else its lens from
+        /// the host formation, offset and thickness; an intrusive contact's roof and floor;
+        /// `null` for other kinds.
         pub top_depth_m: Option<f64>,
         pub bottom_depth_m: Option<f64>,
+        /// Mineral bodies: the payload's `primary_commodity` (catalog key, e.g. `c:copper`).
+        pub primary_commodity: Option<String>,
+        /// Dip domains: apparent dip of the bedding in the section plane (deg, positive when it
+        /// deepens toward B).
+        pub apparent_dip_deg: Option<f64>,
+        /// The record's 3D body cut by the section plane: a mineral body with a `body` (the
+        /// whole body, then its zones in payload order) or an intrusive contact (its aureole,
+        /// then the pluton). Empty for other kinds and for lens-only payloads.
+        pub zones: Vec<SectionZoneDto>,
     }
 }
 
@@ -635,10 +651,29 @@ pub(super) fn section(
             continue;
         }
         let (kind, family) = anchored_kind(h.kind_id);
-        let depths = m
-            .anchored_payloads
-            .get(&h.stable_id)
-            .and_then(|pl| lens_depths(&m, plane_cell(m.face_res, p) as usize, pl));
+        let payload = m.anchored_payloads.get(&h.stable_id);
+        let explicit = payload.and_then(|pl| {
+            Some((
+                opt_num(Some(pl), "top_depth_m")?,
+                opt_num(Some(pl), "bottom_depth_m")?,
+            ))
+        });
+        let depths = explicit.or_else(|| {
+            payload.and_then(|pl| lens_depths(&m, plane_cell(m.face_res, p) as usize, pl))
+        });
+        let frame = CutFrame {
+            t: unit(cross(normal, proj)).unwrap_or(normal),
+            up: p,
+            normal,
+            off_m: off.asin() * r,
+            along_m: along * r,
+        };
+        let (zones, apparent_dip_deg) = match (h.kind_id, payload) {
+            (KIND_MINERAL_BODY, Some(pl)) => (mineral_zones(h, pl, &frame), None),
+            (ANCHORED_KIND_INTRUSIVE_CONTACT, Some(pl)) => (contact_zones(h, pl, &frame), None),
+            (ANCHORED_KIND_DIP_DOMAIN, Some(pl)) => (Vec::new(), apparent_dip_deg(h, pl, &frame)),
+            _ => (Vec::new(), None),
+        };
         features.push(SectionFeatureDto {
             stable_id: sid(h.stable_id),
             kind,
@@ -648,6 +683,13 @@ pub(super) fn section(
             off_line_m,
             top_depth_m: depths.map(|x| x.0),
             bottom_depth_m: depths.map(|x| x.1),
+            primary_commodity: if h.kind_id == KIND_MINERAL_BODY {
+                opt_str(payload, "primary_commodity")
+            } else {
+                None
+            },
+            apparent_dip_deg,
+            zones,
         });
     }
     features.sort_by(|x, y| {
@@ -769,5 +811,587 @@ pub(super) fn rock_at_depth(
         cell_order: CELL_ORDER.to_string(),
         classes,
         values,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deposit census (gap 2.4)
+// ---------------------------------------------------------------------------------------------
+
+api_struct! {
+    /// Census of one deposit kind, or of all kinds (`kind = "total"`), read from one
+    /// `mineral.deposit_census` event (`deeptime_minerals::census::KindCensus`). Tonnages are
+    /// contained primary commodity in tonnes.
+    pub struct CensusKindDto {
+        /// Deposit kind (`DepositKind` snake case) or `total`.
+        pub kind: String,
+        /// Records born up to the census time.
+        pub formed: u64,
+        pub formed_this_epoch: u64,
+        pub alive: u64,
+        /// Alive with the top of the body at the surface.
+        pub exposed: u64,
+        /// Alive with the top of the body below the surface.
+        pub buried: u64,
+        pub eroded: u64,
+        pub host_removed: u64,
+        pub subducted: u64,
+        pub consumed: u64,
+        /// Ended without a recorded fate (records written before fates existed).
+        pub ended_unrecorded: u64,
+        /// Records with a parent body (placers, supergene blankets, gossans).
+        pub children: u64,
+        /// Cells where the kind's mineral system was evaluated in the census epoch.
+        pub permissive_cells: u64,
+        pub original_t: f64,
+        /// Contained primary commodity of the alive records (t).
+        pub remaining_t: f64,
+        /// Mean mineral-system favourability of the alive records with a scorecard.
+        pub mean_favourability: f64,
+    }
+}
+
+api_struct! {
+    /// Planet totals of one census event, for the census history chart.
+    pub struct CensusPointDto {
+        pub epoch: u64,
+        pub sim_time_s: f64,
+        pub formed: u64,
+        pub alive: u64,
+        pub remaining_t: f64,
+    }
+}
+
+api_struct! {
+    /// Per-type deposit census (v1 `report.js` deposits table): the latest
+    /// `mineral.deposit_census` event at or before the snapshot epoch, and the planet totals of
+    /// every census event in the log. `census_event` is `null` (and `kinds` empty) when the log
+    /// holds no census, e.g. a planet whose crust runs no silicate mineral systems.
+    pub struct CensusResponse {
+        pub run_id: String,
+        pub epoch: u64,
+        pub sim_time_s: f64,
+        pub census_event: Option<String>,
+        pub census_epoch: Option<u64>,
+        /// Every deposit kind of the census (including kinds with no record), in kind order.
+        pub kinds: Vec<CensusKindDto>,
+        pub totals: Option<CensusKindDto>,
+        /// One point per census event in the log, by epoch.
+        pub history: Vec<CensusPointDto>,
+    }
+}
+
+fn census_kind(kind: &str, c: &KindCensus) -> CensusKindDto {
+    CensusKindDto {
+        kind: kind.to_string(),
+        formed: c.formed,
+        formed_this_epoch: c.formed_this_epoch,
+        alive: c.alive,
+        exposed: c.exposed,
+        buried: c.buried,
+        eroded: c.eroded,
+        host_removed: c.host_removed,
+        subducted: c.subducted,
+        consumed: c.consumed,
+        ended_unrecorded: c.ended_unrecorded,
+        children: c.children,
+        permissive_cells: c.permissive_cells,
+        original_t: c.original_t,
+        remaining_t: c.remaining_t,
+        mean_favourability: c.mean_favourability,
+    }
+}
+
+pub(super) fn census(
+    svc: &StudioStoreService,
+    run_id: &str,
+    epoch: u64,
+    q: &Query,
+) -> ApiResult<CensusResponse> {
+    q.only(&[])?;
+    let m = svc.snapshot(run_id, epoch)?;
+    let mut rows: Vec<(&deeptime_model::CausalEvent, DepositCensus)> = Vec::new();
+    for ev in m.events.iter().filter(|e| e.kind == EVENT_DEPOSIT_CENSUS) {
+        let c: DepositCensus = serde_json::from_value(ev.payload.clone()).map_err(|e| {
+            DeepTimeError::corrupt_archive(format!(
+                "census event {} has a malformed payload: {e}",
+                sid(ev.stable_id)
+            ))
+        })?;
+        rows.push((ev, c));
+    }
+    rows.sort_by(|a, b| {
+        a.0.epoch
+            .cmp(&b.0.epoch)
+            .then(a.0.sim_time_s.total_cmp(&b.0.sim_time_s))
+            .then(a.0.stable_id.cmp(&b.0.stable_id))
+    });
+    let history = rows
+        .iter()
+        .map(|(ev, c)| CensusPointDto {
+            epoch: ev.epoch,
+            sim_time_s: ev.sim_time_s,
+            formed: c.totals.formed,
+            alive: c.totals.alive,
+            remaining_t: c.totals.remaining_t,
+        })
+        .collect();
+    let latest = rows.iter().rev().find(|(ev, _)| ev.epoch <= m.epoch);
+    Ok(CensusResponse {
+        run_id: run_id.to_string(),
+        epoch: m.epoch,
+        sim_time_s: m.sim_time_s,
+        census_event: latest.map(|(ev, _)| sid(ev.stable_id)),
+        census_epoch: latest.map(|(ev, _)| ev.epoch),
+        kinds: latest
+            .map(|(_, c)| c.kinds.iter().map(|(k, v)| census_kind(k, v)).collect())
+            .unwrap_or_default(),
+        totals: latest.map(|(_, c)| census_kind("total", &c.totals)),
+        history,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3D bodies in the section plane (gap 2.2)
+// ---------------------------------------------------------------------------------------------
+
+/// Vertices of every closed outline a section returns.
+pub const OUTLINE_VERTICES: usize = 48;
+
+api_struct! {
+    /// One zone of a 3D body cut by the section's vertical plane.
+    pub struct SectionZoneDto {
+        /// Payload zone name (`potassic_core`, `phyllic`, `propylitic_halo`, `gossan`,
+        /// `enrichment_blanket`, ...), or `body` (a whole mineral body), `pluton` or `aureole`
+        /// (an intrusive contact and its thermal aureole).
+        pub name: String,
+        /// `radial` (shell between two fractions of the body radius), `vertical` (band between
+        /// two fractions of the body height from its top), `cap` (layer of `thickness_m` on top
+        /// of the body), `body`, `pluton` or `aureole`.
+        pub position: String,
+        pub rock_key: Option<String>,
+        pub commodity: Option<String>,
+        /// Closed outline in section coordinates, one `[distance_m along the line, depth_m below
+        /// the local solid surface]` pair per vertex, clipped at the surface. Empty when the
+        /// section plane misses the zone.
+        pub outline: Vec<[f64; 2]>,
+        /// Hole of a radial shell (its inner fraction), same coordinates; empty when solid.
+        pub inner: Vec<[f64; 2]>,
+    }
+}
+
+/// The section plane around one record: unit vectors in the planet frame and the record's
+/// position relative to the plane.
+struct CutFrame {
+    /// Along-line tangent (toward B) at the record's projection onto the section circle.
+    t: [f64; 3],
+    /// Local up at the record.
+    up: [f64; 3],
+    /// Unit normal of the section plane (`a x b`).
+    normal: [f64; 3],
+    /// Signed distance of the record's anchor from the plane along `normal` (m).
+    off_m: f64,
+    /// Distance along the line of the record's projection (m).
+    along_m: f64,
+}
+
+/// A parametric ellipsoid body: principal axes (unit vectors), semi-axes (m) and the depth of
+/// its centre below the local solid surface (m). The section treats the body as small against
+/// the planet, so it is cut by the plane through the local tangent frame.
+struct Ellipsoid {
+    axes: [[f64; 3]; 3],
+    radii: [f64; 3],
+    centre_depth_m: f64,
+}
+
+fn scale3(v: [f64; 3], k: f64) -> [f64; 3] {
+    [v[0] * k, v[1] * k, v[2] * k]
+}
+
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// Orthonormal east and north at unit `p` from a record's `tangent_east` (any east-like vector;
+/// a degenerate one falls back to the geographic east of `p`).
+fn east_north(p: [f64; 3], tangent_east: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let e = add3(tangent_east, scale3(p, -dot(tangent_east, p)));
+    let e = unit(e)
+        .or_else(|| unit(cross([0.0, 1.0, 0.0], p)))
+        .unwrap_or([1.0, 0.0, 0.0]);
+    (e, cross(p, e))
+}
+
+impl Ellipsoid {
+    /// `x^T A y` of the ellipsoid's quadratic form (`x^T A x = 1` on the surface).
+    fn form(&self, x: [f64; 3], y: [f64; 3]) -> f64 {
+        (0..3)
+            .map(|i| dot(x, self.axes[i]) * dot(y, self.axes[i]) / (self.radii[i] * self.radii[i]))
+            .sum()
+    }
+
+    /// Outline of the ellipsoid scaled by `f` in the section plane (empty when the plane misses
+    /// it). Points of the plane near the record are `along t + height up - off normal`, so the
+    /// cut is the conic `w^T M w + 2 g.w + c <= f^2` in `w = (along, height)`.
+    fn cut(&self, fr: &CutFrame, f: f64) -> Vec<[f64; 2]> {
+        let off = scale3(fr.normal, -fr.off_m);
+        let (m11, m12, m22) = (
+            self.form(fr.t, fr.t),
+            self.form(fr.t, fr.up),
+            self.form(fr.up, fr.up),
+        );
+        let (g1, g2, c) = (
+            self.form(fr.t, off),
+            self.form(fr.up, off),
+            self.form(off, off),
+        );
+        let det = m11 * m22 - m12 * m12;
+        if !(det.is_finite() && det > 0.0 && f > 0.0) {
+            return Vec::new();
+        }
+        let w0 = [-(m22 * g1 - m12 * g2) / det, -(m11 * g2 - m12 * g1) / det];
+        let k = f * f - c - (g1 * w0[0] + g2 * w0[1]);
+        if k.is_nan() || k <= 0.0 {
+            return Vec::new();
+        }
+        let half_tr = 0.5 * (m11 + m22);
+        let disc = (0.25 * (m11 - m22) * (m11 - m22) + m12 * m12).sqrt();
+        let (l1, l2) = (half_tr + disc, half_tr - disc);
+        if l2.is_nan() || l2 <= 0.0 {
+            return Vec::new();
+        }
+        let theta = 0.5 * (2.0 * m12).atan2(m11 - m22);
+        let (v1, v2) = ([theta.cos(), theta.sin()], [-theta.sin(), theta.cos()]);
+        let (s1, s2) = ((k / l1).sqrt(), (k / l2).sqrt());
+        (0..OUTLINE_VERTICES)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / OUTLINE_VERTICES as f64;
+                let (ca, sa) = (a.cos(), a.sin());
+                let along = w0[0] + s1 * ca * v1[0] + s2 * sa * v2[0];
+                let height = w0[1] + s1 * ca * v1[1] + s2 * sa * v2[1];
+                [fr.along_m + along, self.centre_depth_m - height]
+            })
+            .collect()
+    }
+}
+
+/// Sutherland-Hodgman clip of a closed outline to the depth band `[d0, d1]`.
+fn clip_depth(poly: &[[f64; 2]], d0: f64, d1: f64) -> Vec<[f64; 2]> {
+    let clip = |input: Vec<[f64; 2]>, inside: &dyn Fn(f64) -> bool, edge: f64| {
+        let mut out = Vec::with_capacity(input.len() + 2);
+        for i in 0..input.len() {
+            let (p, q) = (input[i], input[(i + 1) % input.len()]);
+            let (pin, qin) = (inside(p[1]), inside(q[1]));
+            if pin {
+                out.push(p);
+            }
+            if pin != qin {
+                let t = (edge - p[1]) / (q[1] - p[1]);
+                out.push([p[0] + t * (q[0] - p[0]), edge]);
+            }
+        }
+        out
+    };
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let upper = clip(poly.to_vec(), &|d| d >= d0, d0);
+    if upper.is_empty() || !d1.is_finite() {
+        return upper;
+    }
+    clip(upper, &|d| d <= d1, d1)
+}
+
+fn opt_num(v: Option<&Value>, key: &str) -> Option<f64> {
+    v.and_then(|x| x.get(key))
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
+}
+
+fn opt_str(v: Option<&Value>, key: &str) -> Option<String> {
+    v.and_then(|x| x.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Zones of a Wave 1B mineral body payload (`body` with `rx_m`, `ry_m`, `rz_m`, `yaw_deg`,
+/// `dip_deg`, `zones`; `bottom_depth_m`) cut by the section plane: the whole body first, then
+/// every payload zone in order. The body is centred `rz_m` above `bottom_depth_m` (the core
+/// export writes `top = max(centre - rz, 0)`, `bottom = centre + rz`); its strike lies at
+/// `yaw_deg` from the record's east toward north, and its principal plane (strike and the
+/// longer of the across and vertical axes) dips `dip_deg` toward the across side (strike + 90
+/// deg), the side on which the synthesis evaluator deepens a vein.
+fn mineral_zones(h: &AnchoredHeader, payload: &Value, fr: &CutFrame) -> Vec<SectionZoneDto> {
+    let body = payload.get("body").filter(|b| b.is_object());
+    let (Some(rx), Some(ry), Some(rz), Some(bottom)) = (
+        opt_num(body, "rx_m"),
+        opt_num(body, "ry_m"),
+        opt_num(body, "rz_m"),
+        opt_num(Some(payload), "bottom_depth_m"),
+    ) else {
+        return Vec::new();
+    };
+    if !(rx > 0.0 && ry > 0.0 && rz > 0.0) {
+        return Vec::new();
+    }
+    let p = fr.up;
+    let (e, n) = east_north(p, h.tangent_east);
+    let yaw = opt_num(body, "yaw_deg").unwrap_or(0.0).to_radians();
+    let dip = opt_num(body, "dip_deg").unwrap_or(0.0).to_radians();
+    let strike = add3(scale3(e, yaw.cos()), scale3(n, yaw.sin()));
+    let across = cross(p, strike);
+    // Rotation about the strike axis that tilts the principal plane `dip` below horizontal,
+    // deepening toward `across` (the evaluator's down-dip side): a flat body tilts its across
+    // axis down by `dip`; a tall body leans its vertical axis back by `90 deg - dip`.
+    let psi = if ry >= rz {
+        dip
+    } else {
+        dip - std::f64::consts::FRAC_PI_2
+    };
+    let y_axis = add3(scale3(across, psi.cos()), scale3(p, -psi.sin()));
+    let z_axis = add3(scale3(across, psi.sin()), scale3(p, psi.cos()));
+    let centre = bottom - rz;
+    let solid = Ellipsoid {
+        axes: [strike, y_axis, z_axis],
+        radii: [rx, ry, rz],
+        centre_depth_m: centre,
+    };
+    let surface = |poly: Vec<[f64; 2]>| clip_depth(&poly, 0.0, f64::INFINITY);
+    let whole = surface(solid.cut(fr, 1.0));
+    let top = (centre - rz).max(0.0);
+    let mut out = vec![SectionZoneDto {
+        name: "body".to_string(),
+        position: "body".to_string(),
+        rock_key: opt_str(body, "rock_key"),
+        commodity: opt_str(Some(payload), "primary_commodity"),
+        outline: whole.clone(),
+        inner: Vec::new(),
+    }];
+    for z in body
+        .and_then(|b| b.get("zones"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let outer = opt_num(Some(z), "radius_frac").unwrap_or(1.0);
+        let inner_f = opt_num(Some(z), "inner_frac").unwrap_or(0.0);
+        let position = opt_str(Some(z), "position").unwrap_or_else(|| "radial".to_string());
+        let (outline, inner) = match position.as_str() {
+            "vertical" => {
+                let height = 2.0 * rz;
+                let d0 = centre - rz + inner_f * height;
+                let d1 = centre - rz + outer * height;
+                (clip_depth(&whole, d0, d1), Vec::new())
+            }
+            "cap" => match opt_num(Some(z), "thickness_m").filter(|t| *t > 0.0) {
+                Some(t) if !whole.is_empty() => {
+                    let lo = whole.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
+                    let hi = whole.iter().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
+                    let cap_top = (top - t).max(0.0);
+                    let cap_bottom = cap_top + t;
+                    (
+                        vec![
+                            [lo, cap_top],
+                            [hi, cap_top],
+                            [hi, cap_bottom],
+                            [lo, cap_bottom],
+                        ],
+                        Vec::new(),
+                    )
+                }
+                _ => (Vec::new(), Vec::new()),
+            },
+            _ => (
+                surface(solid.cut(fr, outer)),
+                if inner_f > 0.0 {
+                    surface(solid.cut(fr, inner_f))
+                } else {
+                    Vec::new()
+                },
+            ),
+        };
+        out.push(SectionZoneDto {
+            name: opt_str(Some(z), "name").unwrap_or_else(|| "zone".to_string()),
+            position,
+            rock_key: opt_str(Some(z), "rock_key"),
+            commodity: opt_str(Some(z), "commodity"),
+            outline,
+            inner,
+        });
+    }
+    out
+}
+
+/// An intrusive contact (`material`, `top_depth_m` roof, `bottom_depth_m` floor, `axes_m`
+/// horizontal and vertical semi-axes, `aureole_half_width_m`) cut by the section plane: the
+/// thermal aureole (the pluton inflated by the aureole half width), then the pluton, an
+/// ellipsoid from roof to floor with its horizontal axes along the record's east and north.
+fn contact_zones(h: &AnchoredHeader, payload: &Value, fr: &CutFrame) -> Vec<SectionZoneDto> {
+    let (Some(top), Some(bottom)) = (
+        opt_num(Some(payload), "top_depth_m"),
+        opt_num(Some(payload), "bottom_depth_m"),
+    ) else {
+        return Vec::new();
+    };
+    let axes: Vec<f64> = payload
+        .get("axes_m")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    let rx = axes.first().copied().unwrap_or(h.footprint_radius_m);
+    let ry = axes.get(1).copied().unwrap_or(rx);
+    let rz = 0.5 * (bottom - top);
+    if !(rx > 0.0 && ry > 0.0 && rz > 0.0) {
+        return Vec::new();
+    }
+    let p = fr.up;
+    let (e, n) = east_north(p, h.tangent_east);
+    let centre = 0.5 * (top + bottom);
+    let shape = |w: f64| Ellipsoid {
+        axes: [e, n, p],
+        radii: [rx + w, ry + w, rz + w],
+        centre_depth_m: centre,
+    };
+    let material = opt_str(Some(payload), "material");
+    let mut out = Vec::new();
+    if let Some(w) = opt_num(Some(payload), "aureole_half_width_m").filter(|w| *w > 0.0) {
+        out.push(SectionZoneDto {
+            name: "aureole".to_string(),
+            position: "aureole".to_string(),
+            rock_key: None,
+            commodity: None,
+            outline: clip_depth(&shape(w).cut(fr, 1.0), 0.0, f64::INFINITY),
+            inner: Vec::new(),
+        });
+    }
+    out.push(SectionZoneDto {
+        name: "pluton".to_string(),
+        position: "pluton".to_string(),
+        rock_key: material,
+        commodity: None,
+        outline: clip_depth(&shape(0.0).cut(fr, 1.0), 0.0, f64::INFINITY),
+        inner: Vec::new(),
+    });
+    out
+}
+
+/// Apparent dip (deg, positive when the bedding deepens toward B) of a dip domain's `dip_deg`
+/// toward `azimuth_deg` (from the record's east toward north) in the section plane.
+fn apparent_dip_deg(h: &AnchoredHeader, payload: &Value, fr: &CutFrame) -> Option<f64> {
+    let dip = opt_num(Some(payload), "dip_deg")?.to_radians();
+    let az = opt_num(Some(payload), "azimuth_deg")
+        .unwrap_or(0.0)
+        .to_radians();
+    let (e, n) = east_north(fr.up, h.tangent_east);
+    let toward = add3(scale3(e, az.cos()), scale3(n, az.sin()));
+    Some((dip.tan() * dot(toward, fr.t)).atan().to_degrees())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-column structural history (gap 2.12)
+// ---------------------------------------------------------------------------------------------
+
+api_struct! {
+    /// A dip domain or intrusive contact whose footprint covers the probed column.
+    pub struct StructureRecordDto {
+        pub stable_id: String,
+        /// `dip_domain` or `intrusive_contact`.
+        pub kind: String,
+        /// `"alive"` or `"tombstoned"` at the snapshot time.
+        pub status: String,
+        pub birth_time_s: f64,
+        /// Great-circle distance from the column to the record's anchor (m).
+        pub distance_m: f64,
+        pub footprint_radius_m: f64,
+        /// Dip domains: mean limb dip (deg) toward `azimuth_deg` (from the record's east toward
+        /// north).
+        pub dip_deg: Option<f64>,
+        pub azimuth_deg: Option<f64>,
+        /// Intrusive contacts: catalog material key, roof and floor below the solid surface (m)
+        /// and body shape.
+        pub material: Option<String>,
+        pub top_depth_m: Option<f64>,
+        pub bottom_depth_m: Option<f64>,
+        pub shape: Option<String>,
+        /// Hex id of the forming `structure.*` event, when the payload names one.
+        pub formation_event: Option<String>,
+    }
+}
+
+api_struct! {
+    /// Structural history of the probed column: the `structure.fold_amplitude_m`,
+    /// `structure.fault_throw_m` and `structure.deformation_events` planes at its cell (`null`
+    /// when the snapshot stores no such plane) and the dip domains and intrusive contacts whose
+    /// footprint covers it, nearest first.
+    pub struct StructureHistoryDto {
+        pub cell: u32,
+        pub fold_amplitude_m: Option<f64>,
+        pub fault_throw_m: Option<f64>,
+        pub deformation_events: Option<f64>,
+        pub records: Vec<StructureRecordDto>,
+    }
+}
+
+/// Value of stored plane `name` at `cell`, when stored on the snapshot grid and finite.
+fn plane_value(m: &ReadModel, name: &str, cell: usize) -> Option<f64> {
+    let desc = m.field_catalog.get_by_name(name).ok()?;
+    let p = m.fields.get(&desc.id)?;
+    (p.face_res == m.face_res && cell < p.buffer.len())
+        .then(|| raw_f64(&p.buffer, cell))
+        .filter(|v| v.is_finite())
+}
+
+pub(super) fn structure_history(
+    m: &ReadModel,
+    dir: [f64; 3],
+    cell: u32,
+) -> DeepTimeResult<StructureHistoryDto> {
+    let c = cell as usize;
+    let r = m.body_params.radius_m;
+    let mut records = Vec::new();
+    for h in &m.anchored_headers {
+        if h.kind_id != ANCHORED_KIND_DIP_DOMAIN && h.kind_id != ANCHORED_KIND_INTRUSIVE_CONTACT {
+            continue;
+        }
+        let status = life_status(h.birth_time_s, h.death_time_s, m.sim_time_s);
+        if status == "unborn" {
+            continue;
+        }
+        let distance_m = great_circle_m(dir, h.pos_unit, r)?;
+        if distance_m > h.footprint_radius_m {
+            continue;
+        }
+        let pl = m.anchored_payloads.get(&h.stable_id);
+        records.push(StructureRecordDto {
+            stable_id: sid(h.stable_id),
+            kind: kind_name(h.kind_id),
+            status: status.to_string(),
+            birth_time_s: h.birth_time_s,
+            distance_m,
+            footprint_radius_m: h.footprint_radius_m,
+            dip_deg: opt_num(pl, "dip_deg"),
+            azimuth_deg: opt_num(pl, "azimuth_deg"),
+            material: opt_str(pl, "material"),
+            top_depth_m: opt_num(pl, "top_depth_m"),
+            bottom_depth_m: opt_num(pl, "bottom_depth_m"),
+            shape: opt_str(pl, "shape"),
+            formation_event: pl
+                .and_then(|p| p.get("formation_event"))
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0)
+                .map(|id| sid(StableId(id))),
+        });
+    }
+    records.sort_by(|a, b| {
+        a.distance_m
+            .total_cmp(&b.distance_m)
+            .then(a.stable_id.cmp(&b.stable_id))
+    });
+    Ok(StructureHistoryDto {
+        cell,
+        fold_amplitude_m: plane_value(m, "structure.fold_amplitude_m", c),
+        fault_throw_m: plane_value(m, "structure.fault_throw_m", c),
+        deformation_events: plane_value(m, "structure.deformation_events", c),
+        records,
     })
 }

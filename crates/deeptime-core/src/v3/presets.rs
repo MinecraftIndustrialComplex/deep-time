@@ -31,6 +31,7 @@ use deeptime_physics::landforms::volcanoes::PlateParams;
 use deeptime_physics::mantle::{MYR_S, PlumeParams, ShellParams, ThermalParams};
 use deeptime_physics::tectonics::{BoundaryParams, SheetParams, TrenchParams};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Seconds per Julian year.
 pub const YEAR_S: f64 = 31_557_600.0;
@@ -490,6 +491,13 @@ pub struct RunRecipe {
     pub co2_override_ppm: Option<f64>,
     /// Lineage of a forked run: (parent run id hex, parent epoch, parent checkpoint hash hex).
     pub fork_parent: Option<(String, u64, String)>,
+    /// Physical `PlanetSpec` and `PlanetBodyParams` overrides in SI units, keyed by
+    /// [`super::overrides::SPEC_OVERRIDE_KEYS`] and applied by [`RunRecipe::build`] on top of the
+    /// preset (see [`super::overrides`]). Carried by every checkpoint, so an overridden planet
+    /// resumes and forks as itself. Omitted from the serialized recipe when `None`, so the recipe
+    /// JSON, and with it the run id of every run without overrides, is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_overrides: Option<BTreeMap<String, f64>>,
 }
 
 impl RunRecipe {
@@ -512,6 +520,7 @@ impl RunRecipe {
             solar_constant_scale: 1.0,
             co2_override_ppm: None,
             fork_parent: None,
+            spec_overrides: None,
         }
     }
 
@@ -591,22 +600,59 @@ impl RunRecipe {
                 "RecentFinisher era requested with finisher_steps = 0",
             ));
         }
+        if let Some(o) = &self.spec_overrides {
+            // An empty map would give the preset planet a second run identity.
+            if o.is_empty() {
+                return Err(DeepTimeError::invalid_config(
+                    "spec_overrides must name at least one value (omit it for the preset planet)",
+                ));
+            }
+            for (key, v) in o {
+                if !super::overrides::SPEC_OVERRIDE_KEYS.contains(&key.as_str()) {
+                    return Err(DeepTimeError::invalid_config(format!(
+                        "spec_overrides key '{key}' is not a spec or body value (expected one \
+                         of {})",
+                        super::overrides::SPEC_OVERRIDE_KEYS.join(", ")
+                    )));
+                }
+                if !v.is_finite() {
+                    return Err(DeepTimeError::invalid_config(format!(
+                        "spec_overrides {key} = {v} must be finite"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Builds the full preset tuple for this recipe.
+    /// Builds the full preset tuple for this recipe, with its spec overrides applied.
     pub fn build(&self) -> DeepTimeResult<PresetTuple> {
+        Ok(self.build_with_report()?.0)
+    }
+
+    /// [`RunRecipe::build`] plus one record per applied spec override (empty without
+    /// overrides), naming every derived slot it reached.
+    pub fn build_with_report(
+        &self,
+    ) -> DeepTimeResult<(PresetTuple, Vec<super::overrides::AppliedSpecOverride>)> {
         self.validate()?;
-        let tuple = match self.preset {
+        let mut tuple = match self.preset {
             PresetKind::Earthlike => build_earth(self, false)?,
             PresetKind::AetherFantasy => build_earth(self, true)?,
             PresetKind::Marslike => build_mars(self)?,
             PresetKind::Venuslike => build_venus(self)?,
             PresetKind::EuropaIce => build_europa(self)?,
         };
+        let applied = match &self.spec_overrides {
+            Some(o) => super::overrides::apply_spec_overrides(
+                &mut tuple,
+                o.iter().map(|(k, v)| (k.as_str(), *v)),
+            )?,
+            None => Vec::new(),
+        };
         tuple.0.validate()?;
         tuple.4.validate()?;
-        Ok(tuple)
+        Ok((tuple, applied))
     }
 }
 

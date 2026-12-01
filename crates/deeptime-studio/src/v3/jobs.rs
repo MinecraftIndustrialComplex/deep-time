@@ -18,6 +18,10 @@
 //!   `v3 fork` from the source's last deep-time checkpoint with the longer duration into a new
 //!   store (a stored recipe never changes in place).
 //! * `fork` (`POST /api/v3/jobs/fork`): `v3 fork` from any checkpoint with explicit overrides.
+//!
+//! Every source recipe carries its spec and body overrides (`RunRecipe::spec_overrides`), so an
+//! overridden run resumes, continues and forks as itself; only a legacy store whose recipe
+//! predates that is refused (`spec::check_resumable`).
 
 use super::api::{
     ApiError, ApiResult, ForkJobRequest, JobDto, JobsResponse, LaunchJobRequest, ResumeJobRequest,
@@ -220,17 +224,16 @@ impl SourceRun {
                  by deeptime-cli v3 run or v3 fork can be resumed or forked)"
             )));
         }
-        let keys = spec::stored_physical_overrides(&dir)?;
-        if !keys.is_empty() {
-            return Err(spec::physical_resume_error(&dir, &keys, "resume or fork").into());
-        }
         let store = RunStore::create(&dir)?;
         let checkpoints = store.checkpoint_epochs()?;
-        if checkpoints.is_empty() {
+        let Some(&latest) = checkpoints.last() else {
             return Err(ApiError::bad_request(format!(
                 "run '{run_id}' has no checkpoint yet"
             )));
-        }
+        };
+        // Spec and body overrides travel in the checkpointed recipe; only a legacy store whose
+        // recipe lacks them is refused.
+        spec::check_resumable(&dir, &store, latest, "resume or fork")?;
         let complete = dir
             .join(FINAL_REPORT)
             .try_exists()
@@ -268,14 +271,26 @@ impl SourceRun {
     }
 }
 
+/// The spec and body overrides a stored recipe carries, as the API object.
+fn carried_overrides(r: &RunRecipe) -> ApiResult<Option<SpecOverrides>> {
+    let Some(o) = &r.spec_overrides else {
+        return Ok(None);
+    };
+    let map = o
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::from(*v)))
+        .collect();
+    Ok(Some(spec::from_entries(map)?))
+}
+
 fn plan_from_recipe(
     kind: &'static str,
     run_id: &str,
     r: &RunRecipe,
     threads: u32,
     args: Vec<String>,
-) -> JobPlan {
-    JobPlan {
+) -> ApiResult<JobPlan> {
+    Ok(JobPlan {
         kind,
         run_id: run_id.to_string(),
         preset: r.preset.name().to_string(),
@@ -289,9 +304,9 @@ fn plan_from_recipe(
         args,
         source_run_id: None,
         fork_epoch: None,
-        spec_overrides: None,
+        spec_overrides: carried_overrides(r)?,
         fresh_store: true,
-    }
+    })
 }
 
 /// Plans a `POST /api/v3/jobs/resume` (in-place resume or a longer `continue` branch).
@@ -334,7 +349,7 @@ fn plan_resume(runs_root: &Path, req: &ResumeJobRequest) -> ApiResult<JobPlan> {
         let args = vec![s("v3"), s("run"), s("--resume"), s("--threads"), threads];
         return Ok(JobPlan {
             fresh_store: false,
-            ..plan_from_recipe("resume", &req.run_id, &recipe, req.threads, args)
+            ..plan_from_recipe("resume", &req.run_id, &recipe, req.threads, args)?
         });
     };
     if !(target.is_finite() && target > recipe.duration_myr) {
@@ -379,7 +394,7 @@ fn plan_resume(runs_root: &Path, req: &ResumeJobRequest) -> ApiResult<JobPlan> {
     Ok(JobPlan {
         source_run_id: Some(req.run_id.clone()),
         fork_epoch: Some(epoch),
-        ..plan_from_recipe("continue", new_run_id, &longer, req.threads, args)
+        ..plan_from_recipe("continue", new_run_id, &longer, req.threads, args)?
     })
 }
 
@@ -455,7 +470,7 @@ fn plan_fork(runs_root: &Path, req: &ForkJobRequest) -> ApiResult<JobPlan> {
     Ok(JobPlan {
         source_run_id: Some(req.source_run_id.clone()),
         fork_epoch: Some(req.epoch),
-        ..plan_from_recipe("fork", &req.run_id, &recipe, req.threads, args)
+        ..plan_from_recipe("fork", &req.run_id, &recipe, req.threads, args)?
     })
 }
 

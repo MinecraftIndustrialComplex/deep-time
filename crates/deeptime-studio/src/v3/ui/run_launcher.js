@@ -22,14 +22,17 @@ export const FACE_RES = [8, 16, 32, 64];
 export const MAX_FINISHER_STEPS = 130;
 export const MAX_THREADS = 8;
 
-/** Measured local release seconds per epoch by face resolution (informational estimate only). */
-const SEC_PER_EPOCH = { 8: 0.5, 16: 2.4, 32: 10.5, 64: 55 };
+/**
+ * Measured release seconds per epoch by face resolution (informational estimate only; the same
+ * points as the server estimator, deeptime-studio spec.rs EPOCH_SECONDS_POINTS).
+ */
+const SEC_PER_EPOCH = { 8: 0.5, 16: 2.4, 32: 10.5, 64: 68 };
 
 const RES_LABEL = {
   8: "N = 8   (384 cells, ~0.5s/epoch, live)",
   16: "N = 16  (1,536 cells, ~2.4s/epoch, interactive)",
   32: "N = 32  (6,144 cells, ~10.5s/epoch, detailed)",
-  64: "N = 64  (24,576 cells, ~55s/epoch, batch)",
+  64: "N = 64  (24,576 cells, ~68s/epoch, batch)",
 };
 
 /** Rough wall-time estimate in seconds (init + epochs) for user orientation; never a cap. */
@@ -204,7 +207,7 @@ export function entriesFrom(catalog, overrides) {
   return out;
 }
 
-/** True when the overrides set a spec or body value (not resumable or forkable yet). */
+/** True when the overrides set a spec or body value (carried in the run recipe's spec_overrides). */
 export function hasPhysicalOverrides(catalog, overrides) {
   if (!overrides) return false;
   return catalog.params.some((p) => p.tier !== "recipe" && overrides[p.key] !== undefined && overrides[p.key] !== null);
@@ -394,7 +397,7 @@ export class NewRunDialog {
           : el("input", { type: "number", step: "any", class: "mono", autocomplete: "off", dataset: { param: p.key } });
         this.paramInputs.set(p.key, ctl);
         const unit = el("span", { class: "dim nr-unit" }, p.display_unit === "1" ? "" : p.display_unit);
-        const tier = p.tier === "recipe" ? "" : " (fixed at start: resume and fork keep the checkpointed recipe only)";
+        const tier = p.tier === "recipe" ? "" : " (fixed at start: the run recipe carries it, so resume and fork keep it)";
         return el("label", { class: "nr-row", title: `${p.doc}${tier}\nkey: ${p.key} (${p.unit})` },
           el("span", {}, p.label), el("div", { class: "nr-ctl" }, ctl, unit));
       });
@@ -511,7 +514,7 @@ export class NewRunDialog {
       : "";
     const n = req.spec_overrides ? Object.keys(req.spec_overrides).length : 0;
     const physical = this.catalog && hasPhysicalOverrides(this.catalog, req.spec_overrides);
-    const ov = n ? `\n${n} parameter override${n > 1 ? "s" : ""}${physical ? " (spec/body values: this run cannot be resumed or forked yet)" : ""}` : "";
+    const ov = n ? `\n${n} parameter override${n > 1 ? "s" : ""}` : "";
     this.plan.textContent = `${deep} deep-time epochs x ${req.dt_myr} Myr + ${req.finisher_steps} finisher steps = ` +
       `${expectedEpochs(req)} epochs on ${6 * req.face_res * req.face_res} cells, ${req.threads} thread${req.threads > 1 ? "s" : ""} ` +
       `(~${formatDuration(estSec)} est.)${slowTip}${ov}`;

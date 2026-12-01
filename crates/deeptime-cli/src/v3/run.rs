@@ -2,14 +2,17 @@
 //! `v3 run`: a coupled V3 planet run (`deeptime_core::v3::CoupledEngine`) into a run store.
 //!
 //! A fresh run builds the recipe from `--preset` plus the recipe flags and commits epoch 0.
-//! `--spec-json` adds parameter overrides (see [`super::spec_json`]): recipe-tier keys change the
-//! `RunRecipe`, spec and body keys change the built preset tuple and the engine starts with
-//! `CoupledEngine::from_tuple`. The overrides and every derived slot they reached are written to
-//! `<store>/cli_reports/spec_overrides.json` and echoed as `spec_overrides`.
+//! `--spec-json` adds parameter overrides (see [`super::spec_json`]): recipe-tier keys change
+//! their `RunRecipe` fields, spec and body keys go into `RunRecipe::spec_overrides`, which
+//! `RunRecipe::build` applies on top of the preset. The overrides and every derived slot they
+//! reached are written to `<store>/cli_reports/spec_overrides.json` and echoed as
+//! `spec_overrides`.
 //!
-//! `--resume` continues from the store's latest checkpoint; any recipe flag (or `--spec-json`
-//! recipe key) given alongside it must equal the stored recipe. A store built with spec or body
-//! overrides cannot be resumed (the checkpointed recipe does not carry them) and says so.
+//! `--resume` continues from the store's latest checkpoint, whose recipe carries every override,
+//! so an overridden planet resumes as itself; any recipe flag or `--spec-json` key given
+//! alongside it must equal the stored recipe. Only a legacy store, built with spec or body
+//! overrides before the recipe carried them, is refused, explicitly
+//! (`deeptime_studio::v3::spec::check_resumable`).
 //! `--stop-after <E>` checkpoints at epoch `E` and exits, so a later `--resume` finishes
 //! bit-identically to an uninterrupted run (D-07). A completed run prints its `EarthScorecard`.
 //! Engine failures persist a `FailureBundle` in `--store` and exit 2.
@@ -173,30 +176,27 @@ fn resume_engine(
             store_path.display()
         )));
     }
-    let stored = spec::stored_physical_overrides(store_path)?;
-    if !stored.is_empty() {
-        return Err(spec::physical_resume_error(store_path, &stored, "v3 run --resume").into());
-    }
-    if spec::has_physical(overrides)? {
-        return Err(CliError::new(
-            "--resume takes only recipe keys in --spec-json (spec and body values are fixed when \
-             the run starts)",
-        ));
-    }
     let last = *store.checkpoint_epochs()?.last().ok_or_else(|| {
         CliError::new(format!(
             "{} has no checkpoint to resume from",
             store_path.display()
         ))
     })?;
+    spec::check_resumable(store_path, &store, last, "v3 run --resume")?;
     let engine = CoupledEngine::resume(store, last, executor, Arc::new(NoopObserver))
         .map_err(coupled::engine_error)?;
     flags.check_matches(preset, &engine.ctx.recipe)?;
+    // `--spec-json` keys must restate the stored recipe: recipe keys their fields, spec and body
+    // keys the carried `spec_overrides` (values are fixed when the run starts).
     let mut with = engine.ctx.recipe.clone();
     spec::apply_recipe_overrides(&mut with, overrides);
+    if spec::has_physical(overrides)? {
+        with.spec_overrides = Some(spec::physical_map(overrides)?);
+    }
     if with != engine.ctx.recipe {
         return Err(CliError::new(
-            "--resume --spec-json recipe keys disagree with the stored run recipe",
+            "--resume --spec-json keys disagree with the stored run recipe (every override is \
+             fixed when the run starts; omit --spec-json to continue the stored planet)",
         ));
     }
     let mut progress = ProgressWriter::new(store_path, "run", &engine.ctx.recipe, last, started);
@@ -229,7 +229,7 @@ fn fresh_engine(
     let applied = match &built {
         Some(b) => {
             let applied = to_json!(&b.applied);
-            write_sidecar(store_path, overrides, &applied, b.tuple.is_some())?;
+            write_sidecar(store_path, overrides, &applied, b.physical)?;
             applied
         }
         None => Value::Null,
@@ -238,11 +238,9 @@ fn fresh_engine(
     let mut progress = ProgressWriter::new(store_path, "run", run_recipe, 0, started);
     progress.stage("init", 0)?;
     let observer = Arc::new(NoopObserver);
+    // The built tuple is exactly `b.recipe.build()`: the recipe carries every override.
     let engine = match built {
-        Some(spec::BuiltRun {
-            tuple: Some(tuple), ..
-        }) => CoupledEngine::from_tuple(tuple, executor, observer, Some(store)),
-        Some(b) => CoupledEngine::new(b.recipe, executor, observer, Some(store)),
+        Some(b) => CoupledEngine::from_tuple(b.tuple, executor, observer, Some(store)),
         None => CoupledEngine::new(recipe, executor, observer, Some(store)),
     };
     let engine = match engine {
@@ -253,6 +251,9 @@ fn fresh_engine(
     Ok((engine, None, applied, progress))
 }
 
+/// Writes the overrides sidecar. `resumable` is always true now that `RunRecipe` carries spec
+/// and body values (older CLIs wrote `false` for physical overrides); `spec::check_resumable`
+/// decides from the checkpointed recipe itself, not from this flag.
 fn write_sidecar(
     store: &Path,
     overrides: &deeptime_studio::v3::api::SpecOverrides,
@@ -268,7 +269,7 @@ fn write_sidecar(
         "overrides": to_json!(overrides),
         "applied": applied,
         "physical": physical,
-        "resumable": !physical,
+        "resumable": true,
     });
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(&doc)?)?;

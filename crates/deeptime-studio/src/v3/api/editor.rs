@@ -32,9 +32,10 @@ macro_rules! strict_struct {
 
 strict_struct! {
     /// Explicit per-run parameter overrides in SI units; `null` (or absent) keeps the preset
-    /// value. Spec and body keys are not carried by checkpoints (such a run cannot be resumed or
-    /// forked yet); recipe keys (`solar_constant_scale`, `co2_ppm`, `finisher_step_yr`,
-    /// `milestone_every_epochs`, `live_dynamics`) are. `GET /api/v3/editor` documents every key.
+    /// value. Every key is carried by the run's checkpoints, so the run resumes and forks as the
+    /// planet it started as: recipe keys (`solar_constant_scale`, `co2_ppm`, `finisher_step_yr`,
+    /// `milestone_every_epochs`, `live_dynamics`) in their `RunRecipe` fields, spec and body keys
+    /// in `RunRecipe::spec_overrides`. `GET /api/v3/editor` documents every key.
     pub struct SpecOverrides {
         pub rotation_period_s: Option<f64>,
         pub orbital_period_s: Option<f64>,
@@ -70,7 +71,8 @@ api_struct! {
         pub label: String,
         /// `orbital_stellar`, `interior_tectonics`, `atmosphere_ocean` or `simulation`.
         pub category: String,
-        /// `spec`, `body` or `recipe` (only `recipe` keys survive resume and fork).
+        /// `spec`, `body` or `recipe` (where the value lives; all three survive resume and fork:
+        /// spec and body values in `RunRecipe::spec_overrides`).
         pub tier: String,
         /// `f64`, `u64` or `bool`.
         pub kind: String,
@@ -208,7 +210,8 @@ api_struct! {
 api_struct! {
     /// Body of `POST /api/v3/jobs/fork`: an independent lineage branch `run_id` from the
     /// checkpoint of `source_run_id` at `epoch` (`deeptime-cli v3 fork`). The overrides are the
-    /// ones the checkpointed recipe can carry.
+    /// ones a fork may change; the source's spec and body overrides (`RunRecipe::spec_overrides`)
+    /// carry over unchanged.
     pub struct ForkJobRequest {
         pub source_run_id: String,
         pub run_id: String,

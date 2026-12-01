@@ -225,3 +225,23 @@ laptop was serving a live Minecraft session): `node --check` on every `ui/*.js`,
 messages, so all four JS harnesses (client, render, cubic, merged) executed. The page was also
 loaded in headless Chromium against the six persisted runs (Events, Sites, Section, Koppen and
 rock at 2 km views): no console errors.
+
+## 5. Wave 2A: the Wave 1 exports in Studio v3
+
+Branch `w2a-studio-full-wiring-tiles`. What each Wave 1 export now drives, and where.
+
+| Gap | Studio v3 now | Files | How to use it |
+|---|---|---|---|
+| 2.7 plate identity and motion | `tectonics.plate_id` palette (one crisp colour per persistent label, hover "Plate #N", never blended); plate motion arrows from `tectonics.velocity_east_m_s` / `velocity_north_m_s` on a zoom-following, spherically regular grid, length by cm/yr with the scale in the Plates legend, on globe, net and equirect | `ui/legends.js`, `ui/plates.js` `PlateMotionOverlay` | Layer **Plate Identity** (field layers); **Plates** toggle, its **motion** box or key `v`; hash `pv=0` hides arrows |
+| 2.10 river network and lake kinds | Channels along `hydrology.downstream_cell`, width and brightness on the log `discharge_m3_s` ramp; lake, frozen lake and salt flat cells; hover names them | `ui/rivers.js` | Topbar **Rivers** or key `h`; hash `rivers=1` |
+| 2.3 products, grades, scores | Site card: primary commodity, grade in its published unit, product table, scorecard bars with the limiting term, body shape, size, strike, dip and zones, depth | `ui/sites.js` | Click a mineral pin |
+| 2.2 3D bodies | Section endpoint cuts Wave 1B bodies (ellipsoid, strike, dip, radial, vertical and cap zones) and intrusive contacts (pluton and aureole) into outlines in true metres (`SectionFeatureDto.zones`, `SectionZoneDto`); dip domains carry their apparent dip. The section draws them zone by zone and states how much small bodies were widened | `api/geology.rs`, `ui/section_view.js` | Section tool |
+| 2.4 deposit census | `GET .../epochs/{epoch}/census` (`CensusResponse`) from the latest `mineral.deposit_census` event plus the totals history; **Census** tab | `api/geology.rs`, `ui/census.js` | Tab **Census**; click a kind to show only it on the map |
+| 2.11 land-cover classes | `climate.land_cover_class` palette with v1's 18 named classes and colours; over true colour the cursor adds "looks like ..." | `ui/legends.js`, `ui/app.js` | Layer **Land Cover**, or hover the satellite layer |
+| 2.12 column structural history | `ProbeResponse.structure`: fold amplitude, fault throw, deformation events, and the dip domains and intrusive contacts covering the column | `api.rs`, `api/geology.rs`, `ui/slicer_view.js` | Probe any column |
+| 2.8 zoomable map | `GET .../epochs/{epoch}/tiles/{layer}/{z}/{x}/{y}.png` (terrain, rock, elevation, water; z `0..=8`, WorldCRS84Quad; z = 8 is one block per pixel of a 131072-block cylinder) rendered from `MaterialEvaluator` base columns, with a byte-bounded LRU tile cache (`v3 serve --tile-cache-mb`, default 64 MiB); **World Map** view with pan, zoom about the cursor, parent placeholders and click to probe | `api/tiles.rs`, `store.rs`, `ui/worldmap.js` | **World Map** button or key `w`; hash `view=worldmap&wm=z,lat,lon,layer` |
+| 2.14, 2.15 overrides that resume and fork | `RunRecipe.spec_overrides` carries spec and body overrides, `RunRecipe::build` applies them (`deeptime-core/src/v3/overrides.rs`), so overridden runs resume and fork as the same planet; the estimator has a measured N=64 point | `presets.rs`, `spec.rs`, `jobs.rs`, CLI `run.rs` / `fork.rs` | Resume, Continue and Fork in the Run tab |
+
+Every stored plane that no catalog layer reads is listed in the layer catalog as a field layer
+(`field:<name>`), so plate identity, velocities, drainage, structure and land cover are
+selectable without a new catalog entry.

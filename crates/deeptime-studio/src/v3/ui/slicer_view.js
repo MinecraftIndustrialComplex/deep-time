@@ -325,6 +325,7 @@ export class SlicerView {
         ["view", `planet ${p.view.planet_id.slice(0, 16)}  base ${p.view.base_epoch}  overlay ${p.view.overlay_epoch}`],
         ["realization", `${p.realization.projection} circ ${p.realization.circumference_units}  sections ${p.realization.sections} (y ${p.realization.min_y}..${p.realization.max_y}, sea ${p.realization.sea_level_y})`],
       ])));
+    if (p.structure) sec.push(structureSection(p.structure, p.sim_time_s));
     if (this.chunk) {
       const rows = this.strata().slice(0, 40).map((r) => {
         const sw = el("span", { class: "sw" });
@@ -427,6 +428,37 @@ export class SlicerView {
         el("details", {}, el("summary", {}, "payload"), jsonBlock(e.payload)))))
         : el("div", { class: "dim" }, "no causal events linked to this column"));
   }
+}
+
+/**
+ * Structural history of a probed column (gap 2.12): the cell's summed fold amplitude, fault
+ * throw and deformation event count, and the dip domains and intrusive contacts covering it.
+ */
+export function structureSection(st, simTimeS) {
+  const ago = (t) => (Number.isFinite(simTimeS) ? `${((simTimeS - t) / 3.15576e13).toFixed(1)} Myr ago` : fmt(t, "s"));
+  const plane = (v, unit) => (v === null || v === undefined ? "not stored" : fmt(v, unit));
+  const events = st.deformation_events;
+  const rows = st.records.map((r) => [
+    badge(r.status, r.status === "alive" ? "ok" : "dead"),
+    r.kind === "dip_domain" ? "dip domain" : "intrusive contact",
+    r.kind === "dip_domain"
+      ? `dips ${fmt(r.dip_deg)} deg toward ${fmt(r.azimuth_deg)} deg (from east, counter-clockwise)`
+      : `${r.material ? r.material.replace(/^.*:/, "").replace(/_/g, " ") : "?"} ${r.shape ? r.shape.replace(/_/g, " ") : ""}, roof ${fmt(r.top_depth_m, "m")}, floor ${fmt(r.bottom_depth_m, "m")}`,
+    ago(r.birth_time_s),
+    fmt(r.distance_m, "m"),
+    r.formation_event || "",
+  ]);
+  return el("div", { class: "panel-section" },
+    el("h3", {}, "Structural history"),
+    kvTable([
+      ["cell", String(st.cell)],
+      ["fold amplitude (summed)", plane(st.fold_amplitude_m, "m")],
+      ["fault throw (summed)", plane(st.fault_throw_m, "m")],
+      ["deformation events", events === null || events === undefined ? "not stored" : String(Math.round(events))],
+    ]),
+    rows.length
+      ? dataTable(["status", "record", "what", "formed", "distance", "forming event"], rows)
+      : el("div", { class: "dim" }, "No dip domain or intrusive contact covers this column."));
 }
 
 export { ENCODING_NAMES };

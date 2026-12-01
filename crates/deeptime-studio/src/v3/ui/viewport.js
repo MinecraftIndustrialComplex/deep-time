@@ -20,10 +20,11 @@
 // into the ImageData buffer and allocates nothing per pixel.
 //
 // Overlays (merged v1 features): addOverlay({ draw(ctx, view) }) layers vector drawings over the
-// raster after the plate lines: event markers (events.js), deposit and wonder pins (sites.js)
-// and the cross-section line (section_view.js). view.project(dir) gives overlay coordinates,
-// view.px is overlay units per CSS pixel, view.polyline(dirs, fill) strokes a seam-safe path,
-// and screenOf(dir) gives CSS pixels for hit tests. Categorical sources may carry a named
+// raster after the plate lines: river channels and lakes (rivers.js), plate motion arrows
+// (plates.js), event markers (events.js), deposit and wonder pins (sites.js) and the
+// cross-section line (section_view.js). view.project(dir) gives overlay coordinates, view.px is
+// overlay units per CSS pixel, view.degPerUnit is arc degrees per overlay unit, view.polyline(dirs,
+// fill) strokes a seam-safe path, and screenOf(dir) gives CSS pixels for hit tests. Categorical sources may carry a named
 // palette (legends.js) that replaces the hashed qualitative colours and names each class.
 
 import { colorInto, colorOf, displayRange, drawColorbar, fmt, NO_DATA, styleFor } from "./colormaps.js";
@@ -608,6 +609,9 @@ export class Viewport {
         mode: this.mode,
         px: dpr / step,
         radiusM: this.radiusM,
+        // Arc degrees per overlay unit at the map centre: span covers 180 degrees on the globe
+        // (its diameter) and the equirect map (half its width), and 90 degrees on a net face.
+        degPerUnit: (this.mode === "net" ? 90 : 180) / span,
         project: (d) => this.dirToPixel(d, lay, B),
         // Seam-safe path: a jump longer than a quarter of the map is a wrap or a net gap.
         polyline: (dirs, fill = false) => {

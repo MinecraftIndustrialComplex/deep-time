@@ -123,11 +123,16 @@ fn spec_json_overrides_reach_derived_slots_and_progress_tracks_the_run() {
         ["recipe.solar_constant_scale"]
     );
 
-    // The sidecar records the overrides and that the run is not resumable.
+    // The recipe carries the spec and body values (so the run resumes and forks as itself) and
+    // the sidecar records the overrides.
+    assert_eq!(
+        out["recipe"]["spec_overrides"],
+        serde_json::json!({ "gravity_m_s2": 10.0, "rotation_period_s": 80000.0 })
+    );
     let side: Value =
         serde_json::from_slice(&fs::read(a.join(OVERRIDES_SIDECAR)).unwrap()).unwrap();
     assert_eq!(side["physical"], true);
-    assert_eq!(side["resumable"], false);
+    assert_eq!(side["resumable"], true);
     assert_eq!(side["overrides"]["gravity_m_s2"], 10.0);
     assert_eq!(
         spec::stored_physical_overrides(&a).unwrap(),
@@ -186,33 +191,99 @@ fn spec_json_overrides_reach_derived_slots_and_progress_tracks_the_run() {
 }
 
 #[test]
-fn resume_and_fork_follow_the_checkpointed_recipe_and_refuse_physical_overrides() {
+fn resume_and_fork_follow_the_checkpointed_recipe_and_its_spec_overrides() {
     let s = Scratch::new("resume");
-    // Spec overrides: stopped early, then resume and fork are explicit errors.
+    // Spec and body overrides travel in the checkpointed recipe: a stopped run resumes
+    // bit-identically to an uninterrupted one (D-07) and forks as the same planet.
+    let phys_doc = r#"{"radius_m": 6.5e6, "rotation_period_s": 90000}"#;
+    let whole = run::run(&small(&s.path("whole"), &["--spec-json", phys_doc])).unwrap();
+    assert_eq!(whole["completed"], true, "{whole}");
     let phys = s.path("phys");
     let stopped = run::run(&small(
         &phys,
-        &["--stop-after", "1", "--spec-json", r#"{"radius_m": 6.5e6}"#],
+        &["--stop-after", "1", "--spec-json", phys_doc],
     ))
     .unwrap();
     assert_eq!(stopped["completed"], false);
+    assert_eq!(
+        stopped["recipe"]["spec_overrides"],
+        serde_json::json!({ "radius_m": 6.5e6, "rotation_period_s": 90000.0 })
+    );
     let p = progress(&phys);
     assert_eq!((p.status.as_str(), p.epoch), ("stopped", 1));
-    let e = err_of(run::run(&args(&[
+    // Restating different spec values is refused; restating the stored ones is accepted.
+    let other = err_of(run::run(&args(&[
         "--store",
         phys.to_str().unwrap(),
         "--resume",
+        "--spec-json",
+        r#"{"radius_m": 6.4e6, "rotation_period_s": 90000}"#,
     ])));
-    assert!(e.contains("spec/body overrides (radius_m)"), "{e}");
-    let e = err_of(fork::run(&args(&[
+    assert!(other.contains("disagree"), "{other}");
+    let resumed = run::run(&args(&[
+        "--store",
+        phys.to_str().unwrap(),
+        "--resume",
+        "--threads",
+        "2",
+        "--spec-json",
+        phys_doc,
+    ]))
+    .unwrap();
+    assert_eq!(resumed["completed"], true, "{resumed}");
+    assert_eq!(resumed["resumed_from"], 1);
+    assert_eq!(resumed["run_id"], whole["run_id"]);
+    assert_eq!(resumed["planet_id"], whole["planet_id"]);
+    let pf = s.path("pf");
+    let f = fork::run(&args(&[
         "--from-store",
         phys.to_str().unwrap(),
         "--epoch",
         "1",
         "--store",
-        s.path("pf").to_str().unwrap(),
+        pf.to_str().unwrap(),
+        "--seed",
+        "43",
+        "--threads",
+        "2",
+    ]))
+    .unwrap();
+    assert_eq!(
+        f["recipe"]["spec_overrides"],
+        stopped["recipe"]["spec_overrides"]
+    );
+    assert_eq!(f["recipe"]["seed"], 43);
+    assert_ne!(f["fork_run_id"], whole["run_id"]);
+    assert_eq!(progress(&pf).status, "completed");
+
+    // A legacy store (spec overrides recorded by an older CLI, recipe without them) would
+    // rebuild the preset planet, so resume and fork refuse it explicitly.
+    let legacy = s.path("legacy");
+    run::run(&small(&legacy, &["--stop-after", "1"])).unwrap();
+    fs::create_dir_all(legacy.join(OVERRIDES_SIDECAR).parent().unwrap()).unwrap();
+    fs::write(
+        legacy.join(OVERRIDES_SIDECAR),
+        r#"{"overrides": {"radius_m": 6.5e6}, "applied": [], "physical": true, "resumable": false}"#,
+    )
+    .unwrap();
+    let e = err_of(run::run(&args(&[
+        "--store",
+        legacy.to_str().unwrap(),
+        "--resume",
     ])));
-    assert!(e.contains("spec/body overrides"), "{e}");
+    assert!(
+        e.contains("spec/body overrides (radius_m) before run recipes carried them"),
+        "{e}"
+    );
+    let e = err_of(fork::run(&args(&[
+        "--from-store",
+        legacy.to_str().unwrap(),
+        "--epoch",
+        "1",
+        "--store",
+        s.path("lf").to_str().unwrap(),
+    ])));
+    assert!(e.contains("before run recipes carried them"), "{e}");
 
     // Recipe-tier overrides live in the checkpointed recipe: resume continues them.
     let rec = s.path("rec");
@@ -239,10 +310,7 @@ fn resume_and_fork_follow_the_checkpointed_recipe_and_refuse_physical_overrides(
         "--spec-json",
         r#"{"gravity_m_s2": 9.0}"#,
     ])));
-    assert!(
-        phys_on_resume.contains("only recipe keys"),
-        "{phys_on_resume}"
-    );
+    assert!(phys_on_resume.contains("disagree"), "{phys_on_resume}");
     let done = run::run(&args(&[
         "--store",
         rec.to_str().unwrap(),

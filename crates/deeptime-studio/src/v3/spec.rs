@@ -6,30 +6,29 @@
 //!   values, the body and orbit values of `PlanetBodyParams`, and the recipe extensions), with
 //!   the validity domain the core validators enforce, SI units and a display unit.
 //! * [`build_run`]: applies a [`SpecOverrides`] object to a preset recipe. Recipe-tier keys
-//!   change the `RunRecipe` (carried in every checkpoint, so such runs resume and fork). Spec and
-//!   body keys change the built `PresetTuple`; the engine then starts with
-//!   `CoupledEngine::from_tuple`.
+//!   change their `RunRecipe` fields; spec and body keys go into `RunRecipe::spec_overrides`,
+//!   which `RunRecipe::build` (`deeptime-core`) applies on top of the preset. Both travel in
+//!   every checkpoint, so every run resumes and forks as the planet it started as.
 //! * [`estimate`]: cost, memory and grid-spacing estimate calibrated from measured numbers.
 //! * [`encode_share_code`] / [`decode_share_code`]: deterministic `DT2.` share codes.
 //!
-//! How a spec override reaches the derived parameters: the presets copy several spec values
-//! into derived structs (the column model, the buoyancy shell, the sheet yield stress, the
-//! hydrology water budget, the glacier gravity, the oxygen pressure, the body schedule) and
-//! derive the climate CO2 mixing ratio from `initial_co2_pa`. An override follows into a
-//! derived slot exactly when the preset set that slot equal to the overridden spec value (or its
-//! documented formula), so a derived value the preset set by hand (the Europa ice column, its
-//! dry shell) keeps its preset value. Every slot an override reached is listed in the
-//! [`AppliedOverride`] report the CLI prints.
+//! How a spec override reaches the derived parameters (`deeptime_core::v3::overrides`): the
+//! presets copy several spec values into derived structs (the column model, the buoyancy shell,
+//! the sheet yield stress, the hydrology water budget, the glacier gravity, the oxygen pressure,
+//! the body schedule) and derive the climate CO2 mixing ratio from `initial_co2_pa`. An
+//! override follows into a derived slot exactly when the preset set that slot equal to the
+//! overridden spec value (or its documented formula), so a derived value the preset set by hand
+//! (the Europa ice column, its dry shell) keeps its preset value. Every slot an override reached
+//! is listed in the [`AppliedOverride`] report the CLI prints.
 //!
-//! Resume and fork rebuild the engine from the checkpointed `RunRecipe`, which carries no spec
-//! or body values, so a run started with spec or body overrides cannot be resumed or forked
-//! until the recipe carries them (a `deeptime-core` change). [`has_physical_overrides`] lets
-//! both the CLI and Studio say so explicitly instead of silently rebuilding the preset planet.
+//! Resume and fork rebuild the engine from the checkpointed `RunRecipe`. Stores written before
+//! the recipe carried spec and body values (their [`OVERRIDES_SIDECAR`] lists such keys, their
+//! recipe has no `spec_overrides`) would rebuild the preset planet instead; [`check_resumable`]
+//! lets both the CLI and Studio refuse exactly those explicitly.
 
 use super::api::{EstimateResponse, ParamDto, PresetDefaultsDto, ShareCodeSpec, SpecOverrides};
-use deeptime_core::v3::{PresetKind, PresetTuple, RunRecipe};
-use deeptime_model::{ContentHash, DeepTimeError, DeepTimeResult, PlanetBodyParams, SimEra};
-use deeptime_physics::mantle::ShellParams;
+use deeptime_core::v3::{PresetKind, PresetTuple, RunRecipe, RunStore};
+use deeptime_model::{ContentHash, DeepTimeError, DeepTimeResult, SimEra};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -118,11 +117,12 @@ pub fn read_progress(store: &Path) -> DeepTimeResult<Option<ProgressRecord>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
-    /// `PlanetSpec` (not carried by checkpoints).
+    /// `PlanetSpec` (carried by checkpoints in `RunRecipe::spec_overrides`).
     Spec,
-    /// Every entry of the `PlanetBodyParams` schedule (not carried by checkpoints).
+    /// Every entry of the `PlanetBodyParams` schedule (carried by checkpoints in
+    /// `RunRecipe::spec_overrides`).
     Body,
-    /// `RunRecipe` (carried by checkpoints: resumable and forkable).
+    /// A `RunRecipe` field (carried by checkpoints).
     Recipe,
 }
 
@@ -520,7 +520,7 @@ fn domain_text(def: &ParamDef) -> String {
     format!("{lo}, {hi}")
 }
 
-/// Whether `o` sets any spec or body value (which checkpoints do not carry).
+/// Whether `o` sets any spec or body value (carried in `RunRecipe::spec_overrides`).
 pub fn has_physical(o: &SpecOverrides) -> DeepTimeResult<bool> {
     Ok(entries(o)?
         .iter()
@@ -549,13 +549,44 @@ pub fn stored_physical_overrides(store: &Path) -> DeepTimeResult<Vec<String>> {
         .collect())
 }
 
-/// Explicit refusal text for resuming or forking a store built with spec or body overrides.
+/// The recipe of the checkpoint `store` published for `epoch` (the rest of the envelope is
+/// skipped while parsing).
+pub fn checkpoint_recipe(store: &RunStore, epoch: u64) -> DeepTimeResult<RunRecipe> {
+    #[derive(Deserialize)]
+    struct Peek {
+        recipe: RunRecipe,
+    }
+    let raw = store
+        .container()
+        .load_checkpoint(store.checkpoint_hash(epoch)?)?;
+    Ok(serde_json::from_slice::<Peek>(&raw)?.recipe)
+}
+
+/// Refuses to resume or fork a legacy store: one whose [`OVERRIDES_SIDECAR`] lists spec or body
+/// overrides while its checkpoint at `epoch` carries a recipe without `spec_overrides` (written
+/// before recipes carried them). Rebuilding such a store's planet from its recipe would silently
+/// continue the preset planet instead. Every other store passes; the checkpoint is read only
+/// when the sidecar lists spec or body keys.
+pub fn check_resumable(
+    dir: &Path,
+    store: &RunStore,
+    epoch: u64,
+    action: &str,
+) -> DeepTimeResult<()> {
+    let keys = stored_physical_overrides(dir)?;
+    if keys.is_empty() || checkpoint_recipe(store, epoch)?.spec_overrides.is_some() {
+        return Ok(());
+    }
+    Err(physical_resume_error(dir, &keys, action))
+}
+
+/// Explicit refusal text for resuming or forking a legacy store (see [`check_resumable`]).
 pub fn physical_resume_error(store: &Path, keys: &[String], action: &str) -> DeepTimeError {
     DeepTimeError::invalid_config(format!(
-        "{} was built with spec/body overrides ({}); `{action}` rebuilds the planet from the \
-         checkpointed RunRecipe, which does not carry them, so it would silently continue a \
-         different planet. Continuing such a run needs RunRecipe to carry the overrides \
-         (deeptime-core).",
+        "{} was built with spec/body overrides ({}) before run recipes carried them: its \
+         checkpointed RunRecipe rebuilds the preset planet, so `{action}` would silently continue \
+         a different planet. Start the run again to get a store whose recipe carries its \
+         overrides (those resume and fork).",
         store.display(),
         keys.join(", ")
     ))
@@ -569,12 +600,15 @@ pub struct AppliedOverride {
     pub targets: Vec<String>,
 }
 
-/// A recipe with its overrides applied, and the custom tuple when spec or body values changed.
+/// A recipe with its overrides applied (spec and body values in `recipe.spec_overrides`) and
+/// the planet it builds.
 pub struct BuiltRun {
     pub recipe: RunRecipe,
-    /// `Some` when spec or body overrides were applied: start the engine with
-    /// `CoupledEngine::from_tuple`. `None`: the recipe alone rebuilds the planet.
-    pub tuple: Option<PresetTuple>,
+    /// `recipe.build()`: start the engine with `CoupledEngine::from_tuple` (or, equivalently,
+    /// `CoupledEngine::new(recipe)`).
+    pub tuple: PresetTuple,
+    /// Whether spec or body values were overridden.
+    pub physical: bool,
     pub applied: Vec<AppliedOverride>,
 }
 
@@ -624,339 +658,33 @@ pub fn apply_recipe_overrides(recipe: &mut RunRecipe, o: &SpecOverrides) -> Vec<
     out
 }
 
-fn follow(slot: &mut f64, old: f64, new: f64, target: &str, out: &mut Vec<String>) {
-    // Exact equality: the preset copied this slot from the spec value.
-    if *slot == old {
-        *slot = new;
-        out.push(target.to_string());
-    }
-}
-
-/// [`follow`] over every entry of the body schedule, noted once.
-fn follow_bodies(
-    bodies: &mut [PlanetBodyParams],
-    slot: impl Fn(&mut PlanetBodyParams) -> &mut f64,
-    old: f64,
-    new: f64,
-    target: &str,
-    out: &mut Vec<String>,
-) {
-    let mut hits = Vec::new();
-    for b in bodies.iter_mut() {
-        follow(slot(b), old, new, target, &mut hits);
-    }
-    if !hits.is_empty() {
-        out.push(target.to_string());
-    }
-}
-
-fn follow_formula(
-    slot: &mut f64,
-    old_derived: f64,
-    new_derived: f64,
-    target: &str,
-    out: &mut Vec<String>,
-) {
-    // Formula links tolerate the rounding of a hand-folded constant (Venus writes 0.965e6 for
-    // 0.965 * 9.2e6 / 9.2e6 * 1e6).
-    let tol = 1.0e-9 * old_derived.abs().max(f64::MIN_POSITIVE);
-    if (*slot - old_derived).abs() <= tol {
-        *slot = new_derived;
-        out.push(target.to_string());
-    }
-}
-
-/// Applies the spec and body overrides to a built preset tuple, following each into the
-/// derived slots the preset tied to it (see the module docs). Returns one record per key.
-pub fn apply_physical_overrides(
-    tuple: &mut PresetTuple,
-    o: &SpecOverrides,
-) -> DeepTimeResult<Vec<AppliedOverride>> {
-    let (spec, bodies, _materials, _fields, params) = tuple;
-    let old = spec.clone();
-    let shell_derived = ShellParams::from_spec(&old).is_ok_and(|s| s == params.shell);
-    let mut applied = Vec::new();
-    for (key, value) in entries(o)? {
-        let Some(def) = param(&key) else { continue };
-        if def.tier == Tier::Recipe {
-            continue;
-        }
-        let new = as_f64(&key, &value)?;
-        let mut t = Vec::new();
-        match key.as_str() {
-            "radius_m" => {
-                spec.radius_m = new;
-                t.push("spec.radius_m".into());
-                follow_bodies(
-                    bodies,
-                    |b| &mut b.radius_m,
-                    old.radius_m,
-                    new,
-                    "bodies[*].radius_m",
-                    &mut t,
-                );
-                follow(
-                    &mut params.column.planet_radius_m,
-                    old.radius_m,
-                    new,
-                    "column.planet_radius_m",
-                    &mut t,
-                );
-            }
-            "gravity_m_s2" => {
-                spec.gravity_m_s2 = new;
-                t.push("spec.gravity_m_s2".into());
-                follow_bodies(
-                    bodies,
-                    |b| &mut b.gravity_m_s2,
-                    old.gravity_m_s2,
-                    new,
-                    "bodies[*].gravity_m_s2",
-                    &mut t,
-                );
-                if !shell_derived {
-                    follow(
-                        &mut params.shell.gravity_m_s2,
-                        old.gravity_m_s2,
-                        new,
-                        "shell.gravity_m_s2",
-                        &mut t,
-                    );
-                }
-                follow(
-                    &mut params.column.gravity_m_s2,
-                    old.gravity_m_s2,
-                    new,
-                    "column.gravity_m_s2",
-                    &mut t,
-                );
-                follow(
-                    &mut params.hydrology.knickpoint_env.gravity_m_s2,
-                    old.gravity_m_s2,
-                    new,
-                    "hydrology.knickpoint_env.gravity_m_s2",
-                    &mut t,
-                );
-                follow(
-                    &mut params.finisher.glacier.gravity_m_s2,
-                    old.gravity_m_s2,
-                    new,
-                    "finisher.glacier.gravity_m_s2",
-                    &mut t,
-                );
-            }
-            "core_radius_frac" => {
-                spec.core_radius_frac = new;
-                t.push("spec.core_radius_frac".into());
-                follow(
-                    &mut params.column.core_radius_frac,
-                    old.core_radius_frac,
-                    new,
-                    "column.core_radius_frac",
-                    &mut t,
-                );
-            }
-            "inner_core_radius_frac" => {
-                spec.inner_core_radius_frac = new;
-                t.push("spec.inner_core_radius_frac".into());
-                follow(
-                    &mut params.column.inner_core_radius_frac,
-                    old.inner_core_radius_frac,
-                    new,
-                    "column.inner_core_radius_frac",
-                    &mut t,
-                );
-            }
-            "initial_mantle_temp_k" => {
-                spec.initial_mantle_temp_k = new;
-                t.push("spec.initial_mantle_temp_k".into());
-                follow(
-                    &mut params.column.mantle_potential_temp_k,
-                    old.initial_mantle_temp_k,
-                    new,
-                    "column.mantle_potential_temp_k",
-                    &mut t,
-                );
-            }
-            "radiogenic_heat_scale" => {
-                spec.radiogenic_heat_scale = new;
-                t.push("spec.radiogenic_heat_scale".into());
-                // `ColumnParams::silicate_from_spec`: 0.8e-6 W/m^3 per unit scale.
-                follow_formula(
-                    &mut params.column.felsic_heat_production_w_m3,
-                    0.8e-6 * old.radiogenic_heat_scale,
-                    0.8e-6 * new,
-                    "column.felsic_heat_production_w_m3",
-                    &mut t,
-                );
-            }
-            "yield_stress_pa" => {
-                spec.yield_stress_pa = new;
-                t.push("spec.yield_stress_pa".into());
-                follow(
-                    &mut params.sheet.yield_stress_pa,
-                    old.yield_stress_pa,
-                    new,
-                    "sheet.yield_stress_pa",
-                    &mut t,
-                );
-            }
-            "initial_felsic_fraction" => {
-                spec.initial_felsic_fraction = new;
-                t.push("spec.initial_felsic_fraction".into());
-            }
-            "mantle_density_kg_m3" => {
-                spec.mantle_density_kg_m3 = new;
-                t.push("spec.mantle_density_kg_m3".into());
-                if !shell_derived {
-                    follow(
-                        &mut params.shell.mantle_density_kg_m3,
-                        old.mantle_density_kg_m3,
-                        new,
-                        "shell.mantle_density_kg_m3",
-                        &mut t,
-                    );
-                }
-                follow(
-                    &mut params.column.mantle_density_kg_m3,
-                    old.mantle_density_kg_m3,
-                    new,
-                    "column.mantle_density_kg_m3",
-                    &mut t,
-                );
-                follow(
-                    &mut params.hydrology.densities.mantle_kg_m3,
-                    old.mantle_density_kg_m3,
-                    new,
-                    "hydrology.densities.mantle_kg_m3",
-                    &mut t,
-                );
-            }
-            "felsic_density_kg_m3" => {
-                spec.felsic_density_kg_m3 = new;
-                t.push("spec.felsic_density_kg_m3".into());
-                follow(
-                    &mut params.column.felsic_density_kg_m3,
-                    old.felsic_density_kg_m3,
-                    new,
-                    "column.felsic_density_kg_m3",
-                    &mut t,
-                );
-            }
-            "mafic_density_kg_m3" => {
-                spec.mafic_density_kg_m3 = new;
-                t.push("spec.mafic_density_kg_m3".into());
-                follow(
-                    &mut params.column.mafic_density_kg_m3,
-                    old.mafic_density_kg_m3,
-                    new,
-                    "column.mafic_density_kg_m3",
-                    &mut t,
-                );
-            }
-            "ocean_water_mass_kg" => {
-                spec.ocean_water_mass_kg = new;
-                t.push("spec.ocean_water_mass_kg".into());
-                follow_bodies(
-                    bodies,
-                    |b| &mut b.volatile_water_mass_kg,
-                    old.ocean_water_mass_kg,
-                    new,
-                    "bodies[*].volatile_water_mass_kg",
-                    &mut t,
-                );
-                follow(
-                    &mut params.hydrology.surface_water_kg,
-                    old.ocean_water_mass_kg,
-                    new,
-                    "hydrology.surface_water_kg",
-                    &mut t,
-                );
-            }
-            "initial_co2_pa" => {
-                spec.initial_co2_pa = new;
-                t.push("spec.initial_co2_pa".into());
-                let sp = params.climate.surface_pressure_pa;
-                if sp > 0.0 {
-                    follow_formula(
-                        &mut params.climate.co2_ppm,
-                        old.initial_co2_pa / sp * 1.0e6,
-                        new / sp * 1.0e6,
-                        "climate.co2_ppm",
-                        &mut t,
-                    );
-                }
-            }
-            "initial_o2_pa" => {
-                spec.initial_o2_pa = new;
-                t.push("spec.initial_o2_pa".into());
-                follow(
-                    &mut params.minerals.oxygen_pa,
-                    old.initial_o2_pa,
-                    new,
-                    "minerals.oxygen_pa",
-                    &mut t,
-                );
-            }
-            "rotation_period_s" => {
-                bodies.iter_mut().for_each(|b| b.rotation_period_s = new);
-                t.push("bodies[*].rotation_period_s".into());
-            }
-            "orbital_period_s" => {
-                bodies.iter_mut().for_each(|b| b.orbital_period_s = new);
-                t.push("bodies[*].orbital_period_s".into());
-            }
-            "obliquity_rad" => {
-                bodies.iter_mut().for_each(|b| b.obliquity_rad = new);
-                t.push("bodies[*].obliquity_rad".into());
-            }
-            "eccentricity" => {
-                bodies.iter_mut().for_each(|b| b.eccentricity = new);
-                t.push("bodies[*].eccentricity".into());
-            }
-            "lunar_tidal_heat_w" => {
-                bodies.iter_mut().for_each(|b| b.lunar_tidal_heat_w = new);
-                t.push("bodies[*].lunar_tidal_heat_w".into());
-            }
-            other => {
-                return Err(DeepTimeError::invalid_config(format!(
-                    "spec override '{other}' has no application rule"
-                )));
-            }
-        }
-        applied.push(AppliedOverride {
-            key,
-            value,
-            targets: t,
-        });
-    }
-    if shell_derived {
-        let rebuilt = ShellParams::from_spec(spec)?;
-        if rebuilt != params.shell {
-            params.shell = rebuilt;
-            for a in applied.iter_mut().filter(|a| {
-                matches!(
-                    a.key.as_str(),
-                    "gravity_m_s2" | "mantle_density_kg_m3" | "ocean_water_mass_kg"
-                )
-            }) {
-                a.targets.push("shell (ShellParams::from_spec)".into());
-            }
+/// The spec and body values of `o` (keys of `deeptime_core::v3::SPEC_OVERRIDE_KEYS`), the
+/// form `RunRecipe::spec_overrides` carries.
+pub fn physical_map(o: &SpecOverrides) -> DeepTimeResult<BTreeMap<String, f64>> {
+    let mut out = BTreeMap::new();
+    for (key, v) in entries(o)? {
+        if param(&key).is_some_and(|d| d.tier != Tier::Recipe) {
+            let x = as_f64(&key, &v)?;
+            out.insert(key, x);
         }
     }
-    spec.validate()?;
-    params.validate()?;
-    Ok(applied)
+    Ok(out)
 }
 
-/// Applies `o` to `recipe`: recipe-tier keys always, spec and body keys onto the built tuple.
-/// `co2_ppm` on a preset without an active carbon cycle is refused, because the engine would
-/// ignore it at epoch 0.
+/// Applies `o` to `recipe`: recipe-tier keys to their recipe fields, spec and body keys into
+/// `recipe.spec_overrides` (replacing any carried there), then builds the planet the recipe now
+/// describes; `RunRecipe::build` applies the spec and body values in `deeptime-core`, following
+/// each into its derived slots. `co2_ppm` on a preset without an active carbon cycle is refused,
+/// because the engine would ignore it at epoch 0.
 pub fn build_run(mut recipe: RunRecipe, o: &SpecOverrides) -> DeepTimeResult<BuiltRun> {
     validate_overrides(o)?;
     let mut applied = apply_recipe_overrides(&mut recipe, o);
-    recipe.validate()?;
-    let mut tuple = recipe.build()?;
+    let physical = physical_map(o)?;
+    let has_physical = !physical.is_empty();
+    if has_physical {
+        recipe.spec_overrides = Some(physical);
+    }
+    let (tuple, report) = recipe.build_with_report()?;
     if o.co2_ppm.is_some() && tuple.4.carbon.is_none() {
         return Err(DeepTimeError::invalid_config(format!(
             "co2_ppm needs a preset with an active carbon cycle; {} has none (set \
@@ -964,17 +692,15 @@ pub fn build_run(mut recipe: RunRecipe, o: &SpecOverrides) -> DeepTimeResult<Bui
             recipe.preset.name()
         )));
     }
-    if !has_physical(o)? {
-        return Ok(BuiltRun {
-            recipe,
-            tuple: None,
-            applied,
-        });
-    }
-    applied.extend(apply_physical_overrides(&mut tuple, o)?);
+    applied.extend(report.into_iter().map(|a| AppliedOverride {
+        key: a.key,
+        value: json!(a.value),
+        targets: a.targets,
+    }));
     Ok(BuiltRun {
         recipe,
-        tuple: Some(tuple),
+        tuple,
+        physical: has_physical,
         applied,
     })
 }
@@ -1084,47 +810,59 @@ pub const BENCH_MEMORY_POINTS: [(f64, f64); 4] = [
     (393_216.0, 716.5e6),
 ];
 /// Measured peak RSS (`VmHWM` from `progress.json`) of coupled `deeptime-cli v3 run --preset
-/// earthlike` runs on XiaServer (2026-12-01 PT, release, 4 threads, this branch), split as
-/// `base + per_epoch * epochs` from runs of 5 epochs (10 Myr) and 13 epochs (50 Myr) at each N:
+/// earthlike --seed 2026 --threads 4` runs of this code (master `55001f18b`, Wave 1A climate
+/// solver plus the Wave 1B exports) on XiaServer, 2026-12-01 PT, release build, split as
+/// `base + per_epoch * epochs` from a 5-epoch run (10 Myr: 2 deep-time epochs and 3 finisher
+/// steps) and a 13-epoch run (50 Myr: 10 and 3) at each N:
 ///
-/// | N | 5 epochs | 13 epochs |
-/// |---|---:|---:|
-/// | 8 | 19.71 MB | 24.98 MB |
-/// | 16 | 56.55 MB | 108.67 MB |
-/// | 32 | 165.04 MB | 184.44 MB |
+/// | N | cells | 5 epochs | 13 epochs | base | per epoch |
+/// |---|---:|---:|---:|---:|---:|
+/// | 8 | 384 | 23.45 MB | 42.81 MB | 11.34 MB | 2.42 MB |
+/// | 16 | 1,536 | 51.27 MB | 94.95 MB | 23.98 MB | 5.46 MB |
+/// | 32 | 6,144 | 162.84 MB | 274.69 MB | 92.94 MB | 13.98 MB |
+/// | 64 | 24,576 | 463.96 MB | 797.78 MB | 255.32 MB | 41.73 MB |
 ///
-/// A coupled run holds far more than the bench (the carried state, catalogs, read models and
-/// the per-epoch ledgers), so the bench table understates it by an order of magnitude. N >= 64
-/// is extrapolated with the N = 16 to 32 slopes and is likely high (an N = 64 run reached
-/// 303 MB building epoch 0 but did not commit epoch 1 within 25 minutes on the loaded host, so
-/// it is not a calibration point).
-pub const RUN_MEMORY_BASE_POINTS: [(f64, f64); 3] = [
-    (384.0, 16_424_448.0),
-    (1_536.0, 23_973_376.0),
-    (6_144.0, 152_920_064.0),
+/// N = 64 is now measured, so N = 64 runs interpolate exactly and N = 128 extrapolates with the
+/// N = 32 to 64 log-log slopes (base x2.75, per epoch x2.98 per 4x cells). This replaces the
+/// earlier W1D table (N = 8 to 32 only, before the Wave 1B exports), whose 13-epoch peaks ranged
+/// from 42 percent below (N = 8) to 14 percent above (N = 16) this code's. For reference, Wave
+/// 1A's 100 Myr N = 64 run (23 epochs, before the Wave 1B exports) peaked at 598,524 KiB
+/// (612.9 MB; GNU `time` max RSS).
+pub const RUN_MEMORY_BASE_POINTS: [(f64, f64); 4] = [
+    (384.0, 11_344_384.0),
+    (1_536.0, 23_976_448.0),
+    (6_144.0, 92_941_312.0),
+    (24_576.0, 255_318_016.0),
 ];
 /// Per-epoch growth of the measured coupled-run peak (see [`RUN_MEMORY_BASE_POINTS`]).
-pub const RUN_MEMORY_PER_EPOCH_POINTS: [(f64, f64); 3] = [
-    (384.0, 657_920.0),
-    (1_536.0, 6_515_200.0),
-    (6_144.0, 2_424_832.0),
+pub const RUN_MEMORY_PER_EPOCH_POINTS: [(f64, f64); 4] = [
+    (384.0, 2_420_224.0),
+    (1_536.0, 5_459_456.0),
+    (6_144.0, 13_980_672.0),
+    (24_576.0, 41_728_000.0),
 ];
-/// Seconds per coupled `v3 run` epoch by cell count, measured on local release builds
-/// (N = 8, 16, 32, 64; the same table the New Run dialog has shown since it shipped).
+/// Seconds per coupled `v3 run` epoch by cell count. N = 8, 16 and 32: local release builds at
+/// default threads (the table the New Run dialog has shown since it shipped; XiaServer measured
+/// 10.4 s per counted epoch for the 13-epoch N = 32 calibration run above, under load). N = 64:
+/// Wave 1A's 100 Myr run (`--threads 4`, loaded XiaServer, 2026-12-01 PT), 68 s per deep-time
+/// epoch, of which the Newton-Krylov moisture solve takes 2.9 s; its 3 finisher steps took 11
+/// to 18 s each, so a run with few deep-time epochs finishes sooner than the estimate. N = 128
+/// extrapolates with the N = 32 to 64 slope.
 pub const EPOCH_SECONDS_POINTS: [(f64, f64); 4] = [
     (384.0, 0.5),
     (1_536.0, 2.4),
     (6_144.0, 10.5),
-    (24_576.0, 55.0),
+    (24_576.0, 68.0),
 ];
 /// Where the calibration came from, echoed in every estimate.
 pub const CALIBRATION_NOTE: &str = "memory: base + per-epoch growth of the measured peak RSS \
-     of coupled earthlike v3 runs on XiaServer (N=8, 16, 32 at 5 and 13 epochs), log-log in cell \
-     count, extrapolated with the end slopes beyond N=32; bench_rss_bytes is the v3 bench peak \
-     from docs/BENCHMARKS.md Baseline 2 (kernel only, not a coupled run). time: measured release \
-     seconds per coupled epoch at N=8..64 (default threads), log-log, the epoch-0 build counted \
-     as one epoch. Thread count is not modeled. A running job reports its measured peak RSS in \
-     progress.json.";
+     of coupled earthlike v3 runs on XiaServer (N=8, 16, 32, 64 at 5 and 13 epochs, 4 threads, \
+     2026-12-01), log-log in cell count, extrapolated with the N=32 to 64 slopes beyond N=64; \
+     bench_rss_bytes is the v3 bench peak from docs/BENCHMARKS.md Baseline 2 (kernel only, not a \
+     coupled run). time: measured release seconds per coupled epoch at N=8..32 (local, default \
+     threads) and N=64 (68 s per deep-time epoch, Wave 1A 100 Myr run, 4 threads on a loaded \
+     XiaServer), log-log, the epoch-0 build counted as one epoch. Thread count is not modeled. \
+     A running job reports its measured peak RSS in progress.json.";
 
 /// Log-log piecewise-linear interpolation through `points` (ascending x), extrapolated with
 /// the first or last segment's slope.
@@ -1440,10 +1178,14 @@ mod tests {
 
     fn built(preset: PresetKind, v: Value) -> (PresetTuple, Vec<AppliedOverride>) {
         let run = build_run(RunRecipe::new(preset, 1, 8, 10.0), &overrides(v)).unwrap();
-        (
-            run.tuple.expect("physical overrides build a tuple"),
-            run.applied,
-        )
+        assert!(run.physical);
+        // The recipe carries the values, so its own build is the same planet.
+        let again = run.recipe.build().unwrap();
+        assert_eq!((&again.0, &again.1), (&run.tuple.0, &run.tuple.1));
+        assert_eq!(again.4.shell, run.tuple.4.shell);
+        assert_eq!(again.4.column, run.tuple.4.column);
+        assert_eq!(again.4.recipe, run.recipe);
+        (run.tuple, run.applied)
     }
 
     fn targets(applied: &[AppliedOverride], key: &str) -> Vec<String> {
@@ -1548,7 +1290,7 @@ mod tests {
         );
         assert_eq!(t.4.finisher.glacier.gravity_m_s2, 1.5);
 
-        // Recipe-only overrides keep the recipe path (resumable).
+        // Recipe-only overrides change recipe fields only.
         let run = build_run(
             RunRecipe::new(PresetKind::Earthlike, 1, 8, 10.0),
             &overrides(
@@ -1556,7 +1298,8 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(run.tuple.is_none());
+        assert!(!run.physical);
+        assert_eq!(run.recipe.spec_overrides, None);
         assert_eq!(run.recipe.solar_constant_scale, 0.9);
         assert_eq!(run.recipe.co2_override_ppm, Some(350.0));
         assert!(!run.recipe.eras.contains(&SimEra::LiveDynamics));
@@ -1602,11 +1345,12 @@ mod tests {
         assert!(n16 > 3.0e6 && n16 < 17.6e6, "{n16}");
         let n512 = loglog(&BENCH_MEMORY_POINTS, 1_572_864.0);
         assert!(n512 > 716.5e6, "{n512}");
-        // The coupled-run model reproduces its measurements.
+        // The coupled-run model reproduces its measurements, N = 64 included.
         for (n, cells, five, thirteen) in [
-            (8, 384.0, 19_714_048.0, 24_977_408.0),
-            (16, 1_536.0, 56_549_376.0, 108_670_976.0),
-            (32, 6_144.0, 165_044_224.0, 184_442_880.0),
+            (8, 384.0, 23_445_504.0, 42_807_296.0),
+            (16, 1_536.0, 51_273_728.0, 94_949_376.0),
+            (32, 6_144.0, 162_844_672.0, 274_690_048.0),
+            (64, 24_576.0, 463_958_016.0, 797_782_016.0),
         ] {
             let at = |e: f64| {
                 loglog(&RUN_MEMORY_BASE_POINTS, cells)
@@ -1616,5 +1360,13 @@ mod tests {
             assert!((at(13.0) - thirteen).abs() / thirteen < 1e-9, "N={n}");
         }
         assert!((loglog(&EPOCH_SECONDS_POINTS, 384.0) - 0.5).abs() < 1e-12);
+        assert!((loglog(&EPOCH_SECONDS_POINTS, 24_576.0) - 68.0).abs() < 1e-9);
+        // N = 128 follows the grounded N = 32 to 64 slopes: per 4x cells, time x(68 / 10.5),
+        // base x(255.3 / 92.9) and per-epoch growth x(41.7 / 14.0).
+        let n128 = 98_304.0;
+        let ratio = |p: &[(f64, f64)]| loglog(p, n128) / loglog(p, 24_576.0);
+        assert!((ratio(&EPOCH_SECONDS_POINTS) - 68.0 / 10.5).abs() < 1e-9);
+        assert!((ratio(&RUN_MEMORY_BASE_POINTS) - 255_318_016.0 / 92_941_312.0).abs() < 1e-9);
+        assert!((ratio(&RUN_MEMORY_PER_EPOCH_POINTS) - 41_728_000.0 / 13_980_672.0).abs() < 1e-9);
     }
 }

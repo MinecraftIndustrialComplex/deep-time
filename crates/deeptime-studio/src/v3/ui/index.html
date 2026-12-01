@@ -32,11 +32,13 @@
       <button data-mode="globe" class="on">Globe</button>
       <button data-mode="net">Cube net 4s x 3s</button>
       <button data-mode="equirect">Equirect</button>
+      <button data-mode="worldmap" title="zoomable surface tiles evaluated block by block: amplified relief, rivers, lakes, landforms, rock (key W)">World Map</button>
     </div>
     <div class="seg toggles" role="group" aria-label="render options">
       <label class="tgl" title="bicubic between cell centres for continuous and true-color planes, with true color split along the smooth z = 0 shoreline; categorical and mask planes always show exact cells"><input id="opt-smooth" type="checkbox" checked> Smooth</label>
       <label class="tgl" title="terrain and bathymetry hillshade from surface.elevation_m (sun NW, 45 deg) plus the globe's atmospheric limb, tinted per world"><input id="opt-relief" type="checkbox" checked> Relief</label>
       <label class="tgl" title="plate boundaries from tectonics.boundary_class drawn over any layer: ridges, rifts, trenches, transforms and collision orogens; glow grows with tectonics.speed_m_s"><input id="opt-plates" type="checkbox"> Plates</label>
+      <label class="tgl" title="routed river network from hydrology.downstream_cell, width by log hydrology.discharge_m3_s, with lakes, frozen lakes and salt flats (key H)"><input id="opt-rivers" type="checkbox"> Rivers</label>
       <label class="tgl" title="positioned causal events up to this epoch, coloured by kind; this epoch's events glow and older ones fade (key M)"><input id="opt-events" type="checkbox"> Events</label>
       <label class="tgl" title="mineral deposits, landforms and wonders from the anchored records, one symbol per kind; hover for a card, click for Why here (key D)"><input id="opt-sites" type="checkbox"> Sites</label>
     </div>
@@ -113,6 +115,7 @@
           <div id="layer-note" class="note" hidden></div>
         </div>
         <canvas id="map" class="map"></canvas>
+        <div id="worldmap" class="worldmap" hidden></div>
         <div id="map-tip" class="map-tip mono" hidden></div>
         <div id="sites-legend" class="sites-legend" hidden></div>
         <div class="hud bottom">
@@ -130,7 +133,17 @@
             <span class="pl-item"><i class="sw sw-trench"></i>Trench</span>
             <span class="pl-item"><i class="sw sw-transform"></i>Transform</span>
             <span class="pl-item"><i class="sw sw-collision"></i>Collision orogen</span>
+            <label class="pl-item chk" title="plate motion arrows from tectonics.velocity_east_m_s and velocity_north_m_s, length by speed (key V)"><input id="opt-motion" type="checkbox" checked> motion</label>
+            <span id="motion-note" class="dim mono"></span>
             <span id="plates-note" class="dim mono"></span>
+          </div>
+          <div id="rivers-legend" class="legend rivers-legend" hidden>
+            <span class="pl-title">Rivers</span>
+            <span class="pl-item"><i class="sw sw-river"></i>Channel</span>
+            <span class="pl-item"><i class="sw sw-lake"></i>Lake</span>
+            <span class="pl-item"><i class="sw sw-frozen"></i>Frozen lake</span>
+            <span class="pl-item"><i class="sw sw-salt"></i>Salt flat</span>
+            <span id="rivers-note" class="dim mono"></span>
           </div>
           <div id="cursor" class="readout mono">move over the map</div>
         </div>
@@ -174,6 +187,7 @@
         <button data-tab="slicer">3D Slicer</button>
         <button data-tab="section">Section</button>
         <button data-tab="events">Events <span id="event-count"></span></button>
+        <button data-tab="census" title="per-type deposit census: formed, alive, eroded, buried, subducted, consumed">Census</button>
         <button data-tab="diff">A/B Diff</button>
         <button data-tab="run">Run</button>
         <button data-tab="failures">Failures <span id="failure-count"></span></button>
@@ -182,6 +196,7 @@
       <div id="tab-slicer" class="tab"></div>
       <div id="tab-section" class="tab"></div>
       <div id="tab-events" class="tab"></div>
+      <div id="tab-census" class="tab"></div>
       <div id="tab-diff" class="tab"></div>
       <div id="tab-run" class="tab"></div>
       <div id="tab-failures" class="tab"></div>

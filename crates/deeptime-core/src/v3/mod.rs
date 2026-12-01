@@ -22,6 +22,7 @@ pub mod export;
 pub mod features;
 pub mod geo;
 pub mod metamorphic;
+pub mod overrides;
 pub mod presets;
 pub mod scorecard;
 pub mod state;
@@ -34,6 +35,7 @@ pub use engine::{
     CoupledEngine, CoupledRunReport, FinisherSummary, ForkOverrides, LiveHandoffReport,
     MilestoneRecord, StepOutcome, run_recipe,
 };
+pub use overrides::{AppliedSpecOverride, SPEC_OVERRIDE_KEYS, apply_spec_overrides};
 pub use presets::{
     PresetKind, PresetTuple, RunRecipe, aether_fantasy, earthlike, europa_ice, marslike, venuslike,
 };

@@ -390,3 +390,47 @@ canvas.section { width: 100%; height: 300px; border: 1px solid var(--line-2); di
 .modal.help { width: min(520px, 94vw); }
 .modal.help table.kv th { font-family: var(--mono); color: var(--accent); }
 .tabs button { padding: 8px 2px; font-size: 12px; }
+
+/* ---------------------------------------------------------------- Wave 2A: rivers, motion, cards, census */
+.rivers-legend { gap: 10px; }
+.rivers-legend .pl-title { font-weight: 600; color: var(--text); }
+.sw-river { background: linear-gradient(90deg, #3484d6, #96e2ff); box-shadow: 0 0 3px #3484d6; }
+.sw-lake, .sw-frozen, .sw-salt { width: 11px; height: 11px; border-radius: 3px; }
+.sw-lake { background: #3a8cd6; border: 1px solid #0a2850; }
+.sw-frozen { background: #d6ecfa; border: 1px solid #0a2850; }
+.sw-salt { background: #f4efe2; border: 1px solid #968264; }
+.plates-legend .chk { cursor: pointer; }
+.scores { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 6px; }
+.score-row { display: grid; grid-template-columns: 96px 1fr 40px; align-items: center; gap: 6px; font-size: 12px; }
+.score-name { color: var(--dim); }
+.score-bar { position: relative; height: 8px; background: rgba(255, 255, 255, 0.07); border-radius: 4px; overflow: hidden; }
+.score-fill { position: absolute; left: 0; top: 0; bottom: 0; background: #5aa9e6; border-radius: 4px; }
+.score-row.fav .score-fill { background: #ffd23f; }
+.score-row.fav .score-name { color: var(--text); font-weight: 600; }
+.score-row.limiting .score-fill { background: #ff6b5a; }
+.score-row.limiting .score-name { color: #ff8f80; }
+.score-val { text-align: right; }
+.census-wrap { overflow-x: auto; margin: 6px 0; }
+table.census td.num, table.census th { text-align: right; white-space: nowrap; }
+table.census td:first-child, table.census th:first-child { text-align: left; }
+table.census tr.total td { border-top: 1px solid var(--line-2); font-weight: 600; }
+table.census .linkbtn { display: inline-flex; align-items: center; gap: 4px; }
+.mat-legend .mat.zone { color: var(--text); }
+
+/* World Map: the zoomable surface tile pyramid replaces the cell map and its HUD. */
+.view.worldmap-on > :not(#worldmap) { display: none !important; }
+.worldmap { position: absolute; inset: 0; background: #0c0f14; }
+.worldmap[hidden] { display: none; }
+.wm-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.wm-canvas:active { cursor: grabbing; }
+.wm-bar {
+  position: absolute; top: 10px; left: 12px; right: 12px; display: flex; align-items: center; gap: 8px;
+  flex-wrap: wrap; pointer-events: none;
+}
+.wm-bar > * { pointer-events: auto; }
+.wm-bar b, .wm-readout, .wm-status {
+  background: rgba(10, 13, 18, 0.82); border: 1px solid var(--line); padding: 3px 8px; border-radius: 4px;
+}
+.wm-status:empty { display: none; }
+.rivers-legend { flex-wrap: wrap; }
+.rivers-legend .pl-item { white-space: nowrap; }

@@ -13,13 +13,14 @@
 //! `deeptime-cli v3 run ... --store <runs_root>/<run_id>` as an isolated child process (D-10).
 //! Child logs go to `--log-dir` (default: a per-process directory under the system temp dir), so
 //! `runs_root` only ever holds run stores. `--read-only` serves the strictly `GET`-only API.
+//! `--tile-cache-mb` sets the byte budget of the rendered surface tile cache (default 64).
 
 use super::args::Args;
 use super::{CliError, CliResult, Output, to_json};
 use deeptime_studio::v3::server::DEFAULT_PORT;
 use deeptime_studio::v3::{
-    ChildRunLauncher, ChildRunLauncherConfig, StudioServerConfig, StudioStoreConfig,
-    StudioStoreService, StudioV3Server,
+    ChildRunLauncher, ChildRunLauncherConfig, DEFAULT_TILE_CACHE_BYTES, StudioServerConfig,
+    StudioStoreConfig, StudioStoreService, StudioV3Server,
 };
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -40,6 +41,7 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
             "--bind",
             "--port",
             "--max-cache-mb",
+            "--tile-cache-mb",
             "--log-dir",
         ],
         &["--allow-non-loopback", "--once-check", "--read-only"],
@@ -62,6 +64,15 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
     let max_cache_bytes = max_cache_mb
         .checked_mul(BYTES_PER_MIB)
         .ok_or_else(|| CliError::new("--max-cache-mb overflows u64 byte count"))?;
+    let tile_cache_mb: u64 = a
+        .parse_opt("--tile-cache-mb")?
+        .unwrap_or(DEFAULT_TILE_CACHE_BYTES / BYTES_PER_MIB);
+    if tile_cache_mb == 0 {
+        return Err(CliError::new("--tile-cache-mb must be > 0"));
+    }
+    let tile_cache_bytes = tile_cache_mb
+        .checked_mul(BYTES_PER_MIB)
+        .ok_or_else(|| CliError::new("--tile-cache-mb overflows u64 byte count"))?;
     let allow_non_loopback = a.flag("--allow-non-loopback");
     let once_check = a.flag("--once-check");
     let read_only = a.flag("--read-only");
@@ -83,10 +94,9 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
         )));
     }
 
-    let service = Arc::new(StudioStoreService::new(StudioStoreConfig::new(
-        &runs_root,
-        max_cache_bytes,
-    ))?);
+    let service = Arc::new(StudioStoreService::new(
+        StudioStoreConfig::new(&runs_root, max_cache_bytes).with_tile_cache_bytes(tile_cache_bytes),
+    )?);
     let discovery = service.discover()?;
 
     let config = StudioServerConfig {
@@ -136,6 +146,7 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
         "bind": local_addr.to_string(),
         "allow_non_loopback": allow_non_loopback,
         "max_cache_mb": max_cache_mb,
+        "tile_cache_mb": tile_cache_mb,
         "runs_root": runs_root.display().to_string(),
         "runs": runs_json,
         "rejected": rejected_json,

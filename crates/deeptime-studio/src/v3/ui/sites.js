@@ -8,7 +8,7 @@
 // Data: GET /api/v3/runs/{run}/epochs/{epoch}/anchored (AnchoredResponse). Positions are the
 // records' own advected unit vectors at the snapshot time, so pins drift with their plates.
 
-import { el, kvTable, setChildren } from "./dom.js";
+import { dataTable, el, kvTable, setChildren } from "./dom.js";
 import { fmt } from "./colormaps.js";
 import { causeChain, chainList, dirOf, latLonText, myr, prettyKind } from "./events.js";
 
@@ -30,6 +30,10 @@ export const SYMBOLS = {
   "mineral:paleo_placer": { label: "Paleo-placer gold", shape: "star", colour: "#f2c14e", group: "Minerals" },
   "mineral:impact_ni_cu": { label: "Impact Ni-Cu", shape: "pentagon", colour: "#7a9a3a", group: "Minerals" },
   "mineral:geothermal_travertine": { label: "Geothermal travertine", shape: "octagon", colour: "#e9dcb8", group: "Minerals" },
+  "mineral:supergene_cu_blanket": { label: "Supergene Cu blanket", shape: "tri", colour: "#2f9e8f", group: "Minerals" },
+  "mineral:impact_diamond": { label: "Impact diamond", shape: "diamond", colour: "#bfe8ff", group: "Minerals" },
+  "mineral:impact_hydrothermal_cu_zn_au": { label: "Impact hydrothermal Cu-Zn-Au", shape: "pentagon", colour: "#d98f5a", group: "Minerals" },
+  "mineral:impact_basin_u": { label: "Impact basin uranium", shape: "hexagon", colour: "#b6e34b", group: "Minerals" },
   ore_deposit: { label: "Ore deposit", shape: "diamond", colour: "#ffd23f", group: "Minerals" },
   volcano: { label: "Volcano", shape: "tri", colour: "#ff3b1f", group: "Landforms" },
   impact_crater: { label: "Impact crater", shape: "ring", colour: "#7df9ff", group: "Landforms" },
@@ -356,14 +360,130 @@ export function offsetDir(p, ang, bearing) {
   return [0, 1, 2].map((k) => Math.cos(ang) * p[k] + Math.sin(ang) * t[k]);
 }
 
-/** One-line hover text of a record (v1's hover card: family, size, footprint, age). */
+/** One-line hover text of a record (v1's hover card: family, commodity, size, footprint, age). */
 export function hoverText(r, simTimeS) {
   const s = symbolOf(symbolKey(r));
   const t = tonnes(r);
   const age = Number.isFinite(simTimeS) ? `formed ${((simTimeS - r.birth_time_s) / 3.15576e13).toFixed(1)} Myr ago` : "";
-  const parts = [s.label, r.status === "alive" ? "" : r.status, t !== null ? tonnageText(t) : "",
+  const primary = primaryProduct(r);
+  const commodity = primary ? `${commodityName(primary.commodity)} ${gradeText(primary)}`
+    : r.payload && typeof r.payload.primary_commodity === "string" ? commodityName(r.payload.primary_commodity) : "";
+  const parts = [s.label, r.status === "alive" ? "" : r.status, commodity, t !== null ? tonnageText(t) : "",
     `footprint ${fmt(r.footprint_radius_m / 1000)} km`, age];
   return parts.filter(Boolean).join("  |  ");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rich mineral deposit cards (Wave 1B payloads): commodity, grade, products, scorecard, body
+// ---------------------------------------------------------------------------------------------
+
+/** Mineral-system scorecard terms in the order the formation event records them. */
+export const SCORE_TERMS = ["source", "driver", "pathway", "trap", "host", "clock"];
+
+/** Commodity display name: "c:copper" becomes "copper", "c:crude_oil" "crude oil". */
+export function commodityName(key) {
+  const k = String(key || "");
+  const i = k.indexOf(":");
+  return (i >= 0 ? k.slice(i + 1) : k).replace(/_/g, " ");
+}
+
+/** Number with a few significant digits and no trailing noise. */
+function sig(v, digits = 3) {
+  if (!Number.isFinite(v)) return "-";
+  if (v === 0) return "0";
+  const a = Math.abs(v);
+  if (a >= 1e4 || a < 1e-3) return v.toExponential(2);
+  return String(Number(v.toPrecision(digits)));
+}
+
+/**
+ * Grade of a product in its published unit (USGS percent or g/t), or for bulk commodities the
+ * ore itself; `grade` (the mass fraction) when no reported unit is given.
+ */
+export function gradeText(p) {
+  if (!p) return "-";
+  const unit = p.grade_reported_unit;
+  const v = Number(p.grade_reported);
+  if (unit === "percent" && Number.isFinite(v)) return `${sig(v)} %`;
+  if (unit === "g/t" && Number.isFinite(v)) return `${sig(v)} g/t`;
+  if (unit === "mass_fraction" && Number(p.grade) >= 1) return "bulk (the ore is the commodity)";
+  const g = Number(p.grade);
+  return Number.isFinite(g) ? `${sig(100 * g)} % by mass` : "-";
+}
+
+/** The primary product of a mineral record's payload, or null. */
+export function primaryProduct(r) {
+  const p = r && r.payload;
+  const list = p && Array.isArray(p.products) ? p.products : [];
+  return list.find((x) => x && x.role === "primary") ||
+    list.find((x) => x && x.commodity === p.primary_commodity) || null;
+}
+
+/** Score bars of a scorecard: favourability, then each term, the limiting term flagged. */
+export function scoreBars(scores) {
+  const row = (name, v, cls) => {
+    const fill = el("span", { class: `score-fill ${cls}` });
+    fill.style.width = `${Math.max(0, Math.min(1, Number(v) || 0)) * 100}%`;
+    return el("div", { class: `score-row ${cls}` },
+      el("span", { class: "score-name" }, name),
+      el("span", { class: "score-bar" }, fill),
+      el("span", { class: "score-val mono" }, Number.isFinite(Number(v)) ? Number(v).toFixed(2) : "-"));
+  };
+  return el("div", { class: "scores" },
+    row("favourability", scores.favourability, "fav"),
+    SCORE_TERMS.map((t) => row(t, scores[t], t === scores.limiting ? "limiting" : "")),
+    scores.limiting ? el("div", { class: "dim" }, "Limiting factor: ", el("b", {}, scores.limiting),
+      " (the smallest term; favourability is their product)") : null);
+}
+
+/** Card sections of a Wave 1B mineral body payload (empty for lens-only payloads). */
+export function mineralSections(r) {
+  const p = r.payload;
+  if (!p || typeof p !== "object" || r.kind !== "mineral_body") return [];
+  const out = [];
+  const primary = primaryProduct(r);
+  if (typeof p.primary_commodity === "string") {
+    const rows = [
+      ["primary commodity", commodityName(p.primary_commodity)],
+      ["grade", primary ? gradeText(primary) : Number.isFinite(p.grade) ? `${sig(100 * p.grade)} % by mass` : "-"],
+    ];
+    if (primary && primary.grade_basis) rows.push(["grade basis", primary.grade_basis]);
+    if (Number.isFinite(p.ore_tonnage_t)) rows.push(["ore tonnage", tonnageText(p.ore_tonnage_t)]);
+    if (primary && Number.isFinite(primary.tonnage_t)) rows.push(["contained " + commodityName(primary.commodity), tonnageText(primary.tonnage_t)]);
+    if (Number.isFinite(p.remaining_tonnage_kg)) rows.push(["remaining (in place)", tonnageText(p.remaining_tonnage_kg / 1000)]);
+    if (typeof p.deposit_type === "string") rows.push(["deposit type", p.deposit_type]);
+    if (Number.isFinite(p.top_depth_m) && Number.isFinite(p.bottom_depth_m)) {
+      rows.push(["depth", p.top_depth_m <= 0 ? `crops out, base ${fmt(p.bottom_depth_m, "m")}` : `${fmt(p.top_depth_m, "m")} to ${fmt(p.bottom_depth_m, "m")} below the surface`]);
+    }
+    out.push(el("h4", {}, "Commodity and grade"), kvTable(rows));
+  }
+  if (Array.isArray(p.products) && p.products.length) {
+    out.push(el("h4", {}, `Products (${p.products.length})`),
+      dataTable(["commodity", "grade", "contained", "role"],
+        p.products.map((x) => [commodityName(x.commodity), gradeText(x), Number.isFinite(x.tonnage_t) ? tonnageText(x.tonnage_t) : "-", x.role || ""])));
+  }
+  if (p.scores && typeof p.scores === "object") out.push(el("h4", {}, "Mineral system scorecard"), scoreBars(p.scores));
+  const b = p.body;
+  if (b && typeof b === "object") {
+    const dims = [b.rx_m, b.ry_m, b.rz_m].every(Number.isFinite)
+      ? `${fmt(2 * b.rx_m, "m")} along strike x ${fmt(2 * b.ry_m, "m")} across x ${fmt(2 * b.rz_m, "m")} tall` : "-";
+    out.push(el("h4", {}, "Body"), kvTable([
+      ["shape", `${String(b.shape || "-").replace(/_/g, " ")}${b.source_shape && b.source_shape !== b.shape ? ` (${String(b.source_shape).replace(/_/g, " ")})` : ""}`],
+      ["size", dims],
+      ["strike / dip", `${fmt(b.yaw_deg)} deg from east / ${fmt(b.dip_deg)} deg`],
+      ["volume", Number.isFinite(b.volume_m3) ? fmt(b.volume_m3, "m^3") : "-"],
+      ["rock", b.rock_key ? String(b.rock_key).replace(/^.*:/, "").replace(/_/g, " ") : "-"],
+    ]));
+    if (Array.isArray(b.zones) && b.zones.length) {
+      out.push(dataTable(["zone", "where", "commodity", "rock"], b.zones.map((z) => [
+        String(z.name || "").replace(/_/g, " "),
+        z.position === "cap" ? `cap ${fmt(z.thickness_m, "m")}` : `${z.position} ${sig(z.inner_frac, 2)}..${sig(z.radius_frac, 2)}`,
+        z.commodity ? commodityName(z.commodity) : "",
+        z.rock_key ? String(z.rock_key).replace(/^.*:/, "").replace(/_/g, " ") : "",
+      ])));
+    }
+  }
+  return out;
 }
 
 /** Readable payload rows of a record (metrics first for landforms and wonders). */
@@ -376,7 +496,7 @@ function recordRows(r) {
     rows.push([k.replace(/_/g, " "), typeof v === "number" ? fmt(v) : typeof v === "object" ? JSON.stringify(v) : String(v)]);
   };
   if (r.kind === "mineral_body") {
-    add("deposit kind", p.kind);
+    add("deposit kind", p.deposit_kind || p.kind);
     const t = tonnes(r);
     if (t !== null) rows.push(["original tonnage", tonnageText(t)]);
     if (Number(p.irreversible_eroded_kg) > 0) rows.push(["eroded", tonnageText(p.irreversible_eroded_kg / 1000)]);
@@ -426,6 +546,7 @@ export function siteCard(r, ctx) {
       ["footprint", `${fmt(r.footprint_radius_m / 1000)} km radius`],
       ...recordRows(r),
     ]),
+    mineralSections(r),
     r.links.length ? el("h4", {}, "Linked") : null,
     r.links.length ? kvTable(r.links.map((l) => [l.role.replace(/_/g, " "), link(l.stable_id)])) : null,
     el("h4", {}, "Why here?"),

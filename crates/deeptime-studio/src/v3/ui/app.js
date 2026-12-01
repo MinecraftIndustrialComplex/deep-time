@@ -8,6 +8,12 @@
 // event histogram), deposit / landform / wonder pins with Why here, the great-circle Section
 // tool, Rock at depth, named categorical palettes and legends, the Run tab, globe spin, and the
 // keyboard shortcuts with their help sheet (?).
+//
+// Wave 2A wiring of the Wave 1 exports: plate identity colours and plate motion arrows with the
+// Plates overlay, the routed river network with lakes, frozen lakes and salt flats (Rivers), rich
+// deposit cards, 3D bodies in the Section, the deposit Census tab, the land-cover palette and its
+// "looks like" hover over true colour, the probe's structural history, and every stored plane no
+// catalog layer reads listed as a field layer.
 
 import { ApiClient } from "./api_client.js";
 import { fmt, isRgb8 } from "./colormaps.js";
@@ -16,14 +22,19 @@ import { el, kvTable, setChildren } from "./dom.js";
 import {
   dirOf, drawHistogram, epochHistogram, EventMarkersOverlay, eventMarks, EventsPanel, myr, prettyKind,
 } from "./events.js";
-import { categoryRows, materialName, paletteFor, rockPalette } from "./legends.js";
+import { CensusPanel } from "./census.js";
+import { categoryRows, landCoverName, materialName, paletteFor, rockPalette } from "./legends.js";
 import { planetLook, resolvePlanet } from "./planets.js";
+import { PlateMotionOverlay } from "./plates.js";
+import { RIVER_PLANES, RiversOverlay } from "./rivers.js";
 import { formatElapsed, jobPhrase, jobProgress, NewRunDialog, runActionsPanel } from "./run_launcher.js";
 import { SectionView } from "./section_view.js";
 import { hoverText, renderSitesLegend, siteCard, SitesOverlay } from "./sites.js";
 import { SlicerView } from "./slicer_view.js";
 import { cachedLoad, LruCache, TimePlayer } from "./time_player.js";
+import { planeCell } from "./sphere.js";
 import { Viewport } from "./viewport.js";
+import { WorldMap } from "./worldmap.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,8 +54,11 @@ const SHORTCUTS = [
   ["Home / End", "first epoch / latest epoch"],
   ["Up / Down", "previous or next layer with stored data"],
   ["g  n  e", "globe, cube net, equirect"],
+  ["w", "World Map: zoomable surface tiles (pan, zoom, click to probe)"],
   ["o", "spin the globe"],
   ["p", "Plates overlay"],
+  ["v", "plate motion arrows (with Plates)"],
+  ["h", "Rivers: river network, lakes and salt flats"],
   ["r", "Relief"],
   ["m", "Events on the map"],
   ["d", "Sites (deposits, landforms, wonders)"],
@@ -61,6 +75,33 @@ const SATELLITE = "climate.satellite_rgb";
 /** Stored plate boundary codes and plate speed drawn by the Plates overlay. */
 const BOUNDARY = "tectonics.boundary_class";
 const PLATE_SPEED = "tectonics.speed_m_s";
+/** Sheet velocity planes drawn as plate motion arrows. */
+const PLATE_VELOCITY = ["tectonics.velocity_east_m_s", "tectonics.velocity_north_m_s"];
+/** Categorical land-cover plane read under the pointer over true colour. */
+const LAND_COVER = "climate.land_cover_class";
+/** Titles of stored planes no catalog layer reads, listed as field layers. */
+const FIELD_TITLES = {
+  "tectonics.plate_id": "Plate Identity",
+  "tectonics.velocity_east_m_s": "Plate Velocity East",
+  "tectonics.velocity_north_m_s": "Plate Velocity North",
+  "tectonics.speed_m_s": "Plate Speed (sheet)",
+  "hydrology.downstream_cell": "Drainage Receiver Cell",
+  "hydrology.evaporite_m": "Evaporite Thickness",
+  "hydrology.ocean_frac": "Ocean Fraction",
+  "structure.fold_amplitude_m": "Fold Amplitude (summed)",
+  "structure.fault_throw_m": "Fault Throw (summed)",
+  "structure.deformation_events": "Deformation Events",
+  "climate.land_cover_class": "Land Cover (satellite classes)",
+  "climate.wind_east_m_s": "Wind East",
+  "climate.wind_north_m_s": "Wind North",
+  "interior.ice_shell_m": "Ice Shell Thickness",
+};
+/** Layer group of a field layer by its name's first segment. */
+const FIELD_GROUPS = {
+  surface: "topography", carrier: "tectonics", tectonics: "tectonics", mantle: "mantle", interior: "mantle",
+  flexure: "flexure", hydrology: "hydrology", climate: "climate", ocean: "ocean", landforms: "landforms",
+  structure: "structure", minerals: "minerals", live: "live",
+};
 /** Layers that get terrain and bathymetry hillshade when Relief is on, with their preset. */
 const RELIEF_LAYERS = { elevation_m: "overlay", bathymetry_m: "overlay", shaded_relief: "relief", satellite_rgb: "satellite" };
 /** Stored planes preferred over a layer's catalog dependencies when the snapshot has them. */
@@ -117,6 +158,11 @@ class Workbench {
     this.histKey = null;
     this.activeTab = "probe";
     this.tipId = null;
+    this.catalogLayers = [];
+    this.fieldLayersKey = null;
+    this.rivers = false;
+    this.motion = true;
+    this.landCover = null;
   }
 
   // -------------------------------------------------------------------------------------------
@@ -151,7 +197,14 @@ class Workbench {
       onHover: (info) => this.hover(info),
       onPick: (info) => this.pickAt(info),
       onSpinStop: () => this.setSpin(false),
+      onRendered: () => this.updateMotionNote(),
     });
+    this.worldmap = new WorldMap($("worldmap"), this.api, {
+      onPick: (info) => this.probeAt(info).catch((e) => this.error(e, "probe")),
+      onView: () => this.writeHash(),
+    });
+    this.riversOverlay = this.viewport.addOverlay(new RiversOverlay());
+    this.motionOverlay = this.viewport.addOverlay(new PlateMotionOverlay());
     this.eventOverlay = this.viewport.addOverlay(new EventMarkersOverlay());
     this.sites = this.viewport.addOverlay(new SitesOverlay());
     this.section = new SectionView($("tab-section"), {
@@ -170,6 +223,7 @@ class Workbench {
       onShowMap: (on) => this.setEvents(on, true),
     });
     this.slicer = new SlicerView($("tab-slicer"), $("tab-probe"), this.api);
+    this.census = new CensusPanel($("tab-census"), { onKind: (kind) => this.soloDepositKind(kind).catch((e) => this.error(e, "sites")) });
     this.diff = new DiffPanel($("tab-diff"), this.api, {
       onShow: (src) => this.showSource(src, { title: src.label, sub: "A/B diff", note: null }),
     });
@@ -199,7 +253,8 @@ class Workbench {
     const schema = await this.api.bootstrap();
     this.status(`${schema.api_version}`);
     const [layers, runs] = await Promise.all([this.api.layers(), this.api.runs()]);
-    this.layers = layers.layers;
+    this.catalogLayers = layers.layers;
+    this.layers = [...layers.layers];
     $("layer-count").textContent = `(${layers.layer_count})`;
     this.setRuns(runs);
     // Known before the first run is shown, so a reload during a live run shows it growing.
@@ -227,9 +282,12 @@ class Workbench {
       this.layerPinned = true;
     }
     if (this.hashState.view) this.setMode(this.hashState.view);
+    this.worldmap.setHashValue(p.get("wm"));
     this.setSmooth(p.get("smooth") !== "0");
     this.setRelief(p.get("relief") !== "0");
+    this.setMotion(p.get("pv") !== "0");
     this.setPlates(p.get("plates") === "1");
+    this.setRivers(p.get("rivers") === "1");
     this.setEvents(p.get("events") === "1", false);
     this.setSites(p.get("sites") === "1", false);
     const depth = p.get("depth");
@@ -242,10 +300,13 @@ class Workbench {
   }
 
   writeHash() {
-    const p = new URLSearchParams({ run: this.runId || "", epoch: String(this.epoch ?? ""), layer: this.layerKey, view: this.viewport.mode });
+    const p = new URLSearchParams({ run: this.runId || "", epoch: String(this.epoch ?? ""), layer: this.layerKey, view: this.viewMode || this.viewport.mode });
+    if (this.viewMode === "worldmap") p.set("wm", this.worldmap.hashValue());
     if (!this.smooth) p.set("smooth", "0");
     if (!this.relief) p.set("relief", "0");
     if (this.plates) p.set("plates", "1");
+    if (!this.motion) p.set("pv", "0");
+    if (this.rivers) p.set("rivers", "1");
     if (this.showEvents) p.set("events", "1");
     if (this.showSites) p.set("sites", "1");
     if (this.rockDepth !== null) p.set("depth", String(this.rockDepth));
@@ -269,7 +330,35 @@ class Workbench {
     this.plates = on;
     $("opt-plates").checked = on;
     $("plates-legend").hidden = !on;
-    if (!on) this.viewport.setPlates(null);
+    this.motionOverlay.on = this.plates && this.motion;
+    if (!on) {
+      this.viewport.setPlates(null);
+      this.motionOverlay.setData(null);
+    }
+  }
+
+  /** Plate motion arrows, drawn with the Plates overlay (key V). */
+  setMotion(on) {
+    this.motion = !!on;
+    $("opt-motion").checked = this.motion;
+    this.motionOverlay.on = this.plates && this.motion;
+    this.viewport.requestRender();
+  }
+
+  /** Rivers overlay: the routed river network, lakes, frozen lakes and salt flats (key H). */
+  setRivers(on) {
+    this.rivers = !!on;
+    $("opt-rivers").checked = this.rivers;
+    $("rivers-legend").hidden = !this.rivers;
+    this.riversOverlay.on = this.rivers;
+    this.viewport.requestRender();
+  }
+
+  /** Scale of the motion arrows in the Plates legend (it follows the zoom). */
+  updateMotionNote() {
+    const sc = this.motionOverlay && this.motionOverlay.on ? this.motionOverlay.scale : null;
+    const text = sc ? `arrows: ${sc.refCmYr} cm/yr = ${Math.round(sc.refPx)} px, grid ${sc.stepDeg} deg` : "";
+    if ($("motion-note").textContent !== text) $("motion-note").textContent = text;
   }
 
   wireControls() {
@@ -316,6 +405,16 @@ class Workbench {
     });
     $("opt-plates").addEventListener("change", () => {
       this.setPlates($("opt-plates").checked);
+      this.writeHash();
+      if (this.summary) this.selectLayer(this.layerKey).catch((e) => this.error(e, "layer"));
+    });
+    $("opt-motion").addEventListener("change", () => {
+      this.setMotion($("opt-motion").checked);
+      this.writeHash();
+      if (this.summary) this.selectLayer(this.layerKey).catch((e) => this.error(e, "layer"));
+    });
+    $("opt-rivers").addEventListener("change", () => {
+      this.setRivers($("opt-rivers").checked);
       this.writeHash();
       if (this.summary) this.selectLayer(this.layerKey).catch((e) => this.error(e, "layer"));
     });
@@ -384,8 +483,11 @@ class Workbench {
     else if (k === "g") this.setMode("globe");
     else if (k === "n") this.setMode("net");
     else if (k === "e") this.setMode("equirect");
+    else if (k === "w") this.setMode("worldmap");
     else if (k === "o") this.setSpin(!this.viewport.spin);
     else if (k === "p") this.toggleCheckbox("opt-plates");
+    else if (k === "v") this.toggleCheckbox("opt-motion");
+    else if (k === "h") this.toggleCheckbox("opt-rivers");
     else if (k === "r") this.toggleCheckbox("opt-relief");
     else if (k === "m") this.setEvents(!this.showEvents, true);
     else if (k === "d") this.setSites(!this.showSites, true);
@@ -457,9 +559,13 @@ class Workbench {
   }
 
   setMode(mode) {
-    if (!["globe", "net", "equirect"].includes(mode)) return;
+    if (!["globe", "net", "equirect", "worldmap"].includes(mode)) return;
     for (const b of document.querySelectorAll("#view-mode button")) b.classList.toggle("on", b.dataset.mode === mode);
-    if (this.viewport) this.viewport.setMode(mode);
+    this.viewMode = mode;
+    const world = mode === "worldmap";
+    document.querySelector(".view").classList.toggle("worldmap-on", world);
+    if (this.worldmap) this.worldmap.setActive(world);
+    if (this.viewport && !world) this.viewport.setMode(mode);
   }
 
   /** Opens the Run tab on its Continue or Fork form for the viewed run. */
@@ -480,6 +586,7 @@ class Workbench {
     if (name === "events" && this.runId && this.epoch !== null) this.loadGeology(this.runId, this.epoch).catch((e) => this.error(e, "events"));
     if (name === "run") this.renderRunTab();
     if (name === "section") this.section.draw();
+    if (name === "census") this.loadCensus().catch((e) => this.error(e, "census"));
   }
 
   // -------------------------------------------------------------------------------------------
@@ -530,7 +637,9 @@ class Workbench {
     this.planet = resolvePlanet({ preset: job ? job.preset : null, runId, fields: summary.fields });
     this.viewport.setPlanet(this.planet);
     this.viewport.setRadius(summary.radius_m);
+    this.worldmap.setRun(runId, epoch, summary.radius_m);
     this.drawHist();
+    this.setFieldLayers(summary);
     $("epoch-info").textContent = `${planetLook(this.planet).label}  ${summary.era}  t ${fmt(summary.sim_time_s, "s")}  ` +
       `N ${summary.face_res}  ${summary.cell_count} cells  ${summary.event_count} events  planet ${summary.planet_id.slice(0, 12)}`;
     if (!light) {
@@ -551,6 +660,7 @@ class Workbench {
     if (this.pick && !light) await this.probeAt(this.pick);
     if (!light && this.secPts.length === 2) this.loadSection().catch((e) => this.error(e, "section"));
     if (!light && this.activeTab === "run") this.renderRunTab();
+    if (!light && this.activeTab === "census") this.loadCensus().catch((e) => this.error(e, "census"));
     this.status(`${runId} @ ${epoch}`, "ok");
     this.writeHash();
   }
@@ -583,6 +693,12 @@ class Workbench {
           loads.push(this.planeOf(runId, epoch, BOUNDARY));
           if (hasPlane(s, PLATE_SPEED)) loads.push(this.planeOf(runId, epoch, PLATE_SPEED));
         }
+        if (this.plates && this.motion) {
+          for (const v of PLATE_VELOCITY) if (hasPlane(s, v)) loads.push(this.planeOf(runId, epoch, v));
+        }
+        if (this.rivers) {
+          for (const v of Object.values(RIVER_PLANES)) if (hasPlane(s, v)) loads.push(this.planeOf(runId, epoch, v));
+        }
         return Promise.all(loads);
       })
       .catch(() => {});
@@ -604,19 +720,90 @@ class Workbench {
    */
   async platesOf() {
     if (!this.plates) return null;
-    if (!hasPlane(this.summary, BOUNDARY)) {
-      $("plates-note").textContent = `no ${BOUNDARY} in this snapshot`;
+    const hasB = hasPlane(this.summary, BOUNDARY);
+    const hasV = this.motion && PLATE_VELOCITY.every((f) => hasPlane(this.summary, f));
+    if (!hasB && !hasV) {
+      $("plates-note").textContent = `no ${BOUNDARY} or plate velocity in this snapshot`;
       return null;
     }
-    const [b, sp] = await Promise.all([
-      this.plane(BOUNDARY),
-      hasPlane(this.summary, PLATE_SPEED) ? this.plane(PLATE_SPEED).catch(() => null) : null,
+    const [b, sp, ve, vn] = await Promise.all([
+      hasB ? this.plane(BOUNDARY) : null,
+      hasB && hasPlane(this.summary, PLATE_SPEED) ? this.plane(PLATE_SPEED).catch(() => null) : null,
+      // Motion arrows are an enhancement: a failed load leaves the boundary lines alone.
+      hasV ? this.plane(PLATE_VELOCITY[0]).catch(() => null) : null,
+      hasV ? this.plane(PLATE_VELOCITY[1]).catch(() => null) : null,
     ]);
-    $("plates-note").textContent = sp ? "glow: boundary speed" : "";
+    const velocity = ve && vn && ve.face_res === vn.face_res;
+    $("plates-note").textContent = [
+      hasB ? "" : `no ${BOUNDARY}`,
+      sp ? "glow: boundary speed" : "",
+      this.motion && !velocity ? "no plate velocity planes" : "",
+    ].filter(Boolean).join("; ");
     return {
-      boundary: b.values, faceRes: b.face_res,
-      speed: sp && sp.face_res === b.face_res ? sp.values : null,
+      boundary: b ? b.values : null, faceRes: b ? b.face_res : null,
+      speed: b && sp && sp.face_res === b.face_res ? sp.values : null,
+      velocity: velocity ? { east: ve.values, north: vn.values, faceRes: ve.face_res } : null,
     };
+  }
+
+  /** River network planes of the current epoch, or null when Rivers is off or not stored. */
+  async riversOf() {
+    if (!this.rivers) return null;
+    if (!hasPlane(this.summary, RIVER_PLANES.downstream)) {
+      $("rivers-note").textContent = `no ${RIVER_PLANES.downstream} in this snapshot`;
+      return null;
+    }
+    const opt = (name) => (hasPlane(this.summary, name) ? this.plane(name).catch(() => null) : null);
+    const [down, q, lake, evap, temp, elev] = await Promise.all([
+      this.plane(RIVER_PLANES.downstream), opt(RIVER_PLANES.discharge), opt(RIVER_PLANES.lake),
+      opt(RIVER_PLANES.evaporite), opt(RIVER_PLANES.temp), opt(ELEVATION),
+    ]);
+    const same = (p) => (p && p.face_res === down.face_res ? p.values : null);
+    return {
+      downstream: down.values, discharge: same(q), lake: same(lake), evaporite: same(evap), temp: same(temp),
+      elevation: same(elev), faceRes: down.face_res,
+    };
+  }
+
+  /** Plate, motion and river overlays of the current epoch, loaded together. */
+  overlaysOf() {
+    return Promise.all([
+      // The overlays are enhancements: a failed load leaves the map without them.
+      this.platesOf().catch((e) => {
+        $("plates-note").textContent = `plates unavailable: ${e.message}`;
+        return null;
+      }),
+      this.riversOf().catch((e) => {
+        $("rivers-note").textContent = `rivers unavailable: ${e.message}`;
+        return null;
+      }),
+    ]);
+  }
+
+  applyOverlays([plates, rivers]) {
+    this.viewport.setPlates(plates);
+    this.motionOverlay.setData(plates ? plates.velocity : null);
+    this.motionOverlay.on = this.plates && this.motion;
+    this.riversOverlay.setData(rivers);
+    this.riversOverlay.on = this.rivers;
+    const st = this.riversOverlay.stats();
+    if (st) {
+      $("rivers-note").textContent = `${st.links} channels (width: log discharge${st.qMax ? `, max ${fmt(st.qMax, "m^3/s")}` : ", no discharge plane"}), ` +
+        `${st.lakes} lake, ${st.frozen} frozen lake, ${st.salt} salt flat cells`;
+    }
+    this.viewport.requestRender();
+  }
+
+  /** Field layers: stored planes of this snapshot that no catalog layer reads. */
+  setFieldLayers(summary) {
+    const covered = new Set(this.catalogLayers.flatMap((l) => l.dependencies));
+    const extra = summary.fields.filter((f) => !covered.has(f.name)).map(fieldLayer);
+    const key = extra.map((l) => l.key).join(",");
+    if (key === this.fieldLayersKey) return;
+    this.fieldLayersKey = key;
+    this.layers = [...this.catalogLayers, ...extra];
+    this.layersMemo = null;
+    $("layer-count").textContent = extra.length ? `(${this.catalogLayers.length} + ${extra.length} fields)` : `(${this.catalogLayers.length})`;
   }
 
   /** Stored field backing a layer in this snapshot, or null. */
@@ -677,19 +864,16 @@ class Workbench {
     const f = this.backing(layer);
     const sub = `#${layer.id} ${layer.key}  ${GROUP_TITLES[layer.group] || layer.group}  diff ${layer.diff}`;
     const seq = this.seq;
-    // The overlay is an enhancement: a failed load leaves the map without plate lines.
-    const platesLoad = this.platesOf().catch((e) => {
-      $("plates-note").textContent = `plates unavailable: ${e.message}`;
-      return null;
-    });
+    const overlaysLoad = this.overlaysOf();
     if (this.rockDepth !== null) {
-      await this.showRock(platesLoad, seq);
+      await this.showRock(overlaysLoad, seq);
       return;
     }
     if (!f) {
-      const plates = await platesLoad;
+      const overlays = await overlaysLoad;
       if (seq !== this.seq || this.layerKey !== layer.key) return;
-      this.viewport.setPlates(plates);
+      this.applyOverlays(overlays);
+      this.landCover = null;
       this.showSource(null, {
         title: layer.title, sub,
         note: `Not stored in this snapshot: none of [${layer.dependencies.join(", ")}] has a dense plane at epoch ${this.epoch}. Nothing is substituted.`,
@@ -698,15 +882,20 @@ class Workbench {
     }
     const relief = this.wantsRelief(layer) && hasPlane(this.summary, ELEVATION);
     const shoreline = this.wantsShoreline(layer) && hasPlane(this.summary, ELEVATION);
-    const [p, elev, plates] = await Promise.all([
+    // Over true colour the pointer also names the land-cover class ("looks like Boreal forest").
+    const coverLoad = f.name !== LAND_COVER && (layer.key === "satellite_rgb" || f.name === SATELLITE) &&
+      hasPlane(this.summary, LAND_COVER) ? this.plane(LAND_COVER).catch(() => null) : null;
+    const [p, elev, overlays, cover] = await Promise.all([
       this.plane(f.name),
       // Hillshade and the shoreline guide are enhancements: a failed elevation load leaves the
       // layer unshaded and its coast bicubic.
       relief || shoreline ? this.plane(ELEVATION).catch(() => null) : null,
-      platesLoad,
+      overlaysLoad,
+      coverLoad,
     ]);
     if (seq !== this.seq || this.layerKey !== layer.key) return;
-    this.viewport.setPlates(plates);
+    this.applyOverlays(overlays);
+    this.landCover = cover && cover.face_res ? { values: cover.values, faceRes: cover.face_res } : null;
     // Decided by the served plane, never the layer alone: a fallback source is not packed sRGB.
     const rgb = isRgb8(p);
     let kind = rgb ? "rgb" : p.diff === "categorical_exact" ? "categorical" : p.diff === "angle_wrap_rad" ? "angle" : "continuous";
@@ -726,6 +915,8 @@ class Workbench {
       derived = "  shaded relief from surface.elevation_m (sun az 315 deg alt 45 deg, slope per cell spacing)";
     } else if (layer.key === "satellite_rgb" && rgb) {
       derived = "  true color, packed sRGB unpacked exactly";
+    } else if (layer.dependencies.length === 1 && layer.key.startsWith("field:")) {
+      derived = "  stored field plane (no catalog layer reads it)";
     } else if (!identity) {
       note = `Source field view: the ${layer.key} layer kernel is not served by the v3 API yet, so this map shows its stored source plane ${p.field} [${p.si_unit}] unchanged.`;
     }
@@ -782,7 +973,17 @@ class Workbench {
       $("cursor").textContent = "move over the map";
       return;
     }
-    const cell = info.cell === undefined ? "" : `  cell ${info.cell}  ${info.text}`;
+    let cell = info.cell === undefined ? "" : `  cell ${info.cell}  ${info.text}`;
+    const lc = this.landCover;
+    if (lc && info.dir) {
+      const name = landCoverName(lc.values[planeCell(lc.faceRes, info.dir)]);
+      if (name) cell += `  looks like ${name}`;
+    }
+    const rv = this.riversOverlay && this.riversOverlay.on && this.riversOverlay.data;
+    if (rv && info.dir) {
+      const water = this.riversOverlay.describe(planeCell(rv.faceRes, info.dir));
+      if (water) cell += `  | ${water}`;
+    }
     $("cursor").textContent = `lat ${info.lat.toFixed(3)}  lon ${info.lon.toFixed(3)}${cell}`;
   }
 
@@ -1072,16 +1273,17 @@ class Workbench {
   }
 
   /** Rock at depth: catalog material (or interior layer) of every cell at this.rockDepth. */
-  async showRock(platesLoad, seq) {
+  async showRock(overlaysLoad, seq) {
     const depth = this.rockDepth;
     $("rock-depth").value = String(depth);
     const key = `rock|${this.runId}|${this.epoch}|${depth}`;
-    const [resp, plates] = await Promise.all([
+    const [resp, overlays] = await Promise.all([
       cachedLoad(this.geology, key, () => this.api.rockAtDepth(this.runId, this.epoch, depth)),
-      platesLoad,
+      overlaysLoad,
     ]);
     if (seq !== this.seq || this.rockDepth !== depth) return;
-    this.viewport.setPlates(plates);
+    this.applyOverlays(overlays);
+    this.landCover = null;
     const values = Float64Array.from(resp.values);
     const palette = rockPalette(this.summary.materials);
     const label = depth === 0 ? "at the surface" : `${depth >= 1000 ? `${depth / 1000} km` : `${depth} m`} below the surface`;
@@ -1255,6 +1457,29 @@ class Workbench {
     }));
   }
 
+  /** The Census tab of the viewed epoch (cached per run and epoch). */
+  async loadCensus() {
+    if (!this.runId || this.epoch === null) return;
+    if (!this.api.has("/api/v3/runs/{run_id}/epochs/{epoch}/census")) {
+      this.census.message("This server publishes no census endpoint.");
+      return;
+    }
+    const runId = this.runId;
+    const epoch = this.epoch;
+    const resp = await cachedLoad(this.geology, `census|${runId}|${epoch}`, () => this.api.census(runId, epoch));
+    if (runId !== this.runId || epoch !== this.epoch) return;
+    this.census.setData(resp);
+  }
+
+  /** Shows only one deposit kind on the map (from the Census tab). */
+  async soloDepositKind(kind) {
+    this.setSites(true, false);
+    this.writeHash();
+    await this.loadGeology(this.runId, this.epoch);
+    this.sites.toggle(`mineral:${kind}`, true);
+    this.refreshGeology();
+  }
+
   jumpTo(epoch) {
     const i = this.player.epochs.indexOf(epoch);
     if (i >= 0) this.player.scrub(i, false);
@@ -1420,6 +1645,16 @@ class Workbench {
       this.viewport.lookAt(Viewport.cellDir(this.summary.face_res, cells[0]));
     }
   }
+}
+
+/** Layer of a stored field no catalog layer reads (key "field:<name>"). */
+function fieldLayer(f) {
+  const head = f.name.split(".")[0];
+  const pretty = f.name.slice(head.length + 1).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return {
+    id: f.id, key: `field:${f.name}`, title: FIELD_TITLES[f.name] || pretty || f.name,
+    group: FIELD_GROUPS[head] || head, si_unit: f.si_unit, diff: f.diff, dependencies: [f.name],
+  };
 }
 
 /** Whether a snapshot summary stores a dense plane of `name`. */
