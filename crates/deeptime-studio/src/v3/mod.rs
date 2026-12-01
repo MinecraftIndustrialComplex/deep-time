@@ -4,7 +4,10 @@
 //!
 //! * [`store`]: read-only multi-run viewer over v3 containers with a bounded LRU snapshot cache.
 //! * [`launcher`]: simulation runs as isolated `deeptime-cli` child processes.
-//! * [`jobs`]: validated interactive run launching on top of the launcher.
+//! * [`jobs`]: validated interactive run launching, resuming and forking on top of the launcher,
+//!   with live progress read from each child's `progress.json`.
+//! * [`spec`]: the run editor back end shared with `deeptime-cli v3 run --spec-json` (parameter
+//!   overrides, cost and memory estimate, `DT2.` share codes).
 //! * [`api`]: typed request/response structs, the schema descriptor and the router.
 //! * [`wire`]: DTVA v2 encoding of compiled chunks for the Dual 3D Slicer.
 //! * [`server`]: loopback-first HTTP/1.1 server with no CORS grant; state-changing `POST`s only
@@ -15,6 +18,7 @@ pub mod api;
 pub mod jobs;
 pub mod launcher;
 pub mod server;
+pub mod spec;
 pub mod store;
 pub mod ui;
 pub mod wire;

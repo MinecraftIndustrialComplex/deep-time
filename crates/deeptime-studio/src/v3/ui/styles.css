@@ -302,6 +302,21 @@ ol.chain li { margin-bottom: 8px; }
 .nr-err[hidden] { display: none; }
 .nr-actions { justify-content: flex-end; }
 @media (max-width: 700px) { .nr-grid { grid-template-columns: 1fr; } }
+.modal.nr-modal { width: min(820px, 96vw); }
+.nr-sections { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.nr-section { border: 1px solid var(--line-2); border-radius: 4px; padding: 4px 8px; }
+.nr-section > summary { cursor: pointer; font-size: 12px; font-weight: 600; padding: 3px 0; }
+.nr-section[open] > summary { margin-bottom: 6px; }
+.nr-section > .nr-grid + .nr-grid { margin-top: 6px; }
+.nr-count { font-weight: 400; font-size: 11px; }
+.nr-unit { flex: none; min-width: 34px; font-size: 11px; align-self: center; }
+.nr-estimate { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--line-2); border-radius: 4px; color: var(--ok); font-size: 11px; min-height: 18px; }
+.nr-estimate:empty { display: none; }
+.nr-share { display: flex; gap: 6px; }
+.nr-share input { flex: 1; min-width: 0; }
+.nr-share-note { display: block; font-size: 11px; margin-top: 4px; min-height: 14px; }
+.run-actions .nr-section { margin-top: 6px; }
+.run-actions .btn-row { margin-top: 6px; justify-content: flex-end; }
 
 /* ---------------------------------------------------------------- merged v1 features */
 /* Map tools, hover cards and the sites legend. */

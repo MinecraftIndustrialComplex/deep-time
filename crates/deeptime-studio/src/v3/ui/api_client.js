@@ -4,11 +4,13 @@
 // The client bootstraps from GET /api/v3/schema and refuses to call anything the schema does not
 // publish: every request is matched to an EndpointDoc by its method and path template, query
 // parameters are checked against the documented ParamDoc list (unknown or missing required ones
-// are a client-side error, never silently dropped), POST bodies must carry exactly the fields of
-// the documented request type, and every JSON response is checked to carry exactly the top-level
-// keys the schema lists for its response type.
+// are a client-side error, never silently dropped), POST bodies must carry every required field
+// of the documented request type and no other key (fields typed Option<...> may be omitted, as on
+// the server), and every JSON response is checked to carry exactly the top-level keys the schema
+// lists for its response type.
 //
-// The only state-changing calls are the job calls (launchJob, cancelJob). They are same-origin
+// The only state-changing calls are the job calls (launchJob, resumeJob, forkJob, cancelJob).
+// The editor calls (estimate, shareEncode, shareDecode) are pure POSTs. All are same-origin
 // fetches; the server refuses any POST whose Origin is not its own loopback origin.
 
 import { decodeDtva } from "./dtva_decoder.js";
@@ -84,20 +86,30 @@ export class ApiClient {
     return { doc, target: s ? `${path}?${s}` : path };
   }
 
-  /** Request body check: exactly the fields of the documented request type. */
+  /** Fields of a published type that may be omitted from a request (`Option<...>`). */
+  optionalFieldsOf(typeName) {
+    const t = this.types.get(typeName);
+    return t ? t.fields.filter((f) => f.ty.startsWith("Option<")).map((f) => f.name) : [];
+  }
+
+  /** Request body check: no key outside the documented type, every required field present. */
   checkBody(doc, body, target) {
     if (!doc.request_type) {
       if (body !== undefined) throw new ApiError(0, "Contract", `${doc.method} ${doc.path} takes no body`, target);
       return undefined;
     }
     const want = this.fieldsOf(doc.request_type);
-    if (!want || body === null || typeof body !== "object") {
+    if (!want || body === null || typeof body !== "object" || Array.isArray(body)) {
       throw new ApiError(0, "Contract", `${doc.method} ${doc.path} needs a ${doc.request_type} object`, target);
     }
-    const got = Object.keys(body).sort();
-    const exp = [...want].sort();
-    if (got.join(",") !== exp.join(",")) {
-      throw new ApiError(0, "Contract", `${doc.request_type} keys [${got}] differ from schema [${exp}]`, target);
+    const optional = new Set(this.optionalFieldsOf(doc.request_type));
+    const got = Object.keys(body);
+    const extra = got.filter((k) => !want.includes(k));
+    const missing = want.filter((k) => !optional.has(k) && !(k in body));
+    if (extra.length || missing.length) {
+      throw new ApiError(0, "Contract",
+        `${doc.request_type} keys [${[...got].sort()}] differ from schema [${[...want].sort()}]` +
+        `${extra.length ? ` (unknown: ${extra})` : ""}${missing.length ? ` (missing: ${missing})` : ""}`, target);
     }
     return JSON.stringify(body);
   }
@@ -216,7 +228,8 @@ export class ApiClient {
   }
   /**
    * Starts an isolated `deeptime-cli v3 run` child. req = { run_id, preset, seed, face_res,
-   * duration_myr, dt_myr, finisher_steps, threads }; resolves to the created JobDto.
+   * duration_myr, dt_myr, finisher_steps, threads, spec_overrides? }; resolves to the created
+   * JobDto.
    */
   launchJob(req) {
     return this.json("/api/v3/jobs", {}, {}, "POST", req);
@@ -224,6 +237,37 @@ export class ApiClient {
   /** Cancels a running job; resolves to its updated JobDto. */
   cancelJob(jobId) {
     return this.json("/api/v3/jobs/{job_id}/cancel", { job_id: jobId }, {}, "POST");
+  }
+  /** One job with its live progress (stage, permille, eta_s, peak_rss_bytes). */
+  job(jobId) {
+    return this.json("/api/v3/jobs/{job_id}", { job_id: jobId });
+  }
+  /**
+   * Resumes a stopped run in place ({ run_id, threads }) or continues it as a longer lineage
+   * branch ({ run_id, threads, extend_myr | target_duration_myr, new_run_id }).
+   */
+  resumeJob(req) {
+    return this.json("/api/v3/jobs/resume", {}, {}, "POST", req);
+  }
+  /** Forks { source_run_id, run_id, epoch, threads, seed?, co2_ppm?, solar_constant_scale?, duration_myr? }. */
+  forkJob(req) {
+    return this.json("/api/v3/jobs/fork", {}, {}, "POST", req);
+  }
+  /** Parameter catalog of the New Run editor (categories, parameters, preset defaults). */
+  editor() {
+    return this.json("/api/v3/editor");
+  }
+  /** Cost, memory and cell-spacing estimate of a run configuration. */
+  estimate(req) {
+    return this.json("/api/v3/estimate", {}, {}, "POST", req);
+  }
+  /** DT2 share code of { preset, seed, face_res, duration_myr, dt_myr, finisher_steps, spec_overrides }. */
+  shareEncode(spec) {
+    return this.json("/api/v3/share-code/encode", {}, {}, "POST", spec);
+  }
+  /** Decodes and validates a DT2 share code. */
+  shareDecode(code) {
+    return this.json("/api/v3/share-code/decode", {}, {}, "POST", { code });
   }
 
   /** Display name of a voxel material code. */

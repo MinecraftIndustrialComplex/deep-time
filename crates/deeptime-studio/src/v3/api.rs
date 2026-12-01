@@ -8,9 +8,12 @@
 //!
 //! Every `GET` endpoint is a read over immutable store snapshots: [`StudioStoreService`] for
 //! epochs, [`MaterialEvaluator`] for columns and voxels, and [`LayerCatalog::canonical_58`] for
-//! layers. The only state-changing endpoints are the job endpoints (`POST /api/v3/jobs` and
-//! `POST /api/v3/jobs/{job_id}/cancel`); they exist only on a server started with a
-//! [`JobService`] and only ever spawn or signal isolated `deeptime-cli` child processes.
+//! layers. The only state-changing endpoints are the job endpoints (`POST /api/v3/jobs`,
+//! `/api/v3/jobs/resume`, `/api/v3/jobs/fork` and `/api/v3/jobs/{job_id}/cancel`); they exist
+//! only on a server started with a [`JobService`] and only ever spawn or signal isolated
+//! `deeptime-cli` child processes. The pure editor `POST`s (`/api/v3/estimate` and
+//! `/api/v3/share-code/encode|decode`) share that body-reading path, so they too are served only
+//! by an interactive server.
 //! Hashes and stable IDs are hex strings so 64-bit and 256-bit identities survive JavaScript.
 
 use super::jobs::JobService;
@@ -65,7 +68,13 @@ macro_rules! api_struct {
     };
 }
 
+mod editor;
 mod geology;
+pub use editor::{
+    CategoryDto, EditorCatalog, EstimateRequest, EstimateResponse, ForkJobRequest, ParamDto,
+    PresetDefaultsDto, ResumeJobRequest, ShareCodeDecodeRequest, ShareCodeResponse, ShareCodeSpec,
+    SpecOverrides, editor_catalog, estimate, parse_body, share_decode, share_encode,
+};
 pub use geology::{
     AnchoredLinkDto, AnchoredRecordDto, AnchoredResponse, DEFAULT_SECTION_SAMPLES, EventKindCount,
     EventRecordDto, EventsResponse, LINK_ROLES, MAX_SECTION_SAMPLES, RockAtDepthResponse,
@@ -466,6 +475,28 @@ api_struct! {
         pub started_unix_s: u64,
         /// Last ~2 KiB of the child's stderr (or stdout) for a failed or signaled job.
         pub error_tail: Option<String>,
+        /// `"launch"`, `"resume"` (in place), `"continue"` (longer lineage branch) or `"fork"`.
+        pub kind: String,
+        /// The run a `continue` or `fork` job branched from.
+        pub source_run_id: Option<String>,
+        /// The source checkpoint epoch of a `continue` or `fork` job.
+        pub fork_epoch: Option<u64>,
+        /// Overrides of a `launch` job (`null` when none were given).
+        pub spec_overrides: Option<SpecOverrides>,
+        /// Live record the child writes to `<run>/progress.json` (`null` before its first
+        /// write): `init`, `deep_time`, `recent_finisher`, `live_handoff`, `completed`,
+        /// `stopped` or `failed`.
+        pub stage: Option<String>,
+        /// Committed epochs over the epochs the child will run, in 1/1000.
+        pub permille: Option<u32>,
+        pub elapsed_s: Option<f64>,
+        /// Mean epoch wall time of this child times the epochs left (`null` until one epoch
+        /// committed in this child).
+        pub eta_s: Option<f64>,
+        /// Peak resident set size of the child (`VmHWM`, Linux).
+        pub peak_rss_bytes: Option<u64>,
+        /// Why `progress.json` could not be read, when it exists but is unreadable.
+        pub progress_error: Option<String>,
     }
 }
 
@@ -493,6 +524,8 @@ api_struct! {
         pub finisher_steps: u32,
         /// `1..=16` worker threads for the child.
         pub threads: u32,
+        /// Optional parameter overrides (`deeptime-cli v3 run --spec-json`).
+        pub spec_overrides: Option<SpecOverrides>,
     }
 }
 
@@ -619,6 +652,18 @@ pub fn type_docs() -> Vec<TypeDoc> {
         type_doc::<JobDto>(),
         type_doc::<JobsResponse>(),
         type_doc::<LaunchJobRequest>(),
+        type_doc::<SpecOverrides>(),
+        type_doc::<ResumeJobRequest>(),
+        type_doc::<ForkJobRequest>(),
+        type_doc::<ParamDto>(),
+        type_doc::<PresetDefaultsDto>(),
+        type_doc::<CategoryDto>(),
+        type_doc::<EditorCatalog>(),
+        type_doc::<EstimateRequest>(),
+        type_doc::<EstimateResponse>(),
+        type_doc::<ShareCodeSpec>(),
+        type_doc::<ShareCodeDecodeRequest>(),
+        type_doc::<ShareCodeResponse>(),
         type_doc::<ParamDoc>(),
         type_doc::<EndpointDoc>(),
         type_doc::<FieldDoc>(),
@@ -845,8 +890,35 @@ pub fn schema() -> ApiSchema {
                 FailuresResponse::NAME,
             ),
             endpoint("/api/v3/jobs", vec![], JSON, JobsResponse::NAME),
+            endpoint("/api/v3/jobs/{job_id}", vec![], JSON, JobDto::NAME),
+            endpoint("/api/v3/editor", vec![], JSON, EditorCatalog::NAME),
             post_endpoint("/api/v3/jobs", Some(LaunchJobRequest::NAME), JobDto::NAME),
+            post_endpoint(
+                "/api/v3/jobs/resume",
+                Some(ResumeJobRequest::NAME),
+                JobDto::NAME,
+            ),
+            post_endpoint(
+                "/api/v3/jobs/fork",
+                Some(ForkJobRequest::NAME),
+                JobDto::NAME,
+            ),
             post_endpoint("/api/v3/jobs/{job_id}/cancel", None, JobDto::NAME),
+            post_endpoint(
+                "/api/v3/estimate",
+                Some(EstimateRequest::NAME),
+                EstimateResponse::NAME,
+            ),
+            post_endpoint(
+                "/api/v3/share-code/encode",
+                Some(ShareCodeSpec::NAME),
+                ShareCodeResponse::NAME,
+            ),
+            post_endpoint(
+                "/api/v3/share-code/decode",
+                Some(ShareCodeDecodeRequest::NAME),
+                ShareCodeResponse::NAME,
+            ),
         ],
         types: type_docs(),
         voxel_wire_codes: wire::RESERVED_CODES
@@ -1871,6 +1943,20 @@ fn route(
             &geology::rock_at_depth(svc, run, parse_epoch(epoch)?, q)?,
         )),
         ["api", "v3", "diff"] => Ok(json_response(200, &diff(svc, q)?)),
+        ["api", "v3", "editor"] => {
+            no_query(q)?;
+            Ok(json_response(200, &editor_catalog()?))
+        }
+        ["api", "v3", "jobs", id] => {
+            no_query(q)?;
+            match jobs {
+                Some(jobs) => Ok(json_response(200, &jobs.get(svc, id)?)),
+                None => Err(ApiError::with_status(
+                    404,
+                    format!("no job {id}: this server is read-only (no launcher)"),
+                )),
+            }
+        }
         ["api", "v3", "jobs"] => {
             no_query(q)?;
             let resp = match jobs {
@@ -1940,15 +2026,32 @@ pub fn handle_with_jobs(
                     let job = jobs.launch_json(svc, body)?;
                     Ok(json_response(202, &job))
                 }
+                ["api", "v3", "jobs", "resume"] => {
+                    let job = jobs.resume(svc, &parse_body(body)?)?;
+                    Ok(json_response(202, &job))
+                }
+                ["api", "v3", "jobs", "fork"] => {
+                    let job = jobs.fork(svc, &parse_body(body)?)?;
+                    Ok(json_response(202, &job))
+                }
                 ["api", "v3", "jobs", id, "cancel"] => {
                     let job = jobs.cancel(svc, id)?;
                     Ok(json_response(200, &job))
                 }
+                ["api", "v3", "estimate"] => Ok(json_response(200, &estimate(&parse_body(body)?)?)),
+                ["api", "v3", "share-code", "encode"] => {
+                    Ok(json_response(200, &share_encode(&parse_body(body)?)?))
+                }
+                ["api", "v3", "share-code", "decode"] => {
+                    Ok(json_response(200, &share_decode(&parse_body(body)?)?))
+                }
                 _ => Err(ApiError {
                     status: 405,
                     error: DeepTimeError::invalid_config(format!(
-                        "method POST not allowed on '{path}'; only POST /api/v3/jobs and POST \
-                         /api/v3/jobs/{{job_id}}/cancel change state"
+                        "method POST not allowed on '{path}'; POST serves only the job \
+                         endpoints (/api/v3/jobs, /api/v3/jobs/resume, /api/v3/jobs/fork, \
+                         /api/v3/jobs/{{job_id}}/cancel), /api/v3/estimate and \
+                         /api/v3/share-code/encode|decode"
                     )),
                 }),
             }

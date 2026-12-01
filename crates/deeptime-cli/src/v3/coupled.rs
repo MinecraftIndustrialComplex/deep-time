@@ -177,11 +177,48 @@ pub struct Driven {
     pub final_model: Option<ReadModel>,
 }
 
+/// What [`drive_observed`] reports while it steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveEvent {
+    /// About to compute the work after committed `epoch`: `deep_time`, `recent_finisher` or
+    /// `live_handoff`.
+    Next { epoch: u64, stage: &'static str },
+    /// `epoch` was accepted.
+    Committed { epoch: u64 },
+}
+
+/// The stage the engine computes next.
+fn next_stage<E: Executor>(engine: &CoupledEngine<E>) -> &'static str {
+    let r = &engine.ctx.recipe;
+    let st = engine.state();
+    let fin = if r.eras.contains(&SimEra::RecentFinisher) {
+        u64::from(r.finisher_steps)
+    } else {
+        0
+    };
+    if st.deep_epoch < r.deep_time_epochs() {
+        "deep_time"
+    } else if st.finisher_step < fin {
+        "recent_finisher"
+    } else {
+        "live_handoff"
+    }
+}
+
 /// Steps the engine to completion (or until `stop_after`, checkpointing there), persisting a
 /// run-report sidecar after every published milestone when a store is attached.
 pub fn drive<E: Executor>(
     engine: &mut CoupledEngine<E>,
     stop_after: Option<u64>,
+) -> DeepTimeResult<Driven> {
+    drive_observed(engine, stop_after, &mut |_| Ok(()))
+}
+
+/// [`drive`] that reports every stage start and epoch commit to `on` (live progress).
+pub fn drive_observed<E: Executor>(
+    engine: &mut CoupledEngine<E>,
+    stop_after: Option<u64>,
+    on: &mut dyn FnMut(DriveEvent) -> DeepTimeResult<()>,
 ) -> DeepTimeResult<Driven> {
     let mut committed = Vec::new();
     loop {
@@ -195,6 +232,13 @@ pub fn drive<E: Executor>(
                 final_model: None,
             });
         }
+        let stage = next_stage(engine);
+        if stage != "live_handoff" {
+            on(DriveEvent::Next {
+                epoch: engine.state().epoch,
+                stage,
+            })?;
+        }
         let published = engine.milestones().len();
         match engine.step()? {
             StepOutcome::Accepted(epoch) => {
@@ -205,11 +249,18 @@ pub fn drive<E: Executor>(
                     let root = store.root().to_owned();
                     write_report(&root, &format!("epoch_{epoch}.json"), &engine.report()?)?;
                 }
+                on(DriveEvent::Committed { epoch })?;
             }
             StepOutcome::Finished => break,
         }
     }
     // Finished: performs the live handoff (when the recipe asks for it) and builds the report.
+    if engine.ctx.recipe.eras.contains(&SimEra::LiveDynamics) {
+        on(DriveEvent::Next {
+            epoch: engine.state().epoch,
+            stage: "live_handoff",
+        })?;
+    }
     let report = engine.run_until(None)?.ok_or_else(|| {
         DeepTimeError::invalid_config("engine reported Finished but produced no run report")
     })?;

@@ -1672,6 +1672,10 @@ printf '%s\n' "$@" > "$(dirname "$0")/args-$(basename "$store").txt"
 case " $* " in
   *" marslike "*) echo "engine diverged: residual 1e9 at epoch 3" >&2; exit 2 ;;
 esac
+case " $* " in
+  *" --resume "*|*" fork "*|*" --spec-json "*)
+    printf '{"schema":"deeptime-progress-v1","pid":%s,"command":"run","status":"running","stage":"deep_time","epoch":2,"start_epoch":0,"total_epochs":5,"permille":400,"elapsed_s":3.5,"eta_s":12.5,"rss_bytes":1000000,"peak_rss_bytes":2000000,"run_id":null,"preset":"earthlike","seed":42,"face_res":8,"duration_myr":10.0,"dt_myr":5.0,"finisher_steps":3,"updated_unix_ms":1,"error":null}' "$$" > "$store/progress.json.tmp" && mv "$store/progress.json.tmp" "$store/progress.json" ;;
+esac
 exec sleep 30
 "#;
 
@@ -3963,5 +3967,792 @@ fn js_merged_v1_features_drive_the_new_endpoints_and_panels() {
         serde_json::json!([[0.5, "function", "function", "equirect"]])
     );
     assert_eq!(got["screenOf"], serde_json::json!([true, true]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Run editor (gaps 2.13 to 2.15): catalog, estimate, DT2 share codes, resume, continue, fork,
+// live progress
+// ---------------------------------------------------------------------------------------------
+
+/// A real coupled run store (earthlike, N = 8, 2 deep-time epochs + 3 finisher steps) stopped
+/// after epoch 2, so it holds checkpoints 0, 1 and 2 and no completed-run report.
+fn coupled_store(dir: &std::path::Path) {
+    use deeptime_core::v3::{CoupledEngine, PresetKind, RayonExecutor, RunRecipe, RunStore};
+    let recipe = RunRecipe::new(PresetKind::Earthlike, 42, 8, 10.0);
+    let mut engine = CoupledEngine::new(
+        recipe,
+        RayonExecutor::new(2).unwrap(),
+        Arc::new(deeptime_model::NoopObserver),
+        Some(RunStore::create(dir).unwrap()),
+    )
+    .unwrap();
+    assert!(engine.run_until(Some(2)).unwrap().is_none());
+    let epochs = RunStore::create(dir).unwrap().checkpoint_epochs().unwrap();
+    assert_eq!(epochs, [0, 1, 2]);
+}
+
+impl JobsEnv {
+    fn args_of(&self, run: &str) -> Vec<String> {
+        let file = self.bin_dir.join(format!("args-{run}.txt"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !file.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn accepted(&self, target: &str, body: &Value) -> JobDto {
+        let r = self.post(target, body);
+        assert_eq!(
+            r.status,
+            202,
+            "{target}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_keys::<JobDto>(&v);
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn refused(&self, target: &str, body: &Value, status: u16, needle: &str) {
+        let r = self.post(target, body);
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        assert_eq!(r.status, status, "{target} {body}: {text}");
+        assert!(
+            text.contains(needle),
+            "{target} {body}: '{needle}' not in {text}"
+        );
+    }
+
+    fn job(&self, id: u64) -> JobDto {
+        let r = request(self.addr(), "GET", &format!("/api/v3/jobs/{id}"));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_keys::<JobDto>(&v);
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn cancel_all(&self) {
+        for j in self.jobs().jobs.iter().filter(|j| j.status == "running") {
+            let r = self.post(&format!("/api/v3/jobs/{}/cancel", j.job_id), &Value::Null);
+            assert_eq!(r.status, 200);
+        }
+    }
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn editor_catalog_estimate_and_dt2_share_codes_round_trip() {
+    use serde_json::json;
+    let env = JobsEnv::new("editor");
+    // The catalog is a pure GET (served read-only too) covering every override key.
+    let r = request(env.addr(), "GET", "/api/v3/editor");
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_keys::<EditorCatalog>(&v);
+    let cat: EditorCatalog = serde_json::from_value(v).unwrap();
+    let keys: Vec<&str> = cat.params.iter().map(|p| p.key.as_str()).collect();
+    let fields: Vec<&str> = SpecOverrides::FIELDS.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        keys, fields,
+        "every SpecOverrides key has exactly one catalog entry"
+    );
+    assert_eq!(cat.categories.len(), 4);
+    assert_eq!(cat.presets.len(), 5);
+    let earth = cat
+        .presets
+        .iter()
+        .find(|p| p.preset == "earthlike")
+        .unwrap();
+    assert_eq!(earth.values["radius_m"], json!(6_371_000.0));
+    assert_eq!(earth.values["gravity_m_s2"], json!(9.80665));
+    assert!(earth.carbon_cycle && !earth.values.contains_key("co2_ppm"));
+    let europa = cat
+        .presets
+        .iter()
+        .find(|p| p.preset == "europa_ice")
+        .unwrap();
+    assert!(!europa.carbon_cycle);
+    for p in &cat.presets {
+        assert_eq!(
+            p.values.len(),
+            keys.len() - 1,
+            "{}: every key but co2_ppm",
+            p.preset
+        );
+    }
+    let spec_keys = cat.params.iter().filter(|p| p.tier == "spec").count();
+    assert_eq!(spec_keys, 14, "all 14 PlanetSpec physics values");
+    let ro = env.read_only.as_ref().unwrap().local_addr();
+    assert_eq!(request(ro, "GET", "/api/v3/editor").status, 200);
+
+    // Estimate: exact grid geometry plus the calibrated cost.
+    let est_body = |face_res: u32| {
+        json!({ "preset": "earthlike", "face_res": face_res, "duration_myr": 50.0, "dt_myr": 5.0,
+                "finisher_steps": 3, "threads": 2 })
+    };
+    let r = env.post("/api/v3/estimate", &est_body(16));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_keys::<EstimateResponse>(&v);
+    let e: EstimateResponse = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        (e.cells, e.deep_time_epochs, e.expected_epochs),
+        (1536, 10, 13)
+    );
+    let mean = (4.0 * std::f64::consts::PI * 6_371_000f64.powi(2) / 1536.0).sqrt() / 1000.0;
+    assert!(
+        (e.cell_spacing_km - mean).abs() < 1e-9,
+        "{}",
+        e.cell_spacing_km
+    );
+    assert!((e.face_center_spacing_km - 6371.0 * std::f64::consts::PI / 32.0).abs() < 1e-9);
+    assert!((e.sec_per_epoch - 2.4).abs() < 1e-9 && (e.total_seconds - 2.4 * 14.0).abs() < 1e-6);
+    assert!(
+        e.bench_rss_bytes > 3_000_000 && e.bench_rss_bytes < 17_600_000,
+        "{}",
+        e.bench_rss_bytes
+    );
+    // The coupled-run calibration reproduces the measured 13-epoch N=16 peak.
+    assert!(
+        (e.peak_rss_bytes as f64 - 108_670_976.0).abs() < 2.0,
+        "{}",
+        e.peak_rss_bytes
+    );
+    assert!(e.calibration.contains("BENCHMARKS.md"));
+    let big: EstimateResponse =
+        serde_json::from_slice(&env.post("/api/v3/estimate", &est_body(128)).body).unwrap();
+    assert_eq!(big.bench_rss_bytes, 190_500_000);
+    assert!(big.peak_rss_bytes > e.peak_rss_bytes);
+    let mut small = est_body(16);
+    small["spec_overrides"] = json!({ "radius_m": 3_185_500.0 });
+    let half: EstimateResponse =
+        serde_json::from_slice(&env.post("/api/v3/estimate", &small).body).unwrap();
+    assert!((half.cell_spacing_km - mean / 2.0).abs() < 1e-9);
+    for (why, body) in [
+        ("face_res", est_body(12)),
+        (
+            "epochs",
+            json!({ "preset": "earthlike", "face_res": 16, "duration_myr": 50.0, "dt_myr": 7.0, "finisher_steps": 3, "threads": 2 }),
+        ),
+        (
+            "preset",
+            json!({ "preset": "pluto", "face_res": 16, "duration_myr": 50.0, "dt_myr": 5.0, "finisher_steps": 3, "threads": 2 }),
+        ),
+        (
+            "override",
+            json!({ "preset": "earthlike", "face_res": 16, "duration_myr": 50.0, "dt_myr": 5.0, "finisher_steps": 3, "threads": 2, "spec_overrides": { "radius": 1.0 } }),
+        ),
+        ("missing", json!({ "preset": "earthlike", "face_res": 16 })),
+    ] {
+        let r = env.post("/api/v3/estimate", &body);
+        assert_eq!(r.status, 400, "{why}: {}", String::from_utf8_lossy(&r.body));
+    }
+
+    // DT2 share codes: defaults dropped, deterministic, round trip, checksum, canonical form.
+    let spec = json!({
+        "preset": "earthlike", "seed": 7, "face_res": 16, "duration_myr": 100.0, "dt_myr": 5.0,
+        "finisher_steps": 3,
+        "spec_overrides": { "gravity_m_s2": 9.80665, "radius_m": 7.0e6, "solar_constant_scale": 1.05, "live_dynamics": false },
+    });
+    let r = env.post("/api/v3/share-code/encode", &spec);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_keys::<ShareCodeResponse>(&v);
+    let enc: ShareCodeResponse = serde_json::from_value(v).unwrap();
+    assert!(enc.code.starts_with("DT2."), "{}", enc.code);
+    assert_eq!(enc.dropped_defaults, ["gravity_m_s2"]);
+    let o = enc.spec.spec_overrides.clone().unwrap();
+    assert_eq!(
+        (
+            o.gravity_m_s2,
+            o.radius_m,
+            o.solar_constant_scale,
+            o.live_dynamics
+        ),
+        (None, Some(7.0e6), Some(1.05), Some(false))
+    );
+    let again: ShareCodeResponse =
+        serde_json::from_slice(&env.post("/api/v3/share-code/encode", &spec).body).unwrap();
+    assert_eq!(again.code, enc.code, "deterministic");
+    let r = env.post("/api/v3/share-code/decode", &json!({ "code": enc.code }));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let dec: ShareCodeResponse = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(dec.spec, enc.spec);
+    let re: ShareCodeResponse = serde_json::from_slice(
+        &env.post(
+            "/api/v3/share-code/encode",
+            &serde_json::to_value(&dec.spec).unwrap(),
+        )
+        .body,
+    )
+    .unwrap();
+    assert_eq!(re.code, enc.code, "decode then encode is the identity");
+    let plain = json!({ "preset": "venuslike", "seed": 1, "face_res": 8, "duration_myr": 50.0, "dt_myr": 5.0, "finisher_steps": 0 });
+    let p: ShareCodeResponse =
+        serde_json::from_slice(&env.post("/api/v3/share-code/encode", &plain).body).unwrap();
+    assert_eq!(p.spec.spec_overrides, None);
+    let mid = enc.code.len() / 2;
+    let swap = if &enc.code[mid..=mid] == "A" {
+        "B"
+    } else {
+        "A"
+    };
+    let tampered = format!("{}{swap}{}", &enc.code[..mid], &enc.code[mid + 1..]);
+    for (why, code) in [
+        ("tampered", tampered),
+        ("prefix", enc.code.replacen("DT2.", "DT1.", 1)),
+        ("truncated", enc.code[..enc.code.len() - 3].to_string()),
+        ("alphabet", format!("{}+", enc.code)),
+    ] {
+        let r = env.post("/api/v3/share-code/decode", &json!({ "code": code }));
+        assert_eq!(r.status, 400, "{why}: {}", String::from_utf8_lossy(&r.body));
+    }
+    let mut bad = spec.clone();
+    bad["spec_overrides"]["eccentricity"] = json!(1.0);
+    assert_eq!(env.post("/api/v3/share-code/encode", &bad).status, 400);
+    let mut co2 = plain.clone();
+    co2["spec_overrides"] = json!({ "co2_ppm": 400.0 });
+    let r = env.post("/api/v3/share-code/encode", &co2);
+    assert_eq!(r.status, 400, "venuslike has no carbon cycle");
+
+    // Pure POSTs still need an interactive, same-origin server.
+    let body = serde_json::to_vec(&est_body(16)).unwrap();
+    let mut h = env.same_origin();
+    h[0].1 = format!("127.0.0.1:{}", ro.port());
+    h[1].1 = format!("http://127.0.0.1:{}", ro.port());
+    h.push(("Content-Length", body.len().to_string()));
+    assert_eq!(
+        exchange(ro, "POST", "/api/v3/estimate", &h, &body).status,
+        405
+    );
+    let mut h = vec![
+        ("Host", format!("127.0.0.1:{}", env.addr().port())),
+        ("Origin", "https://evil.example".to_string()),
+        ("Content-Type", "application/json".to_string()),
+    ];
+    h.push(("Content-Length", body.len().to_string()));
+    assert_eq!(
+        exchange(env.addr(), "POST", "/api/v3/estimate", &h, &body).status,
+        403
+    );
+
+    let s = schema();
+    for (method, path, req) in [
+        ("GET", "/api/v3/editor", None),
+        ("GET", "/api/v3/jobs/{job_id}", None),
+        ("POST", "/api/v3/estimate", Some("EstimateRequest")),
+        ("POST", "/api/v3/share-code/encode", Some("ShareCodeSpec")),
+        (
+            "POST",
+            "/api/v3/share-code/decode",
+            Some("ShareCodeDecodeRequest"),
+        ),
+        ("POST", "/api/v3/jobs/resume", Some("ResumeJobRequest")),
+        ("POST", "/api/v3/jobs/fork", Some("ForkJobRequest")),
+    ] {
+        let e = s
+            .endpoints
+            .iter()
+            .find(|e| e.method == method && e.path == path)
+            .unwrap_or_else(|| panic!("{method} {path} unpublished"));
+        assert_eq!(e.request_type.as_deref(), req);
+    }
+    for t in [
+        "SpecOverrides",
+        "EditorCatalog",
+        "EstimateResponse",
+        "ShareCodeResponse",
+        "ResumeJobRequest",
+        "ForkJobRequest",
+    ] {
+        assert!(s.types.iter().any(|x| x.name == t), "{t}");
+    }
+}
+
+#[test]
+fn jobs_resume_continue_and_fork_spawn_the_cli_contracts_and_report_live_progress() {
+    use serde_json::json;
+    let env = JobsEnv::new("resume-fork");
+    let src = env.runs_root.join("coupled");
+    coupled_store(&src);
+    let srcs = src.display().to_string();
+    let store = |run: &str| env.runs_root.join(run).display().to_string();
+
+    // Resume in place: `v3 run --resume`, the recipe read from the latest checkpoint.
+    let job = env.accepted(
+        "/api/v3/jobs/resume",
+        &json!({ "run_id": "coupled", "threads": 2 }),
+    );
+    assert_eq!(
+        (job.kind.as_str(), job.run_id.as_str(), job.expected_epochs),
+        ("resume", "coupled", 5)
+    );
+    assert_eq!(
+        (
+            job.preset.as_str(),
+            job.seed,
+            job.face_res,
+            job.duration_myr
+        ),
+        ("earthlike", 42, 8, 10.0)
+    );
+    assert_eq!((job.source_run_id.clone(), job.fork_epoch), (None, None));
+    let mut want = strings(&["v3", "run", "--resume", "--threads", "2", "--store"]);
+    want.push(srcs.clone());
+    assert_eq!(env.args_of("coupled"), want);
+    // Live progress comes from the child's progress.json (only when its pid matches).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut live = env.job(job.job_id);
+    while live.stage.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        live = env.job(job.job_id);
+    }
+    assert_eq!(live.stage.as_deref(), Some("deep_time"), "{live:?}");
+    assert_eq!(
+        (live.permille, live.eta_s, live.peak_rss_bytes),
+        (Some(400), Some(12.5), Some(2_000_000))
+    );
+    assert_eq!(
+        (live.elapsed_s, live.progress_error.clone()),
+        (Some(3.5), None)
+    );
+    env.refused(
+        "/api/v3/jobs/resume",
+        &json!({ "run_id": "coupled", "threads": 2 }),
+        400,
+        "already has a running job",
+    );
+    assert_eq!(
+        env.post(&format!("/api/v3/jobs/{}/cancel", job.job_id), &Value::Null)
+            .status,
+        200
+    );
+    // A record from another process is not this job's.
+    let stale = env.job(job.job_id);
+    let mut rec: Value =
+        serde_json::from_slice(&fs::read(src.join("progress.json")).unwrap()).unwrap();
+    rec["pid"] = json!(1);
+    fs::write(src.join("progress.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert_eq!(env.job(job.job_id).stage, None, "{stale:?}");
+    fs::write(src.join("progress.json"), b"{ not json").unwrap();
+    assert!(env.job(job.job_id).progress_error.is_some());
+    fs::remove_file(src.join("progress.json")).unwrap();
+
+    // Continue: a longer lineage branch forked from the last deep-time checkpoint.
+    let cont = env.accepted(
+        "/api/v3/jobs/resume",
+        &json!({ "run_id": "coupled", "threads": 2, "extend_myr": 10.0, "new_run_id": "coupled-cont" }),
+    );
+    assert_eq!(
+        (cont.kind.as_str(), cont.run_id.as_str()),
+        ("continue", "coupled-cont")
+    );
+    assert_eq!(
+        (cont.source_run_id.as_deref(), cont.fork_epoch),
+        (Some("coupled"), Some(2))
+    );
+    assert_eq!((cont.duration_myr, cont.expected_epochs), (20.0, 7));
+    let mut want = strings(&["v3", "fork", "--from-store"]);
+    want.push(srcs.clone());
+    want.extend(strings(&[
+        "--epoch",
+        "2",
+        "--duration-myr",
+        "20",
+        "--threads",
+        "2",
+        "--store",
+    ]));
+    want.push(store("coupled-cont"));
+    assert_eq!(env.args_of("coupled-cont"), want);
+    for (body, needle) in [
+        (
+            json!({ "run_id": "coupled", "threads": 2, "extend_myr": 10.0 }),
+            "new_run_id",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "extend_myr": 5.0, "target_duration_myr": 20.0, "new_run_id": "c2" }),
+            "not both",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "target_duration_myr": 10.0, "new_run_id": "c2" }),
+            "must exceed",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "target_duration_myr": 12.0, "new_run_id": "c2" }),
+            "integer number of epochs",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "extend_myr": -5.0, "new_run_id": "c2" }),
+            "extend_myr",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "extend_myr": 5.0, "new_run_id": "coupled" }),
+            "differ",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "new_run_id": "c2" }),
+            "only used with",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "extend_myr": 5.0, "new_run_id": "coupled-cont" }),
+            "already",
+        ),
+        (json!({ "run_id": "coupled", "threads": 0 }), "threads"),
+        (
+            json!({ "run_id": "coupled" }),
+            "missing required field 'threads'",
+        ),
+        (
+            json!({ "run_id": "coupled", "threads": 2, "extend": 5 }),
+            "unknown field 'extend'",
+        ),
+        (
+            json!({ "run_id": RUN, "threads": 2 }),
+            "not a coupled run store",
+        ),
+        (
+            json!({ "run_id": "nothing-here", "threads": 2 }),
+            "not a coupled run store",
+        ),
+        (json!({ "run_id": "../escape", "threads": 2 }), "run"),
+    ] {
+        env.refused("/api/v3/jobs/resume", &body, 400, needle);
+    }
+
+    // Fork from any checkpoint with the recipe-carried overrides.
+    let fork = env.accepted(
+        "/api/v3/jobs/fork",
+        &json!({ "source_run_id": "coupled", "run_id": "coupled-fork", "epoch": 1, "threads": 2,
+                 "seed": 7, "co2_ppm": 600.0, "solar_constant_scale": 0.98 }),
+    );
+    assert_eq!(
+        (fork.kind.as_str(), fork.seed, fork.fork_epoch),
+        ("fork", 7, Some(1))
+    );
+    assert_eq!(fork.source_run_id.as_deref(), Some("coupled"));
+    let mut want = strings(&["v3", "fork", "--from-store"]);
+    want.push(srcs.clone());
+    want.extend(strings(&[
+        "--epoch",
+        "1",
+        "--seed",
+        "7",
+        "--solar-constant-scale",
+        "0.98",
+        "--co2-ppm",
+        "600",
+        "--threads",
+        "2",
+        "--store",
+    ]));
+    want.push(store("coupled-fork"));
+    assert_eq!(env.args_of("coupled-fork"), want);
+    let longer = env.accepted(
+        "/api/v3/jobs/fork",
+        &json!({ "source_run_id": "coupled", "run_id": "coupled-fork2", "epoch": 2, "threads": 1, "duration_myr": 30.0 }),
+    );
+    assert_eq!((longer.duration_myr, longer.expected_epochs), (30.0, 9));
+    let fork_body = |run: &str, epoch: u64| json!({ "source_run_id": "coupled", "run_id": run, "epoch": epoch, "threads": 2 });
+    for (body, needle) in [
+        (fork_body("f9", 9), "no checkpoint at epoch 9"),
+        (fork_body("coupled", 1), "differ"),
+        (fork_body(RUN, 1), "already exists"),
+        (fork_body("coupled-fork", 1), "already has a running job"),
+        (
+            json!({ "source_run_id": RUN, "run_id": "f", "epoch": 1, "threads": 2 }),
+            "not a coupled run store",
+        ),
+        (
+            json!({ "source_run_id": "coupled", "run_id": "f", "epoch": 2, "threads": 2, "duration_myr": 5.0 }),
+            "ends before",
+        ),
+        (
+            json!({ "source_run_id": "coupled", "run_id": "f", "epoch": 1, "threads": 2, "duration_myr": 12.0 }),
+            "integer number of epochs",
+        ),
+        (
+            json!({ "source_run_id": "coupled", "run_id": "f", "epoch": 1, "threads": 2, "solar_constant_scale": 0.0 }),
+            "solar_constant_scale",
+        ),
+        (
+            json!({ "source_run_id": "coupled", "run_id": "f", "epoch": 1, "threads": 2, "co2_ppm": -1.0 }),
+            "co2_ppm",
+        ),
+        (
+            json!({ "source_run_id": "coupled", "run_id": "f", "threads": 2 }),
+            "missing required field 'epoch'",
+        ),
+        (
+            json!({ "source_run_id": "coupled", "run_id": "f", "epoch": 1, "threads": 2, "spec_overrides": {} }),
+            "unknown field",
+        ),
+    ] {
+        env.refused("/api/v3/jobs/fork", &body, 400, needle);
+    }
+
+    // A completed run continues only as a branch; spec/body overrides block resume and fork.
+    env.cancel_all();
+    fs::create_dir_all(src.join("cli_reports")).unwrap();
+    fs::write(src.join("cli_reports/final.json"), b"{}").unwrap();
+    env.refused(
+        "/api/v3/jobs/resume",
+        &json!({ "run_id": "coupled", "threads": 2 }),
+        400,
+        "already completed",
+    );
+    fs::write(
+        src.join("cli_reports/spec_overrides.json"),
+        serde_json::to_vec(
+            &json!({ "overrides": { "gravity_m_s2": 11.0, "co2_ppm": null }, "physical": true }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    env.refused(
+        "/api/v3/jobs/resume",
+        &json!({ "run_id": "coupled", "threads": 2, "extend_myr": 5.0, "new_run_id": "c3" }),
+        400,
+        "spec/body overrides (gravity_m_s2)",
+    );
+    env.refused(
+        "/api/v3/jobs/fork",
+        &fork_body("f3", 1),
+        400,
+        "spec/body overrides",
+    );
+
+    // Launch with overrides: validated by building the exact tuple, passed as --spec-json.
+    let mut launch = launch_body("tuned");
+    launch["spec_overrides"] =
+        json!({ "gravity_m_s2": 10.5, "obliquity_rad": 0.3, "solar_constant_scale": 1.02 });
+    let tuned = env.accepted("/api/v3/jobs", &launch);
+    let o = tuned.spec_overrides.clone().unwrap();
+    assert_eq!(
+        (
+            o.gravity_m_s2,
+            o.obliquity_rad,
+            o.solar_constant_scale,
+            o.radius_m
+        ),
+        (Some(10.5), Some(0.3), Some(1.02), None)
+    );
+    let got = env.args_of("tuned");
+    let k = got
+        .iter()
+        .position(|a| a == "--spec-json")
+        .expect("--spec-json passed");
+    let doc: SpecOverrides = serde_json::from_str(&got[k + 1]).unwrap();
+    assert_eq!(doc, o);
+    assert_eq!(got.last().unwrap(), &store("tuned"));
+    let mut none = launch_body("plain-null");
+    none["spec_overrides"] = Value::Null;
+    let plain = env.accepted("/api/v3/jobs", &none);
+    assert_eq!(plain.spec_overrides, None);
+    assert!(
+        !env.args_of("plain-null")
+            .contains(&"--spec-json".to_string())
+    );
+    for (ov, needle) in [
+        (json!({ "radius_m": -1.0 }), "radius_m"),
+        (json!({ "gravity": 9.0 }), "unknown field"),
+        (json!({ "inner_core_radius_frac": 0.9 }), "core"),
+        (json!({ "eccentricity": 0.95 }), "eccentricity"),
+        (json!({ "finisher_step_yr": 100.0 }), "finisher_step_yr"),
+    ] {
+        let mut b = launch_body("bad-ov");
+        b["spec_overrides"] = ov.clone();
+        env.refused("/api/v3/jobs", &b, 400, needle);
+    }
+    let mut mars = launch_body("mars-co2");
+    mars["preset"] = json!("marslike");
+    mars["spec_overrides"] = json!({ "co2_ppm": 500.0 });
+    env.refused("/api/v3/jobs", &mars, 400, "carbon cycle");
+    assert!(!env.runs_root.join("bad-ov").exists() && !env.runs_root.join("mars-co2").exists());
+
+    // Single-job reads.
+    assert_eq!(request(env.addr(), "GET", "/api/v3/jobs/999").status, 404);
+    assert_eq!(request(env.addr(), "GET", "/api/v3/jobs/abc").status, 400);
+    let ro = env.read_only.as_ref().unwrap().local_addr();
+    assert_eq!(request(ro, "GET", "/api/v3/jobs/1").status, 404);
+    env.cancel_all();
+}
+
+const EDITOR_HARNESS: &str = r#"
+import { ApiClient, ApiError } from "./api_client.js";
+import { branchRunId, checkParam, entriesFrom, estimatePhrase, formatBytes, fromDisplay, hasPhysicalOverrides, jobPhrase, jobProgress, overridesFrom, runActionsPanel, toDisplay, validateContinue, validateFork } from "./run_launcher.js";
+const [, , base] = process.argv;
+const api = new ApiClient(base);
+await api.bootstrap();
+const out = {};
+const refusal = async (fn) => { try { await fn(); return "accepted"; } catch (e) { return e instanceof ApiError ? [e.status, e.code] : String(e); } };
+const cat = await api.editor();
+out.catalog = [cat.categories.length, cat.params.length, cat.presets.length, typeof runActionsPanel];
+const rot = cat.params.find((p) => p.key === "rotation_period_s");
+out.display = [rot.display_unit, toDisplay(rot, 86400), fromDisplay(rot, 24)];
+const obl = cat.params.find((p) => p.key === "obliquity_rad");
+out.obliquity = [checkParam(obl, 4) !== null, checkParam(obl, 0.4)];
+const ov = overridesFrom(cat, { rotation_period_s: "20", radius_m: "", solar_constant_scale: "1.1", live_dynamics: false });
+out.overrides = ov;
+out.badOverride = overridesFrom(cat, { eccentricity: "0.99" }).error;
+out.entries = entriesFrom(cat, ov.overrides);
+out.physical = [hasPhysicalOverrides(cat, ov.overrides), hasPhysicalOverrides(cat, { solar_constant_scale: 1.1 })];
+const est = await api.estimate({ preset: "earthlike", face_res: 16, duration_myr: 50, dt_myr: 5, finisher_steps: 3, threads: 2 });
+out.estimate = [est.cells, est.expected_epochs, Math.round(est.cell_spacing_km)];
+out.estimatePhrase = estimatePhrase(est);
+const spec = { preset: "earthlike", seed: 11, face_res: 8, duration_myr: 50, dt_myr: 5, finisher_steps: 3, spec_overrides: ov.overrides };
+const enc = await api.shareEncode(spec);
+const dec = await api.shareDecode(enc.code);
+out.share = [enc.code.startsWith("DT2."), JSON.stringify(dec.spec) === JSON.stringify(enc.spec), (await api.shareEncode(dec.spec)).code === enc.code];
+out.shareBad = await refusal(() => api.shareDecode(enc.code.slice(0, -3) + "AAA"));
+const resumed = await api.resumeJob({ run_id: "coupled", threads: 2 });
+out.resume = [resumed.kind, resumed.expected_epochs, resumed.status];
+const one = await api.job(resumed.job_id);
+out.oneJob = [one.job_id === resumed.job_id, "stage" in one, "peak_rss_bytes" in one];
+await api.cancelJob(resumed.job_id);
+const forked = await api.forkJob({ source_run_id: "coupled", run_id: "js-fork", epoch: 1, threads: 2, seed: 3 });
+out.fork = [forked.kind, forked.fork_epoch, forked.seed, forked.source_run_id];
+out.forkTypo = await refusal(() => api.forkJob({ source_run_id: "coupled", run_id: "js-fork2", epoch: 1, threads: 2, typo: 1 }));
+out.forkMissing = await refusal(() => api.forkJob({ source_run_id: "coupled", run_id: "js-fork3", threads: 2 }));
+out.forkServer = await refusal(() => api.forkJob({ source_run_id: "coupled", run_id: "js-fork4", epoch: 77, threads: 2 }));
+const cont = await api.resumeJob({ run_id: "coupled", threads: 2, extend_myr: 5, new_run_id: "js-cont" });
+out.cont = [cont.kind, cont.source_run_id, cont.fork_epoch, cont.duration_myr];
+const launched = await api.launchJob({ run_id: "js-tuned", preset: "earthlike", seed: 1, face_res: 8, duration_myr: 50, dt_myr: 5, finisher_steps: 3, threads: 2, spec_overrides: ov.overrides });
+out.launched = [launched.kind, launched.spec_overrides.rotation_period_s, launched.spec_overrides.radius_m];
+for (const j of (await api.jobs()).jobs) if (j.status === "running") await api.cancelJob(j.job_id);
+out.progress = jobProgress({ status: "running", committed_epochs: 2, expected_epochs: 5, permille: 400, stage: "deep_time", eta_s: 75, peak_rss_bytes: 18e6 });
+out.progressEpochs = jobProgress({ status: "running", committed_epochs: 1, expected_epochs: 4, permille: null, stage: null, eta_s: null, peak_rss_bytes: null });
+out.phrase = jobPhrase({ kind: "continue", status: "running", run_id: "r", committed_epochs: 2, expected_epochs: 5, permille: 400, stage: "deep_time", eta_s: 75, peak_rss_bytes: 18e6, started_unix_s: 1000 }, 1065 * 1000);
+out.validate = [
+  validateContinue({ run_id: "a", new_run_id: "a", extend_myr: 5, threads: 2 }) !== null,
+  validateContinue({ run_id: "a", new_run_id: "b", extend_myr: 5, threads: 2 }),
+  validateFork({ source_run_id: "a", run_id: "b", epoch: 1, threads: 2 }),
+  validateFork({ source_run_id: "a", run_id: "b", epoch: -1, threads: 2 }) !== null,
+  validateFork({ source_run_id: "a", run_id: "b", epoch: 1, threads: 2, co2_ppm: 0 }) !== null,
+];
+out.branch = branchRunId("x".repeat(200), "cont", new Date(2026, 0, 2, 3, 4, 5));
+out.bytes = [formatBytes(712e3), formatBytes(18e6), formatBytes(1.2e9)];
+console.log(JSON.stringify(out));
+"#;
+
+#[test]
+fn js_editor_estimate_share_codes_resume_and_fork_drive_the_interactive_server() {
+    // Wiring that holds even where node is missing.
+    let html = ui::INDEX.body;
+    for id in ["id=\"run-continue\"", "id=\"run-fork\"", "id=\"new-run\""] {
+        assert!(html.contains(id), "index.html lacks {id}");
+    }
+    let asset = |name: &str| ui::find(name).unwrap().body.to_string();
+    let app = asset("app.js");
+    assert!(
+        app.contains("runActionsPanel(")
+            && app.contains("jobProgress(")
+            && app.contains("openRunAction(")
+    );
+    let launcher = asset("run_launcher.js");
+    for needle in [
+        "api.editor()",
+        "api.estimate(",
+        "api.shareEncode(",
+        "api.shareDecode(",
+        "api.resumeJob(",
+        "api.forkJob(",
+    ] {
+        assert!(launcher.contains(needle), "run_launcher.js lacks {needle}");
+    }
+    let env = JobsEnv::new("js-editor");
+    coupled_store(&env.runs_root.join("coupled"));
+    let Some(node) = find_node() else {
+        eprintln!("node not on PATH: JS editor harness skipped");
+        return;
+    };
+    let dir = temp_root("js-editor");
+    for a in ui::ASSETS {
+        fs::write(dir.join(a.name), a.body).unwrap();
+    }
+    fs::write(dir.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    fs::write(dir.join("editor.mjs"), EDITOR_HARNESS).unwrap();
+    let out = std::process::Command::new(&node)
+        .current_dir(&dir)
+        .arg("editor.mjs")
+        .arg(format!("http://{}", env.addr()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "editor harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+    use serde_json::json;
+    let n = SpecOverrides::FIELDS.len();
+    assert_eq!(got["catalog"], json!([4, n, 5, "function"]));
+    assert_eq!(got["display"], json!(["h", 24, 86400]));
+    assert_eq!(got["obliquity"], json!([true, null]));
+    assert_eq!(
+        got["overrides"],
+        json!({ "overrides": { "rotation_period_s": 72000, "solar_constant_scale": 1.1, "live_dynamics": false }, "error": null })
+    );
+    assert!(
+        got["badOverride"]
+            .as_str()
+            .unwrap()
+            .contains("Orbital eccentricity"),
+        "{}",
+        got["badOverride"]
+    );
+    assert_eq!(
+        got["entries"],
+        json!({ "rotation_period_s": 20, "solar_constant_scale": 1.1, "live_dynamics": false })
+    );
+    assert_eq!(got["physical"], json!([true, false]));
+    assert_eq!(got["estimate"][0], 1536);
+    assert_eq!(got["estimate"][1], 13);
+    assert!(
+        got["estimatePhrase"]
+            .as_str()
+            .unwrap()
+            .starts_with("N=16: 1,536 cells"),
+        "{}",
+        got["estimatePhrase"]
+    );
+    assert_eq!(got["share"], json!([true, true, true]));
+    assert_eq!(got["shareBad"], json!([400, "InvalidConfig"]));
+    assert_eq!(got["resume"], json!(["resume", 5, "running"]));
+    assert_eq!(got["oneJob"], json!([true, true, true]));
+    assert_eq!(got["fork"], json!(["fork", 1, 3, "coupled"]));
+    assert_eq!(got["forkTypo"], json!([0, "Contract"]));
+    assert_eq!(got["forkMissing"], json!([0, "Contract"]));
+    assert_eq!(got["forkServer"], json!([400, "InvalidConfig"]));
+    assert_eq!(got["cont"], json!(["continue", "coupled", 2, 15]));
+    assert_eq!(got["launched"], json!(["launch", 72000, null]));
+    assert_eq!(
+        got["progress"],
+        json!({ "pct": 40, "stage": "deep_time", "detail": "deep time, ETA 1m 15s, peak RAM 18.0 MB" })
+    );
+    assert_eq!(
+        got["progressEpochs"],
+        json!({ "pct": 25, "stage": null, "detail": "" })
+    );
+    assert_eq!(
+        got["phrase"],
+        "Running continue r: epoch 2 / 5 (1:05, deep time, ETA 1m 15s, peak RAM 18.0 MB)"
+    );
+    assert_eq!(got["validate"], json!([true, null, null, true, true]));
+    let branch = got["branch"].as_str().unwrap();
+    assert!(
+        branch.len() == 128 && branch.ends_with("-cont-20260102-030405"),
+        "{branch}"
+    );
+    assert_eq!(got["bytes"], json!(["712 KB", "18.0 MB", "1.20 GB"]));
     let _ = fs::remove_dir_all(&dir);
 }

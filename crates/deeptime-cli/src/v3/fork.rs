@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `v3 fork`: an independent lineage branch (new `RunId`) from the checkpoint of an existing
-//! coupled run at `--epoch`, with explicit overrides, run forward to completion into
-//! `--out-store` (`deeptime_core::v3::fork_run`). The source store is only read.
+//! coupled run at `--epoch`, with explicit overrides, run forward to completion into the output
+//! store (`deeptime_core::v3::fork_run`). The source store is only read.
+//!
+//! The output store is `--out-store <dir>` or, equivalently, `--store <dir>` (the contract of
+//! Studio's child launcher, which appends `--store <runs_root>/<run_id>`); give exactly one.
+//! The overrides are the ones the checkpointed recipe carries: `--seed`, `--co2-ppm`,
+//! `--duration-myr` (a longer duration continues deep time) and `--solar-constant-scale`. A
+//! source built with spec or body overrides (`v3 run --spec-json`) cannot be forked, because the
+//! fork rebuilds the planet from the recipe alone; that is an explicit error. Live progress is
+//! written to `<out store>/progress.json` like `v3 run`.
 
 use super::args::Args;
 use super::coupled;
+use super::progress::ProgressWriter;
 use super::{CliError, CliResult, to_json};
 use deeptime_core::v3::{ForkOverrides, RunStore, fork_run};
 use deeptime_model::NoopObserver;
+use deeptime_studio::v3::spec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,25 +31,39 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
             "--from-store",
             "--epoch",
             "--out-store",
+            "--store",
             "--seed",
             "--co2-ppm",
             "--duration-myr",
+            "--solar-constant-scale",
             "--threads",
         ],
         &[],
     )?;
     let from = PathBuf::from(a.require("--from-store")?);
-    let out_path = PathBuf::from(a.require("--out-store")?);
+    let out_path = match (a.get("--out-store"), a.get("--store")) {
+        (Some(p), None) | (None, Some(p)) => PathBuf::from(p),
+        (Some(_), Some(_)) => {
+            return Err(CliError::new(
+                "give the output store once: --out-store or --store, not both",
+            ));
+        }
+        (None, None) => return Err(CliError::new("missing required flag --out-store")),
+    };
     let epoch: u64 = a.parse_req("--epoch")?;
     let overrides = ForkOverrides {
         seed: a.parse_opt("--seed")?,
         co2_ppm: a.parse_opt("--co2-ppm")?,
         duration_myr: a.parse_opt("--duration-myr")?,
-        solar_constant_scale: None,
+        solar_constant_scale: a.parse_opt("--solar-constant-scale")?,
     };
     let executor = coupled::executor(a.parse_opt("--threads")?)?;
 
     let source = coupled::open_existing_store(&from)?;
+    let physical = spec::stored_physical_overrides(&from)?;
+    if !physical.is_empty() {
+        return Err(spec::physical_resume_error(&from, &physical, "v3 fork").into());
+    }
     let available = source.checkpoint_epochs()?;
     if !available.contains(&epoch) {
         return Err(CliError::with_details(
@@ -63,11 +87,21 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
         .fork_parent
         .clone()
         .ok_or_else(|| CliError::new("forked recipe carries no fork lineage"))?;
+    let mut progress = ProgressWriter::new(&out_path, "fork", &recipe, epoch, started);
+    progress.set_run_id(engine.run_id().0.to_hex());
 
-    let driven = coupled::drive(&mut engine, None).map_err(coupled::engine_error)?;
+    let driven = coupled::drive_observed(&mut engine, None, &mut |ev| progress.on_drive(ev));
+    let driven = match driven {
+        Ok(d) => d,
+        Err(e) => {
+            let at = engine.state().epoch;
+            return Err(progress.fail(at, e));
+        }
+    };
     let (Some(report), Some(model)) = (&driven.report, &driven.final_model) else {
         return Err(CliError::new("fork did not run to completion"));
     };
+    progress.finish("completed", engine.state().epoch, None)?;
     let summary = coupled::completed_json(report, model)?;
     Ok(json!({
         "command": "fork",
@@ -83,6 +117,7 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
             "seed": overrides.seed,
             "co2_ppm": overrides.co2_ppm,
             "duration_myr": overrides.duration_myr,
+            "solar_constant_scale": overrides.solar_constant_scale,
         },
         "recipe": to_json!(&recipe),
         "epochs": driven.committed,
@@ -92,6 +127,7 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
         "lid_regime": summary["lid_regime"],
         "co2_ppm": summary["co2_ppm"],
         "live": summary["live"],
+        "progress": to_json!(progress.record()),
         "wall_ms": started.elapsed().as_secs_f64() * 1000.0,
     }))
 }
