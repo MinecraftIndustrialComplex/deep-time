@@ -7,17 +7,24 @@
 //! * `pack-client`: exports a slim Orbis `PlanetClient` bundle.
 //! * `bisect`: first divergent `(epoch, stage, field)` of two `StateHashLedger` files.
 //! * `bench`: per-stage wall time, allocation and RSS ledger (M0b Gate #7).
+//! * `serve`: starts the loopback-first Studio v3 HTTP server over a `runs_root` directory (D-10).
+//! * `experiment`: deterministic multi-run experiment manifest schema, runner, and A/B diff report.
+//! * `select-seed`: external offline D-02 Natural Wonders seed-selection wrapper.
 //!
 //! Every subcommand prints one JSON document to stdout and exits 0. A failure prints
-//! `{"error": "..."}` to stderr and exits 2. Nothing is retried or defaulted silently.
+//! `{"error": "..."}` (with optional `"details"`) to stderr and exits 2. Nothing is retried or
+//! defaulted silently.
 
 pub mod alloc;
 mod args;
 mod bench;
 mod bisect;
+mod experiment;
 mod fixture;
 mod inspect;
 mod pack;
+mod select_seed;
+mod serve;
 
 use deeptime_format::v3::ContainerProfile;
 use deeptime_model::{DeepTimeError, PlanetId};
@@ -30,35 +37,58 @@ use std::path::Path;
 const EXIT_FAILURE: i32 = 2;
 
 #[derive(Debug)]
-pub struct CliError(String);
+pub struct CliError {
+    message: String,
+    details: Option<Value>,
+}
 
 impl CliError {
     pub fn new(msg: impl Into<String>) -> Self {
-        Self(msg.into())
+        Self {
+            message: msg.into(),
+            details: None,
+        }
+    }
+
+    pub fn with_details(msg: impl Into<String>, details: Value) -> Self {
+        Self {
+            message: msg.into(),
+            details: Some(details),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match &self.details {
+            Some(details) => serde_json::json!({
+                "error": self.message,
+                "details": details,
+            }),
+            None => serde_json::json!({ "error": self.message }),
+        }
     }
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl From<DeepTimeError> for CliError {
     fn from(e: DeepTimeError) -> Self {
-        Self(e.to_string())
+        Self::new(e.to_string())
     }
 }
 
 impl From<std::io::Error> for CliError {
     fn from(e: std::io::Error) -> Self {
-        Self(format!("I/O error: {e}"))
+        Self::new(format!("I/O error: {e}"))
     }
 }
 
 impl From<serde_json::Error> for CliError {
     fn from(e: serde_json::Error) -> Self {
-        Self(format!("JSON error: {e}"))
+        Self::new(format!("JSON error: {e}"))
     }
 }
 
@@ -70,7 +100,10 @@ Deep Time v3 subcommands:
   deeptime-cli v3 inspect     --store <dir> [--epoch <u64>] [--bx <i64> --bz <i64> --proj cross_net|strip|cyl --circ <i64> [--sections 80|191]]
   deeptime-cli v3 pack-client --store <dir> --out <dir>
   deeptime-cli v3 bisect      --ledger-a <path.json> --ledger-b <path.json>
-  deeptime-cli v3 bench       [--face-res 16] [--json]";
+  deeptime-cli v3 bench       [--face-res 16] [--json]
+  deeptime-cli v3 serve       --runs-root <dir> [--bind 127.0.0.1] [--port 8643] [--max-cache-mb 512] [--allow-non-loopback] [--once-check]
+  deeptime-cli v3 experiment  --manifest <file.json> [--out-dir <dir>]
+  deeptime-cli v3 select-seed --require <wonder_class>[,...] --seed-start <u64> --max-seeds <usize> --out-store <dir> [--runner fixture-wonders|coupled-preset] [--profile planet|run]";
 
 /// Runs one v3 subcommand and returns the process exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -84,6 +117,9 @@ pub fn run(args: &[String]) -> i32 {
         "pack-client" => pack::run(rest).map(Output::Json),
         "bisect" => bisect::run(rest).map(Output::Json),
         "bench" => bench::run(rest),
+        "serve" => serve::run(rest),
+        "experiment" => experiment::run(rest).map(Output::Json),
+        "select-seed" => select_seed::run(rest).map(Output::Json),
         other => Err(CliError::new(format!(
             "unknown v3 subcommand '{other}'\n{USAGE}"
         ))),
@@ -95,7 +131,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("{}", serde_json::json!({ "error": e.to_string() }));
+            eprintln!("{}", e.to_json());
             EXIT_FAILURE
         }
     }
