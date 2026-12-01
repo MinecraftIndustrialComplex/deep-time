@@ -12,9 +12,10 @@ use super::{ui, wire};
 use deeptime_format::v3::dtva::{DtvaReader, Encoding, SECTION_VOLUME};
 use deeptime_format::v3::{ContainerProfile, ContainerStore};
 use deeptime_model::{
-    AdvectionRule, ContentHash, DenseFieldPlane, DiffSemantics, ErrorCode, FailureBundleHeader,
-    FieldBuffer, FieldDType, FieldDesc, FieldId, FrameClass, ProjectionKind, ReadModel,
-    Realization, RunId, SplitMergeRule, VerticalBudget,
+    AdvectionRule, AnchoredHeader, AnchoredKindId, CausalEvent, ContentHash, DenseFieldPlane,
+    DiffSemantics, ErrorCode, FailureBundleHeader, FieldBuffer, FieldDType, FieldDesc, FieldId,
+    FrameClass, ProjectionKind, ReadModel, Realization, RunId, SimEra, SplitMergeRule, StableId,
+    VerticalBudget,
 };
 use deeptime_synth::v3::{MaterialEvaluator, SectionContent, WorldProjection, two_age_specimen};
 use serde::de::DeserializeOwned;
@@ -3201,5 +3202,766 @@ fn js_map_renderer_bicubic_shoreline_planet_limbs_and_plate_overlay() {
     assert_eq!(ov["glow"], true);
     assert_eq!(ov["riftDashOnlyWhenPresent"], true);
     assert_eq!(ov["badShapeIgnored"], true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Merged v1 viewer features: events, anchored records, section, rock at depth
+// ---------------------------------------------------------------------------------------------
+
+const GEOLOGY: &str = "geology";
+/// Event id above 2^53, so a lossy JavaScript number would not survive the round trip.
+const TRENCH_EVENT: StableId = StableId(0xfedc_ba98_7654_3211);
+const MINERAL_ID: StableId = StableId(0x0bad_f00d_0000_0001);
+const VOLCANO_ID: StableId = StableId(0x0bad_f00d_0000_0002);
+const ORE_DIR: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// Two-age epoch 2 plus records and events of the coupled producers' own kinds: a trench event
+/// causing the skarn event, a mineral body (0x0005_0001) whose provenance names the trench, and
+/// a volcano (0x0002_0001) whose landform observation names it as its formation event.
+fn geology_model() -> (ReadModel, StableId, f64) {
+    let mut m = two_age_specimen(2).unwrap();
+    m.run_id = RunId(ContentHash::of_bytes(b"studio-test:geology"));
+    let t = m.events[0].sim_time_s - 1.0e13;
+    m.events.push(CausalEvent {
+        stable_id: TRENCH_EVENT,
+        kind: "tectonics.boundary_born.trench".to_string(),
+        era: SimEra::DeepTime,
+        epoch: 1,
+        sim_time_s: t,
+        pos_unit: Some([0.0, 0.05, 1.0]),
+        causes: Vec::new(),
+        payload: serde_json::json!({ "cells": 3 }),
+    });
+    m.events[0].causes.push(TRENCH_EVENT);
+    let cell = plane_cell(m.face_res, ORE_DIR) as usize;
+    let stack = &m.strata[cell];
+    let k = stack.truncation_index.min(stack.units.len()) - 1;
+    let host = stack.units[k].formation_id;
+    let host_t = f64::from(stack.units[k].remaining_thickness_m);
+    assert!(host_t > 6.0, "host unit too thin for the test lens");
+    let header = |id: StableId, kind: u32, footprint: f64| AnchoredHeader {
+        stable_id: id,
+        kind_id: AnchoredKindId(kind),
+        pos_unit: ORE_DIR,
+        tangent_east: [1.0, 0.0, 0.0],
+        birth_time_s: t,
+        death_time_s: None,
+        footprint_radius_m: footprint,
+        host_carrier_id: StableId(7),
+        era: SimEra::DeepTime,
+    };
+    m.anchored_headers
+        .push(header(MINERAL_ID, 0x0005_0001, 1_000.0));
+    m.anchored_payloads.insert(
+        MINERAL_ID,
+        serde_json::json!({
+            "kind": "porphyry_cu_au",
+            "host_formation_id": host.0,
+            "offset_m": 2.0,
+            "thickness_m": 3.0,
+            "original_tonnage_kg": 4.0e11,
+            "irreversible_eroded_kg": 0.0,
+            "parent_deposit_id": null,
+            "provenance": {
+                "source_event": TRENCH_EVENT.0,
+                "energy_driver": TRENCH_EVENT.0,
+                "pathway_structure": 99,
+                "trap_formation": host.0,
+                "preservation_note": "studio test lens",
+            },
+        }),
+    );
+    m.anchored_headers
+        .push(header(VOLCANO_ID, 0x0002_0001, 8_000.0));
+    m.anchored_payloads.insert(
+        VOLCANO_ID,
+        serde_json::json!({
+            "base_radius_m": 8000.0,
+            "landform_observation": {
+                "formation_event": TRENCH_EVENT.0,
+                "metrics": { "height_m": 1500.0 },
+            },
+        }),
+    );
+    (m, host, host_t)
+}
+
+fn save_geology(env: &Env) -> ReadModel {
+    let (m, _, _) = geology_model();
+    ContainerStore::create(env.root.join(GEOLOGY))
+        .unwrap()
+        .save_read_model(ContainerProfile::Run, &m)
+        .unwrap();
+    m
+}
+
+fn hex_id(id: StableId) -> String {
+    format!("{:016x}", id.0)
+}
+
+#[test]
+fn anchored_kinds_name_every_producer_kind() {
+    use deeptime_core::v3::export::{KIND_CANYON, KIND_ORE_DEPOSIT, KIND_TEPUI};
+    use deeptime_physics::landforms::common::{KIND_DUNE_ERG, KIND_VOLCANO};
+    assert_eq!(
+        anchored_kind(KIND_ORE_DEPOSIT),
+        ("mineral_body".to_string(), "mineral")
+    );
+    assert_eq!(
+        anchored_kind(KIND_VOLCANO),
+        ("volcano".to_string(), "landform")
+    );
+    assert_eq!(
+        anchored_kind(KIND_DUNE_ERG),
+        ("dune_erg".to_string(), "landform")
+    );
+    assert_eq!(anchored_kind(KIND_CANYON), ("canyon".to_string(), "wonder"));
+    assert_eq!(anchored_kind(KIND_TEPUI), ("tepui".to_string(), "wonder"));
+    assert_eq!(
+        anchored_kind(AnchoredKindId(0x0001_0001)),
+        ("ore_deposit".to_string(), "mineral")
+    );
+    assert_eq!(
+        anchored_kind(AnchoredKindId(0x0009_0009)),
+        ("kind_0x00090009".to_string(), "other")
+    );
+    let links = payload_links(&serde_json::json!({
+        "kind": "x",
+        "host_formation_id": 5,
+        "provenance": { "source_event": TRENCH_EVENT.0, "pathway_structure": 0 },
+        "landform_observation": { "formation_event": 17, "metrics": { "formation_event_count": 3 } },
+    }));
+    let got: Vec<(String, String)> = links.into_iter().map(|l| (l.role, l.stable_id)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("host_formation_id".to_string(), hex_id(StableId(5))),
+            ("formation_event".to_string(), hex_id(StableId(17))),
+            ("source_event".to_string(), hex_id(TRENCH_EVENT)),
+        ]
+    );
+}
+
+#[test]
+fn events_endpoint_publishes_the_causal_log_with_exact_ids_and_effects() {
+    let env = Env::new("events");
+    let m = save_geology(&env);
+    let (resp, raw): (EventsResponse, Value) =
+        env.json(&format!("/api/v3/runs/{GEOLOGY}/epochs/2/events"));
+    assert_keys::<EventsResponse>(&raw);
+    assert_keys::<EventRecordDto>(&raw["events"][0]);
+    assert_eq!(resp.epoch, 2);
+    assert_eq!(resp.event_count, m.events.len());
+    assert_eq!(resp.events.len(), 3);
+    // Ordered by epoch, then time: the trench predates the skarn it caused.
+    assert_eq!(resp.events[0].stable_id, hex_id(TRENCH_EVENT));
+    assert!(
+        resp.events
+            .windows(2)
+            .all(|w| (w[0].epoch, w[0].sim_time_s) <= (w[1].epoch, w[1].sim_time_s))
+    );
+    let trench = &resp.events[0];
+    assert_eq!(trench.domain, "tectonics");
+    let skarn = resp
+        .events
+        .iter()
+        .find(|e| e.kind == "mineral.skarn")
+        .unwrap();
+    assert_eq!(trench.effects, vec![skarn.stable_id.clone()]);
+    assert!(skarn.causes.contains(&hex_id(TRENCH_EVENT)));
+    assert!(trench.lat_deg.unwrap() > 0.0 && trench.lon_deg.unwrap().abs() < 1e-9);
+    let kinds: Vec<(&str, u64)> = resp
+        .kinds
+        .iter()
+        .map(|k| (k.kind.as_str(), k.count))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("mineral.ore_eroded", 1),
+            ("mineral.skarn", 1),
+            ("tectonics.boundary_born.trench", 1)
+        ]
+    );
+    // The epoch-1 snapshot of the plain run holds only its own event.
+    let (one, _): (EventsResponse, Value) =
+        env.json(&format!("/api/v3/runs/{RUN}/epochs/1/events"));
+    assert_eq!(one.event_count, 1);
+    env.error(&format!("/api/v3/runs/{GEOLOGY}/epochs/2/events?x=1"), 400);
+    env.error(&format!("/api/v3/runs/{GEOLOGY}/epochs/9/events"), 404);
+}
+
+#[test]
+fn anchored_endpoint_names_kinds_links_provenance_and_reports_status() {
+    let env = Env::new("anchored");
+    save_geology(&env);
+    let (resp, raw): (AnchoredResponse, Value) =
+        env.json(&format!("/api/v3/runs/{GEOLOGY}/epochs/2/anchored"));
+    assert_keys::<AnchoredResponse>(&raw);
+    assert_keys::<AnchoredRecordDto>(&raw["records"][0]);
+    let by_kind = |k: &str| resp.records.iter().find(|r| r.kind == k).unwrap();
+    // The fixture ore is tombstoned at epoch 2; the new records are alive.
+    assert_eq!(by_kind("ore_deposit").status, "tombstoned");
+    assert_eq!(by_kind("ore_deposit").family, "mineral");
+    assert_eq!(by_kind("dip_domain").family, "structure");
+    let mineral = by_kind("mineral_body");
+    assert_eq!(mineral.stable_id, hex_id(MINERAL_ID));
+    assert_eq!(mineral.status, "alive");
+    assert_eq!(mineral.cell, plane_cell(16, ORE_DIR));
+    assert!(mineral.lat_deg.abs() < 1e-9 && mineral.lon_deg.abs() < 1e-9);
+    let roles: Vec<(&str, &str)> = mineral
+        .links
+        .iter()
+        .map(|l| (l.role.as_str(), l.stable_id.as_str()))
+        .collect();
+    assert!(roles.contains(&("source_event", hex_id(TRENCH_EVENT).as_str())));
+    assert!(roles.contains(&("energy_driver", hex_id(TRENCH_EVENT).as_str())));
+    let volcano = by_kind("volcano");
+    assert_eq!(volcano.family, "landform");
+    assert_eq!(volcano.links[0].role, "formation_event");
+    assert_eq!(volcano.links[0].stable_id, hex_id(TRENCH_EVENT));
+    // The summary uses the same names (no more kind_0x... for producer kinds).
+    let (summary, _): (EpochSummary, Value) =
+        env.json(&format!("/api/v3/runs/{GEOLOGY}/epochs/2/summary"));
+    let names: Vec<&str> = summary
+        .anchored_counts
+        .iter()
+        .map(|c| c.kind.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "ore_deposit",
+            "dip_domain",
+            "intrusive_contact",
+            "volcano",
+            "mineral_body"
+        ]
+    );
+    assert_eq!(resp.counts, summary.anchored_counts);
+    assert!(summary.radius_m > 6.0e6 && summary.radius_m < 6.5e6);
+}
+
+#[test]
+fn section_cuts_strata_interior_and_lenses_along_the_great_circle() {
+    let env = Env::new("section");
+    let m = save_geology(&env);
+    let (_, host, host_t) = geology_model();
+    let target =
+        format!("/api/v3/runs/{GEOLOGY}/epochs/2/section?lat0=-3&lon0=-4&lat1=3&lon1=4&n=33");
+    let (s, raw): (SectionResponse, Value) = env.json(&target);
+    assert_keys::<SectionResponse>(&raw);
+    assert_keys::<SectionColumnDto>(&raw["columns"][0]);
+    assert_eq!(s.n, 33);
+    assert_eq!(s.columns.len(), 33);
+    let r = m.body_params.radius_m;
+    assert_eq!(s.radius_m, r);
+    // Endpoints and the arc length of the shorter great circle.
+    let a = [(-3f64).to_radians(), (-4f64).to_radians()];
+    let b = [3f64.to_radians(), 4f64.to_radians()];
+    let cosd = a[0].sin() * b[0].sin() + a[0].cos() * b[0].cos() * (b[1] - a[1]).cos();
+    assert!((s.length_m - cosd.acos() * r).abs() < 1.0, "{}", s.length_m);
+    assert!((s.columns[0].lat_deg + 3.0).abs() < 1e-9);
+    assert!((s.columns[32].lon_deg - 4.0).abs() < 1e-9);
+    assert!((s.columns[32].distance_m - s.length_m).abs() < 1e-6);
+    let elev_id = m
+        .field_catalog
+        .get_by_name("surface.elevation_m")
+        .unwrap()
+        .id;
+    let FieldBuffer::F32(elev) = &m.fields[&elev_id].buffer else {
+        panic!("elevation is F32");
+    };
+    let mut ids = BTreeSet::new();
+    for c in &s.columns {
+        assert_eq!(c.elevation_m, Some(f64::from(elev[c.cell as usize])));
+        assert_eq!(
+            c.moho_depth_m,
+            f64::from(m.interior[c.cell as usize].moho_depth_m)
+        );
+        // Units are top down and contiguous, and match the cell's surviving stack.
+        let stack = &m.strata[c.cell as usize];
+        let want: Vec<u16> = stack.units[..stack.truncation_index.min(stack.units.len())]
+            .iter()
+            .rev()
+            .filter(|u| u.remaining_thickness_m > 0.0)
+            .map(|u| u.material_id.0)
+            .collect();
+        let got: Vec<u16> = c.units.iter().map(|u| u.material_id).collect();
+        assert_eq!(got, want);
+        let mut top = 0.0;
+        for u in &c.units {
+            assert!((u.top_depth_m - top).abs() < 1e-9);
+            top += u.thickness_m;
+            ids.insert(u.material_id);
+        }
+    }
+    let listed: BTreeSet<u16> = s.materials.iter().map(|x| x.id).collect();
+    assert_eq!(listed, ids);
+    // The mineral lens sits in its host unit: offset 2 m and thickness 3 m above the unit base.
+    let lens = s
+        .features
+        .iter()
+        .find(|f| f.kind == "mineral_body")
+        .unwrap();
+    let col = &s.columns[16];
+    assert_eq!(col.cell, plane_cell(m.face_res, ORE_DIR));
+    let unit = col
+        .units
+        .iter()
+        .find(|u| u.formation_id == hex_id(host))
+        .unwrap();
+    assert_eq!(unit.thickness_m, host_t);
+    let base = unit.top_depth_m + unit.thickness_m;
+    assert!((lens.top_depth_m.unwrap() - (base - 5.0)).abs() < 1e-9);
+    assert!((lens.bottom_depth_m.unwrap() - (base - 2.0)).abs() < 1e-9);
+    assert!(lens.off_line_m < 1.0);
+    assert!((lens.distance_m - 0.5 * s.length_m).abs() < 1.0);
+    assert!(s.features.iter().any(|f| f.kind == "volcano"));
+    assert!(s.features.iter().all(|f| f.status != "unborn"));
+    // Domains and refusals.
+    let base_q = format!("/api/v3/runs/{GEOLOGY}/epochs/2/section");
+    for bad in [
+        "?lat0=1&lon0=2&lat1=1&lon1=2",
+        "?lat0=10&lon0=20&lat1=-10&lon1=-160",
+        "?lat0=0&lon0=0&lat1=1&lon1=1&n=1",
+        "?lat0=0&lon0=0&lat1=1&lon1=1&n=2049",
+        "?lat0=91&lon0=0&lat1=1&lon1=1",
+        "?lat0=0&lon0=0&lat1=1",
+        "?lat0=0&lon0=0&lat1=1&lon1=1&depth=3",
+    ] {
+        env.error(&format!("{base_q}{bad}"), 400);
+    }
+    let (short, _): (SectionResponse, Value) =
+        env.json(&format!("{base_q}?lat0=0&lon0=0&lat1=0&lon1=1"));
+    assert_eq!(short.n, DEFAULT_SECTION_SAMPLES);
+}
+
+#[test]
+fn rock_at_depth_walks_strata_then_basement_then_the_interior() {
+    let env = Env::new("rock");
+    let m = save_geology(&env);
+    let get = |d: &str| -> RockAtDepthResponse {
+        let (r, raw): (RockAtDepthResponse, Value) = env.json(&format!(
+            "/api/v3/runs/{GEOLOGY}/epochs/2/rock_at_depth?depth_m={d}"
+        ));
+        assert_keys::<RockAtDepthResponse>(&raw);
+        r
+    };
+    let top = get("0");
+    assert_eq!(top.values.len(), m.cell_count());
+    assert_eq!(top.cell_order, CELL_ORDER);
+    for (c, v) in top.values.iter().enumerate() {
+        let want = m.strata[c]
+            .top_material()
+            .map_or(wire::WIRE_BASEMENT, |id| id.0);
+        assert_eq!(*v, want, "cell {c}");
+    }
+    let total: u64 = top.classes.iter().map(|k| k.cells).sum();
+    assert_eq!(total, m.cell_count() as u64);
+    assert!(
+        top.classes
+            .iter()
+            .all(|k| k.key.starts_with("deeptime:") || k.family == "interior")
+    );
+    // Below the deepest Moho (and the deepest strata) every cell is mantle; at 4,000 km, core.
+    let moho_max = m
+        .interior
+        .iter()
+        .map(|i| f64::from(i.moho_depth_m))
+        .fold(0.0, f64::max);
+    let strata_max = m
+        .strata
+        .iter()
+        .map(|s| s.total_remaining_thickness_m())
+        .fold(0.0, f64::max);
+    assert!(
+        strata_max < moho_max,
+        "fixture strata {strata_max} m reach the Moho"
+    );
+    let deep = get(&format!("{}", moho_max + 1000.0));
+    assert!(deep.values.iter().all(|v| *v == wire::WIRE_MANTLE));
+    assert_eq!(deep.classes.len(), 1);
+    assert_eq!(deep.classes[0].key, "mantle");
+    let core = get("4000000");
+    assert!(
+        core.values
+            .iter()
+            .all(|v| *v == wire::WIRE_OUTER_CORE || *v == wire::WIRE_INNER_CORE)
+    );
+    assert_eq!(core.classes[0].family, "interior");
+    for bad in ["-1", "nan", "inf"] {
+        env.error(
+            &format!("/api/v3/runs/{GEOLOGY}/epochs/2/rock_at_depth?depth_m={bad}"),
+            400,
+        );
+    }
+    env.error(
+        &format!("/api/v3/runs/{GEOLOGY}/epochs/2/rock_at_depth"),
+        400,
+    );
+}
+
+#[test]
+fn schema_publishes_the_merged_v1_endpoints() {
+    let s = schema();
+    for (path, ty) in [
+        (
+            "/api/v3/runs/{run_id}/epochs/{epoch}/events",
+            "EventsResponse",
+        ),
+        (
+            "/api/v3/runs/{run_id}/epochs/{epoch}/anchored",
+            "AnchoredResponse",
+        ),
+        (
+            "/api/v3/runs/{run_id}/epochs/{epoch}/section",
+            "SectionResponse",
+        ),
+        (
+            "/api/v3/runs/{run_id}/epochs/{epoch}/rock_at_depth",
+            "RockAtDepthResponse",
+        ),
+    ] {
+        let e = s.endpoints.iter().find(|e| e.path == path).unwrap();
+        assert_eq!(e.method, "GET");
+        assert_eq!(e.response_type, ty);
+        assert!(s.types.iter().any(|t| t.name == ty), "{ty}");
+    }
+    let sec = s
+        .endpoints
+        .iter()
+        .find(|e| e.path.ends_with("/section"))
+        .unwrap();
+    let names: Vec<&str> = sec.query.iter().map(|q| q.name.as_str()).collect();
+    assert_eq!(names, ["lat0", "lon0", "lat1", "lon1", "n"]);
+    assert!(!sec.query[4].required);
+    let summary = s.types.iter().find(|t| t.name == "EpochSummary").unwrap();
+    assert!(summary.fields.iter().any(|f| f.name == "radius_m"));
+}
+
+/// Node harness of the merged v1 features: the client calls the four new endpoints against the
+/// live server, then the pure helpers and the DOM-built panels run on a minimal fake DOM.
+const MERGED_HARNESS: &str = r##"
+class FakeNode {
+  constructor(tag) {
+    this.tagName = tag; this.children = []; this.attrs = {}; this.dataset = {}; this.style = {};
+    this.listeners = {}; this.className = ""; this.ownText = ""; this.hidden = false;
+    this.clientWidth = 400; this.clientHeight = 300; this.width = 0; this.height = 0;
+  }
+  appendChild(c) { this.children.push(c); return c; }
+  replaceChildren(...c) { this.children = [...c]; }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
+  querySelector() { return null; }
+  getContext() { return recCtx; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 300 }; }
+  get textContent() { return this.ownText + this.children.map((c) => c.textContent).join(" "); }
+  set textContent(v) { this.children = []; this.ownText = String(v); }
+}
+const ctxCalls = [];
+const recCtx = new Proxy({}, {
+  get(t, k) {
+    if (k === "createImageData") return (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+    if (k === "createRadialGradient" || k === "createLinearGradient") return () => ({ addColorStop() {} });
+    return (...args) => ctxCalls.push([k, ...args]);
+  },
+  set(t, k, v) { ctxCalls.push([`=${String(k)}`, v]); return true; },
+});
+globalThis.Node = FakeNode;
+globalThis.document = {
+  createElement: (t) => new FakeNode(t),
+  createTextNode: (t) => { const n = new FakeNode("#text"); n.ownText = String(t); return n; },
+};
+globalThis.ResizeObserver = class { observe() {} };
+globalThis.requestAnimationFrame = () => 0;
+globalThis.window = { devicePixelRatio: 1 };
+
+const { ApiClient } = await import("./api_client.js");
+const L = await import("./legends.js");
+const E = await import("./events.js");
+const S = await import("./sites.js");
+const X = await import("./section_view.js");
+const { Viewport } = await import("./viewport.js");
+const { categorical } = await import("./colormaps.js");
+
+const [base, run] = process.argv.slice(2);
+const api = new ApiClient(base);
+await api.bootstrap();
+const out = {};
+const summary = await api.summary(run, 2);
+const events = await api.events(run, 2);
+const anchored = await api.anchored(run, 2);
+const section = await api.section(run, 2, { lat0: -3, lon0: -4, lat1: 3, lon1: 4, n: 33 });
+const rock = await api.rockAtDepth(run, 2, 0);
+out.counts = [events.event_count, anchored.records.length, section.columns.length, rock.values.length];
+const byId = new Map(events.events.map((e) => [e.stable_id, e]));
+const trench = events.events.find((e) => e.kind === "tectonics.boundary_born.trench");
+const skarn = events.events.find((e) => e.kind === "mineral.skarn");
+out.trench = trench.stable_id;
+
+// Cause chain, histogram, markers, names and colours.
+out.chain = E.causeChain(byId, skarn.stable_id, 4).map((r) => [r.id === trench.stable_id ? "trench" : r.event ? r.event.kind : "record", r.depth]);
+const hist = E.epochHistogram(events.events, [1, 2]);
+out.hist = [[...hist.counts.get(1).entries()].sort(), [...hist.counts.get(2).entries()].sort(), hist.max];
+const marks = E.eventMarks(events.events, 2, { selected: trench.stable_id });
+out.marks = marks.map((m) => [m.fresh, m.selected, Math.round(m.alpha * 100)]).sort();
+out.marksHidden = E.eventMarks(events.events, 2, { hidden: new Set(["mineral"]) }).length;
+out.names = [E.prettyKind("tectonics.boundary_born.ridge"), E.kindColour("tectonics.boundary_ended.ridge"), E.domainOf("mantle.plume_birth"), E.latLonText(null, null)];
+
+// Panels on the fake DOM: the event card and the site card with Why here.
+const pane = new FakeNode("div");
+const panel = new E.EventsPanel(pane, { onSelect() {}, onSite() {}, onLookAt() {}, onJump() {}, onFilter() {}, onShowMap() {}, siteName: () => null });
+panel.setData(events, 2);
+const card = panel.eventCard(skarn.stable_id).textContent;
+out.eventCard = [card.includes("Caused by (2)"), card.includes("Boundary born / trench"), pane.textContent.includes("3 of 3 events up to epoch 2")];
+
+const sites = new S.SitesOverlay();
+sites.setData(anchored);
+const mineral = anchored.records.find((r) => r.kind === "mineral_body");
+const volcano = anchored.records.find((r) => r.kind === "volcano");
+out.symbol = [S.symbolKey(mineral), S.symbolOf(S.symbolKey(mineral)).shape, S.symbolOf("kind_0x00090009").shape, S.tonnageText(S.tonnes(mineral))];
+out.visible = [sites.visible().length];
+sites.showDead = true;
+out.visible.push(sites.visible().length);
+sites.showDead = false;
+out.legend = sites.legend().map((g) => [g.group, g.rows.map((r) => r.label)]);
+const siteText = S.siteCard(mineral, {
+  eventsById: byId, sitesById: sites.byId, simTimeS: summary.sim_time_s,
+  onEvent() {}, onSite() {}, onLookAt() {}, onSection() {},
+}).textContent;
+out.siteCard = [siteText.includes("Why here?"), siteText.includes("Boundary born / trench"), siteText.includes("400 Mt"), siteText.includes("studio test lens")];
+out.volcanoWhy = S.siteCard(volcano, { eventsById: byId, sitesById: sites.byId, simTimeS: summary.sim_time_s, onEvent() {}, onSite() {}, onLookAt() {}, onSection() {} }).textContent.includes("Boundary born / trench");
+out.hover = S.hoverText(mineral, summary.sim_time_s);
+const legendRoot = new FakeNode("div");
+S.renderSitesLegend(legendRoot, sites, () => {});
+out.legendText = legendRoot.textContent.includes("Porphyry Cu-Au");
+// Drawing and hit tests with a flat projection of the front hemisphere.
+sites.on = true;
+const view = { px: 1, radiusM: summary.radius_m, project: (d) => (d[2] > 0 ? [100 + 400 * d[0], 100 - 400 * d[1]] : null), polyline() {} };
+sites.draw(recCtx, view);
+out.hit = [sites.hit(100, 100) === mineral.stable_id, sites.hit(300, 300)];
+sites.toggle(S.symbolKey(mineral), true);
+out.solo = sites.visible().map((r) => r.kind);
+sites.hidden = new Set();
+const p = [0.6, 0.0, 0.8];
+const q = S.offsetDir(p, 0.1, 1.0);
+out.offset = Math.acos(p[0] * q[0] + p[1] * q[1] + p[2] * q[2]);
+
+// Section helpers and the section view.
+const gc = X.greatCircle(-3, -4, 3, 4, 8);
+const a0 = E.dirOf(-3, -4);
+const b1 = E.dirOf(3, 4);
+out.gc = [gc.length, Math.max(...gc.map((d) => Math.abs(Math.hypot(...d) - 1))), Math.hypot(gc[0][0] - a0[0], gc[0][1] - a0[1], gc[0][2] - a0[2]), Math.hypot(gc[8][0] - b1[0], gc[8][1] - b1[1], gc[8][2] - b1[2])];
+const col = section.columns[16];
+const surf = col.elevation_m;
+const sb = X.strataBottom(col);
+out.layers = [
+  X.materialAt(col, surf + 10, section.radius_m).what,
+  X.materialAt(col, surf - 0.5, section.radius_m).unit.material_id === col.units[0].material_id,
+  X.materialAt(col, surf - sb - 1, section.radius_m).what,
+  X.materialAt(col, surf - col.moho_depth_m - 1, section.radius_m).what,
+  X.materialAt(col, -section.radius_m * 0.9, section.radius_m).what,
+];
+out.surfaceIsSea = surf < 0;
+const secRoot = new FakeNode("div");
+const sv = new X.SectionView(secRoot, { onTool() {}, onClear() {}, onExpand() {} });
+ctxCalls.length = 0;
+sv.setData(section);
+out.sectionDraw = [ctxCalls.some((c) => c[0] === "putImageData"), sv.meta.textContent.includes("stretched"), secRoot.textContent.includes("features near the line")];
+sv.hover({ clientX: 200, clientY: 150 });
+out.sectionHover = sv.read.textContent.includes("km");
+for (const r of Object.keys(X.RANGES)) { sv.range = r; sv.draw(); }
+
+// Named palettes.
+const kop = L.paletteFor("climate.koppen_class");
+const prov = L.paletteFor("structure.province_class");
+const bnd = L.paletteFor("tectonics.boundary_class");
+const rp = L.rockPalette(summary.materials);
+out.palettes = [kop.label(14), kop.rgb(14), kop.label(30), prov.label(3), bnd.label(2), bnd.label(0), rp.label(0xfffa), L.materialName("deeptime:black_shale"), L.paletteFor("surface.elevation_m")];
+out.rows = L.categoryRows(Float64Array.from([1, 1, 2, NaN]), kop).map((r) => [r.code, r.cells, r.label]);
+const graniteId = summary.materials.find((m) => m.key === "deeptime:granite").id;
+out.granite = rp.rgb(graniteId);
+out.rockLabels = rock.classes.every((c) => rp.label(c.code) !== null);
+
+// Viewport: the palette replaces hashed colours and names the class under the pointer;
+// overlays get the projection and the CSS-pixel scale.
+const fakeCanvas = new FakeNode("canvas");
+fakeCanvas.clientWidth = 200;
+fakeCanvas.clientHeight = 200;
+fakeCanvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 200 });
+const vp = new Viewport(fakeCanvas, fakeCanvas, {});
+vp.setMode("equirect");
+const n = summary.face_res;
+const codes = new Float64Array(6 * n * n).fill(14);
+vp.setSource({ values: codes, faceRes: n, key: "koppen", unit: "1", kind: "categorical", palette: kop });
+out.vpRgb = [...vp.cellRgb.slice(0, 3)];
+const info = vp.probeAt(100, 100);
+out.vpText = info.text;
+out.vpXY = [info.x, info.y];
+vp.setSource({ values: codes, faceRes: n, key: "koppen", unit: "1", kind: "categorical" });
+out.vpHashed = [...vp.cellRgb.slice(0, 3)].join(",") === categorical(14).join(",");
+const seen = [];
+vp.addOverlay({ draw(ctx, v) { seen.push([v.px, typeof v.project, typeof v.polyline, v.mode]); v.polyline([E.dirOf(0, 0), E.dirOf(0, 10)]); } });
+const lay = vp.layout(200, 200);
+vp.drawOverlay(recCtx, lay, vp.basis(), 2);
+out.overlay = seen;
+vp.frame = { lay, B: vp.basis(), step: 2, dpr: 1 };
+const sc = vp.screenOf(E.dirOf(0, 0));
+const dp = vp.dirToPixel(E.dirOf(0, 0), lay, vp.basis());
+out.screenOf = [sc[0] === dp[0] * 2, sc[1] === dp[1] * 2];
+console.log(JSON.stringify(out));
+"##;
+
+#[test]
+fn js_merged_v1_features_drive_the_new_endpoints_and_panels() {
+    // Wiring that holds even where node is missing.
+    let html = ui::INDEX.body;
+    for id in [
+        "id=\"opt-events\"",
+        "id=\"opt-sites\"",
+        "id=\"tool-mode\"",
+        "id=\"rock-depth\"",
+        "id=\"tp-hist\"",
+        "id=\"tab-section\"",
+        "id=\"tab-events\"",
+        "id=\"tab-run\"",
+        "id=\"help-modal\"",
+        "id=\"cat-legend\"",
+        "id=\"sites-legend\"",
+        "id=\"map-tip\"",
+    ] {
+        assert!(html.contains(id), "index.html lacks {id}");
+    }
+    let app = ui::find("app.js").unwrap().body;
+    for want in [
+        "p.set(\"events\", \"1\")",
+        "p.set(\"sites\", \"1\")",
+        "p.set(\"sec\",",
+        "p.set(\"depth\",",
+        "this.api.events(",
+        "this.api.anchored(",
+        "this.api.section(",
+        "this.api.rockAtDepth(",
+        "paletteFor(",
+        "SHORTCUTS",
+    ] {
+        assert!(app.contains(want), "app.js lacks {want}");
+    }
+
+    let Some(node) = find_node() else {
+        eprintln!("node not on PATH: JS merged-feature harness skipped");
+        return;
+    };
+    let env = Env::new("js-merged");
+    save_geology(&env);
+    let dir = temp_root("js-merged");
+    for a in ui::ASSETS {
+        fs::write(dir.join(a.name), a.body).unwrap();
+    }
+    fs::write(dir.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    fs::write(dir.join("merged.mjs"), MERGED_HARNESS).unwrap();
+    let out = std::process::Command::new(&node)
+        .current_dir(&dir)
+        .arg("merged.mjs")
+        .arg(format!("http://{}", env.addr()))
+        .arg(GEOLOGY)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "merged harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+    eprintln!("merged harness: {got}");
+    let (m, _, _) = geology_model();
+    let f = |v: &Value| v.as_f64().unwrap();
+
+    assert_eq!(got["counts"], serde_json::json!([3, 5, 33, m.cell_count()]));
+    // 64-bit ids survive the browser exactly.
+    assert_eq!(got["trench"], hex_id(TRENCH_EVENT));
+    assert_eq!(
+        got["chain"],
+        serde_json::json!([["mineral.skarn", 0], ["record", 1], ["trench", 1]])
+    );
+    assert_eq!(
+        got["hist"],
+        serde_json::json!([[["mineral", 1], ["tectonics", 1]], [["mineral", 1]], 2])
+    );
+    assert_eq!(
+        got["marks"],
+        serde_json::json!([[false, false, 92], [false, true, 100], [true, false, 100]])
+    );
+    assert_eq!(got["marksHidden"], 1);
+    assert_eq!(
+        got["names"],
+        serde_json::json!(["Boundary born / ridge", "#8a8f98", "mantle", "planet-wide"])
+    );
+    assert_eq!(got["eventCard"], serde_json::json!([true, true, true]));
+    assert_eq!(
+        got["symbol"],
+        serde_json::json!(["mineral:porphyry_cu_au", "tri", "circle", "400 Mt"])
+    );
+    // The tombstoned fixture ore is hidden until "ended" is ticked.
+    assert_eq!(got["visible"], serde_json::json!([4, 5]));
+    assert_eq!(
+        got["legend"],
+        serde_json::json!([
+            ["Minerals", ["Porphyry Cu-Au"]],
+            ["Landforms", ["Volcano"]],
+            ["Structure", ["Dip domain", "Intrusive contact"]]
+        ])
+    );
+    assert_eq!(got["siteCard"], serde_json::json!([true, true, true, true]));
+    assert_eq!(got["volcanoWhy"], true);
+    assert!(got["hover"].as_str().unwrap().contains("Porphyry Cu-Au"));
+    assert_eq!(got["legendText"], true);
+    assert_eq!(got["hit"], serde_json::json!([true, null]));
+    assert_eq!(got["solo"], serde_json::json!(["mineral_body"]));
+    assert!((f(&got["offset"]) - 0.1).abs() < 1e-12);
+    let gc = &got["gc"];
+    assert_eq!(gc[0], 9);
+    assert!(f(&gc[1]) < 1e-12 && f(&gc[2]) < 1e-12 && f(&gc[3]) < 1e-12);
+    let layers = &got["layers"];
+    let above = if got["surfaceIsSea"] == true {
+        "sea"
+    } else {
+        "air"
+    };
+    assert_eq!(layers[0], above);
+    assert_eq!(layers[1], true);
+    assert_eq!(layers[2], "crystalline basement");
+    assert_eq!(layers[3], "lithospheric mantle");
+    assert_eq!(layers[4], "inner core");
+    assert_eq!(got["sectionDraw"], serde_json::json!([true, true, true]));
+    assert_eq!(got["sectionHover"], true);
+    assert_eq!(
+        got["palettes"],
+        serde_json::json!([
+            "Cfb",
+            [100, 255, 80],
+            "Ocean",
+            "Orogen",
+            "Trench",
+            "Plate interior",
+            "Mantle",
+            "black shale",
+            null
+        ])
+    );
+    assert_eq!(got["rows"], serde_json::json!([[1, 2, "Am"], [2, 1, "Aw"]]));
+    assert_eq!(got["granite"], serde_json::json!([244, 163, 180]));
+    assert_eq!(got["rockLabels"], true);
+    assert_eq!(got["vpRgb"], serde_json::json!([100, 255, 80]));
+    assert_eq!(got["vpText"], "Cfb (code 14)");
+    assert_eq!(got["vpXY"], serde_json::json!([100, 100]));
+    assert_eq!(got["vpHashed"], true);
+    assert_eq!(
+        got["overlay"],
+        serde_json::json!([[0.5, "function", "function", "equirect"]])
+    );
+    assert_eq!(got["screenOf"], serde_json::json!([true, true]));
     let _ = fs::remove_dir_all(&dir);
 }

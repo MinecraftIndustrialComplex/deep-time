@@ -413,6 +413,7 @@ dependencies = [
  "deeptime-format",
  "deeptime-live",
  "deeptime-model",
+ "deeptime-physics",
  "deeptime-synth",
  "png",
  "serde",

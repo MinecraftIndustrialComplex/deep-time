@@ -187,6 +187,22 @@ export class ApiClient {
     }
     return { chunk, bytes: buf.byteLength, target };
   }
+  /** Causal event log of a snapshot, with causes and effects as hex ids. */
+  events(runId, epoch) {
+    return this.json("/api/v3/runs/{run_id}/epochs/{epoch}/events", { run_id: runId, epoch });
+  }
+  /** Every anchored record (deposits, landforms, wonders) at the snapshot time. */
+  anchored(runId, epoch) {
+    return this.json("/api/v3/runs/{run_id}/epochs/{epoch}/anchored", { run_id: runId, epoch });
+  }
+  /** Cross-section along the shorter great circle: q = { lat0, lon0, lat1, lon1, n? }. */
+  section(runId, epoch, q) {
+    return this.json("/api/v3/runs/{run_id}/epochs/{epoch}/section", { run_id: runId, epoch }, q);
+  }
+  /** Rock code of every cell at depth_m below the solid surface (values: plain numbers). */
+  rockAtDepth(runId, epoch, depthM) {
+    return this.json("/api/v3/runs/{run_id}/epochs/{epoch}/rock_at_depth", { run_id: runId, epoch }, { depth_m: depthM });
+  }
   diff(q) {
     return this.json("/api/v3/diff", {}, q);
   }

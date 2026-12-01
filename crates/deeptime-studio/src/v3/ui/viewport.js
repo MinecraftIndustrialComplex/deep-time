@@ -18,6 +18,13 @@
 // an optional vector overlay of tectonics.boundary_class lines (plates.js) drawn on top of the
 // raster, so it never changes a map pixel's sampled value. The inner render loop writes straight
 // into the ImageData buffer and allocates nothing per pixel.
+//
+// Overlays (merged v1 features): addOverlay({ draw(ctx, view) }) layers vector drawings over the
+// raster after the plate lines: event markers (events.js), deposit and wonder pins (sites.js)
+// and the cross-section line (section_view.js). view.project(dir) gives overlay coordinates,
+// view.px is overlay units per CSS pixel, view.polyline(dirs, fill) strokes a seam-safe path,
+// and screenOf(dir) gives CSS pixels for hit tests. Categorical sources may carry a named
+// palette (legends.js) that replaces the hashed qualitative colours and names each class.
 
 import { colorInto, colorOf, displayRange, drawColorbar, fmt, NO_DATA, styleFor } from "./colormaps.js";
 import { planetLook } from "./planets.js";
@@ -65,6 +72,10 @@ export class Viewport {
     this.look = planetLook("earth");
     this.plates = null;
     this.markers = [];
+    this.overlays = [];
+    this.frame = null;
+    this.radiusM = null;
+    this.spin = false;
     this.highlight = null;
     this.drag = null;
     this.pending = false;
@@ -117,8 +128,9 @@ export class Viewport {
     this.range = [lo, hi];
     const n = src.values.length;
     const rgb = new Uint8ClampedArray(n * 3);
+    const pal = style.kind === "categorical" && src.palette ? src.palette : null;
     for (let i = 0; i < n; i++) {
-      const c = colorOf(style, src.values[i], lo, hi);
+      const c = (pal && pal.rgb(src.values[i])) || colorOf(style, src.values[i], lo, hi);
       rgb[i * 3] = c[0];
       rgb[i * 3 + 1] = c[1];
       rgb[i * 3 + 2] = c[2];
@@ -210,6 +222,45 @@ export class Viewport {
   setMode(mode) {
     this.mode = mode;
     this.requestRender();
+  }
+
+  /** Adds a vector overlay { draw(ctx, view) } drawn after the plate lines, in order. */
+  addOverlay(o) {
+    this.overlays.push(o);
+    this.requestRender();
+    return o;
+  }
+
+  /** Planet radius in metres, for overlays that draw geodesic footprints. */
+  setRadius(m) {
+    this.radiusM = Number.isFinite(m) && m > 0 ? m : null;
+  }
+
+  /** CSS pixel position (relative to the canvas) of a direction in the last frame, or null. */
+  screenOf(dir) {
+    const f = this.frame;
+    if (!f) return null;
+    const p = this.dirToPixel(dir, f.lay, f.B);
+    return p ? [(p[0] * f.step) / f.dpr, (p[1] * f.step) / f.dpr] : null;
+  }
+
+  /** Spin: the globe turns slowly eastward until switched off or dragged (v1, key O). */
+  setSpin(on) {
+    this.spin = !!on;
+    if (this.spin && !this.spinTimer) {
+      let last = performance.now();
+      const tick = (now) => {
+        if (!this.spin) {
+          this.spinTimer = null;
+          return;
+        }
+        this.lon0 -= ((now - last) / 1000) * 0.18;
+        last = now;
+        if (this.mode === "globe") this.requestRender();
+        this.spinTimer = requestAnimationFrame(tick);
+      };
+      this.spinTimer = requestAnimationFrame(tick);
+    }
   }
 
   /** Markers: [{ dir, kind: "probe" | "failure", label }]. */
@@ -337,6 +388,7 @@ export class Viewport {
     ctx.imageSmoothingEnabled = this.lowRes && this.smooth;
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(off, 0, 0, w * step, h * step);
+    this.frame = { lay, B, step, dpr };
     ctx.save();
     ctx.scale(step, step);
     this.drawOverlay(ctx, lay, B, step);
@@ -549,6 +601,37 @@ export class Viewport {
       }
     }
     if (this.plates) this.drawPlates(ctx, lay, B, step);
+    if (this.overlays.length) {
+      const dpr = window.devicePixelRatio || 1;
+      const span = this.mode === "globe" ? 2 * lay.r : this.mode === "equirect" ? lay.mw / 2 : lay.mw / 4;
+      const view = {
+        mode: this.mode,
+        px: dpr / step,
+        radiusM: this.radiusM,
+        project: (d) => this.dirToPixel(d, lay, B),
+        // Seam-safe path: a jump longer than a quarter of the map is a wrap or a net gap.
+        polyline: (dirs, fill = false) => {
+          ctx.beginPath();
+          let last = null;
+          let pen = false;
+          for (const d of dirs) {
+            const p = this.dirToPixel(d, lay, B);
+            if (!p || (last && Math.hypot(p[0] - last[0], p[1] - last[1]) > span * 0.5)) {
+              pen = false;
+              last = p;
+              if (!p) continue;
+            }
+            if (pen) ctx.lineTo(p[0], p[1]);
+            else ctx.moveTo(p[0], p[1]);
+            pen = true;
+            last = p;
+          }
+          if (fill) ctx.fill();
+          ctx.stroke();
+        },
+      };
+      for (const o of this.overlays) o.draw(ctx, view);
+    }
     if (this.mode === "globe" && !this.atmosphere) {
       ctx.strokeStyle = "rgba(160,190,220,0.35)";
       ctx.beginPath();
@@ -672,14 +755,17 @@ export class Viewport {
     const dir = this.pixelToDir(x, y, this.layout(w, h), this.basis());
     if (!dir) return null;
     const [lat, lon] = dirToLatLon(dir);
-    const info = { dir, lat: lat / RAD, lon: lon / RAD };
+    const info = { dir, lat: lat / RAD, lon: lon / RAD, x: clientX - rect.left, y: clientY - rect.top };
     if (this.source) {
       info.cell = planeCell(this.source.faceRes, dir);
       info.value = this.source.values[info.cell];
       info.unit = this.source.unit;
+      const pal = this.style && this.style.kind === "categorical" ? this.source.palette : null;
+      const label = pal && Number.isFinite(info.value) ? pal.label(info.value) : null;
       info.text = this.source.kind === "mask" ? (info.value ? "mismatch" : "equal")
         : this.style && this.style.kind === "rgb" ? rgbText(info.value)
-          : fmt(info.value, this.source.unit);
+          : label !== null ? `${label} (code ${Math.round(info.value)})`
+            : fmt(info.value, this.source.unit);
     }
     return info;
   }
@@ -689,6 +775,7 @@ export class Viewport {
     c.addEventListener("pointerdown", (ev) => {
       c.setPointerCapture(ev.pointerId);
       this.drag = { x: ev.clientX, y: ev.clientY, lat0: this.lat0, lon0: this.lon0, moved: false };
+      if (this.spin && this.handlers.onSpinStop) this.handlers.onSpinStop();
     });
     c.addEventListener("pointermove", (ev) => {
       if (this.drag) {

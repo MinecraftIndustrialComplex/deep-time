@@ -35,7 +35,15 @@
       <label class="tgl" title="bicubic between cell centres for continuous and true-color planes, with true color split along the smooth z = 0 shoreline; categorical and mask planes always show exact cells"><input id="opt-smooth" type="checkbox" checked> Smooth</label>
       <label class="tgl" title="terrain and bathymetry hillshade from surface.elevation_m (sun NW, 45 deg) plus the globe's atmospheric limb, tinted per world"><input id="opt-relief" type="checkbox" checked> Relief</label>
       <label class="tgl" title="plate boundaries from tectonics.boundary_class drawn over any layer: ridges, rifts, trenches, transforms and collision orogens; glow grows with tectonics.speed_m_s"><input id="opt-plates" type="checkbox"> Plates</label>
+      <label class="tgl" title="positioned causal events up to this epoch, coloured by kind; this epoch's events glow and older ones fade (key M)"><input id="opt-events" type="checkbox"> Events</label>
+      <label class="tgl" title="mineral deposits, landforms and wonders from the anchored records, one symbol per kind; hover for a card, click for Why here (key D)"><input id="opt-sites" type="checkbox"> Sites</label>
     </div>
+    <div class="seg" id="tool-mode" role="group" aria-label="map tool">
+      <button data-tool="probe" class="on" title="click the map to probe a column and slice its chunk">Probe</button>
+      <button data-tool="section" title="cross-section: click point A, then point B (key S)">Section</button>
+    </div>
+    <button id="spin-btn" class="icon" title="spin the globe (key O)">Spin</button>
+    <button id="help-btn" class="icon" title="keyboard shortcuts (?)">?</button>
     <label class="field"><span>realization</span>
       <select id="proj">
         <option value="cube">cube cross-net</option>
@@ -70,6 +78,25 @@
       <div class="catalog-head">
         <h2>Layers <span id="layer-count" class="dim"></span></h2>
         <input id="layer-filter" type="search" placeholder="filter layers or fields" autocomplete="off">
+        <label class="field depth-field" title="rock at a depth below the local solid surface: surviving strata, then crystalline basement to the Moho, then mantle and core (v1 Rock at depth)">
+          <span>rock at depth</span>
+          <select id="rock-depth">
+            <option value="">off</option>
+            <option value="0">surface</option>
+            <option value="100">100 m</option>
+            <option value="500">500 m</option>
+            <option value="1000">1 km</option>
+            <option value="2000">2 km</option>
+            <option value="5000">5 km</option>
+            <option value="10000">10 km</option>
+            <option value="20000">20 km</option>
+            <option value="35000">35 km</option>
+            <option value="60000">60 km</option>
+            <option value="120000">120 km</option>
+            <option value="400000">400 km</option>
+            <option value="3500000">3,500 km</option>
+          </select>
+        </label>
       </div>
       <nav id="layers" class="layer-list"></nav>
     </aside>
@@ -84,6 +111,8 @@
           <div id="layer-note" class="note" hidden></div>
         </div>
         <canvas id="map" class="map"></canvas>
+        <div id="map-tip" class="map-tip mono" hidden></div>
+        <div id="sites-legend" class="sites-legend" hidden></div>
         <div class="hud bottom">
           <div class="legend">
             <span id="cb-lo" class="mono"></span>
@@ -91,6 +120,7 @@
             <span id="cb-hi" class="mono"></span>
             <span id="cb-meta" class="dim mono"></span>
           </div>
+          <div id="cat-legend" class="legend cat-legend" hidden></div>
           <div id="plates-legend" class="legend plates-legend" hidden>
             <span class="pl-title">Plates</span>
             <span class="pl-item"><i class="sw sw-ridge"></i>Ridge</span>
@@ -123,7 +153,10 @@
         <label class="chk" title="restart from the first epoch at the end"><input id="tp-loop" type="checkbox"> Loop</label>
         <label class="chk tp-live" title="jump to each new epoch as the run commits it"><input id="tp-live" type="checkbox"> Follow Live</label>
         <label class="chk" title="keep the color scale of the first frame so changes over time stay comparable"><input id="tp-lock" type="checkbox"> Lock range</label>
-        <input id="tp-slider" type="range" min="0" max="0" step="1" value="0" aria-label="epoch">
+        <div class="tp-track">
+          <canvas id="tp-hist" title="causal events per epoch, stacked by domain (click to jump)"></canvas>
+          <input id="tp-slider" type="range" min="0" max="0" step="1" value="0" aria-label="epoch">
+        </div>
         <div class="tp-readout">
           <span id="tp-epoch" class="mono tp-epoch">Epoch -</span>
           <span id="tp-age" class="mono tp-age">- Myr</span>
@@ -137,16 +170,23 @@
       <div class="tabs" role="tablist">
         <button data-tab="probe" class="on">Probe</button>
         <button data-tab="slicer">3D Slicer</button>
+        <button data-tab="section">Section</button>
+        <button data-tab="events">Events <span id="event-count"></span></button>
         <button data-tab="diff">A/B Diff</button>
+        <button data-tab="run">Run</button>
         <button data-tab="failures">Failures <span id="failure-count"></span></button>
       </div>
       <div id="tab-probe" class="tab on"></div>
       <div id="tab-slicer" class="tab"></div>
+      <div id="tab-section" class="tab"></div>
+      <div id="tab-events" class="tab"></div>
       <div id="tab-diff" class="tab"></div>
+      <div id="tab-run" class="tab"></div>
       <div id="tab-failures" class="tab"></div>
     </aside>
   </main>
 
   <div id="new-run-modal" class="modal-backdrop" hidden></div>
+  <div id="help-modal" class="modal-backdrop" hidden></div>
 </body>
 </html>
