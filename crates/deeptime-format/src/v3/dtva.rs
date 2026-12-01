@@ -13,9 +13,20 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 pub const SECTION_VOLUME: usize = 16 * 16 * 16;
-const WORD: usize = 15;
+const MAGIC: &[u8; 4] = b"DTVA";
+const VERSION: u16 = 2;
+/// Encoded voxel: u16 material, f32 ore grade, u8 cave flag, u64 formation.
+const VOXEL_RECORD: usize = 2 + 4 + 1 + 8;
+/// Magic, version, three 32-byte pin hashes, base and overlay epochs, section count.
 const HEADER: usize = 4 + 2 + 3 * 32 + 3 * 8;
+/// Three i64 section coordinates, the encoding tag and the u64 payload length.
 const FRAME: usize = 3 * 8 + 1 + 8;
+const FRAME_TAG: usize = 24;
+const FRAME_LEN: std::ops::RangeFrom<usize> = 25..;
+/// A paletted payload: u64 palette size, 2..=256 voxel records, one u8 index per voxel.
+const PALETTE_COUNT: usize = 8;
+const PALETTED_MIN: u64 = (PALETTE_COUNT + SECTION_VOLUME + 2 * VOXEL_RECORD) as u64;
+const PALETTED_MAX: u64 = (PALETTE_COUNT + SECTION_VOLUME + 256 * VOXEL_RECORD) as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Voxel {
@@ -26,15 +37,15 @@ pub struct Voxel {
 }
 
 impl Voxel {
-    fn encode(self) -> [u8; WORD] {
-        let mut b = [0; WORD];
+    fn encode(self) -> [u8; VOXEL_RECORD] {
+        let mut b = [0; VOXEL_RECORD];
         b[..2].copy_from_slice(&self.material_id.0.to_le_bytes());
         b[2..6].copy_from_slice(&self.ore_grade.to_le_bytes());
         b[6] = self.is_cave.into();
         b[7..].copy_from_slice(&self.formation_id.0.to_le_bytes());
         b
     }
-    fn decode(b: &[u8; WORD]) -> Self {
+    fn decode(b: &[u8; VOXEL_RECORD]) -> Self {
         Self {
             material_id: MaterialId(u16::from_le_bytes(b[..2].try_into().unwrap())),
             ore_grade: f32::from_le_bytes(b[2..6].try_into().unwrap()),
@@ -61,6 +72,28 @@ pub enum Encoding {
     Dense = 3,
 }
 
+impl Encoding {
+    fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Empty,
+            1 => Self::Uniform,
+            2 => Self::Paletted,
+            3 => Self::Dense,
+            _ => return None,
+        })
+    }
+
+    /// Whether a payload of `len` bytes is well formed for this encoding.
+    fn accepts_payload_len(self, len: u64) -> bool {
+        match self {
+            Self::Empty => len == 0,
+            Self::Uniform => len == VOXEL_RECORD as u64,
+            Self::Paletted => (PALETTED_MIN..=PALETTED_MAX).contains(&len),
+            Self::Dense => len == (SECTION_VOLUME * VOXEL_RECORD) as u64,
+        }
+    }
+}
+
 pub struct DtvaWriter<W> {
     writer: W,
     pin_hash: ContentHash,
@@ -73,8 +106,8 @@ pub struct DtvaWriter<W> {
 impl<W: Write> DtvaWriter<W> {
     pub fn new(mut writer: W, pin: PlanetView, count: u64) -> DeepTimeResult<Self> {
         let mut header = Vec::with_capacity(HEADER);
-        header.extend_from_slice(b"DTVA");
-        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(MAGIC);
+        header.extend_from_slice(&VERSION.to_le_bytes());
         for h in [pin.planet_id.0, pin.realization_id.0, pin.catalog_digest.0] {
             header.extend_from_slice(&h.0);
         }
@@ -117,12 +150,19 @@ impl<W: Write> DtvaWriter<W> {
             SectionBlocks::Encoded(section) => (section.encoding(), section.payload),
         };
         let mut frame = [0; FRAME];
-        for (word, c) in frame[..24].as_chunks_mut::<8>().0.iter_mut().zip(coords) {
+        for (word, c) in frame[..FRAME_TAG]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(coords)
+        {
             word.copy_from_slice(&c.to_le_bytes());
         }
-        frame[24] = encoding as u8;
-        frame[25..].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        frame[FRAME_TAG] = encoding as u8;
+        frame[FRAME_LEN].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         let digest = frame_hash(self.pin_hash, self.ordinal, &frame, payload);
+        // A partially written frame poisons the stream: the flag is only
+        // cleared once the frame, payload and digest are all written.
         self.failed = true;
         self.writer.write_all(&frame)?;
         self.writer.write_all(payload)?;
@@ -141,32 +181,34 @@ impl<W: Write> DtvaWriter<W> {
     }
 }
 
+/// Choose the smallest encoding: uniform, then a palette of up to 256
+/// distinct records (indexed in first-seen order, so output is deterministic),
+/// else dense. Voxels compare by encoded bytes, so NaN grades are handled.
 fn encode_voxels(voxels: &[Voxel; SECTION_VOLUME], out: &mut Vec<u8>) -> Encoding {
     let first = voxels[0].encode();
     if voxels.iter().all(|v| v.encode() == first) {
         out.extend_from_slice(&first);
         return Encoding::Uniform;
     }
-    let mut palette = HashMap::new();
-    let mut indices = [0; SECTION_VOLUME];
-    out.extend_from_slice(&[0; 8]);
-    for (index, v) in indices.iter_mut().zip(voxels) {
-        let word = v.encode();
-        let next = palette.len();
-        match palette.entry(word) {
-            std::collections::hash_map::Entry::Occupied(e) => *index = *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) if next < 256 => {
-                *index = *e.insert(next as u8);
-                out.extend_from_slice(&word);
-            }
-            _ => {
-                out.clear();
-                out.extend(voxels.iter().flat_map(|v| v.encode()));
-                return Encoding::Dense;
-            }
+    let mut palette: HashMap<[u8; VOXEL_RECORD], u8> = HashMap::new();
+    let mut indices = [0u8; SECTION_VOLUME];
+    out.extend_from_slice(&[0; PALETTE_COUNT]);
+    for (index, voxel) in indices.iter_mut().zip(voxels) {
+        let record = voxel.encode();
+        if let Some(&existing) = palette.get(&record) {
+            *index = existing;
+            continue;
         }
+        let Ok(next) = u8::try_from(palette.len()) else {
+            out.clear();
+            out.extend(voxels.iter().flat_map(|v| v.encode()));
+            return Encoding::Dense;
+        };
+        palette.insert(record, next);
+        *index = next;
+        out.extend_from_slice(&record);
     }
-    out[..8].copy_from_slice(&(palette.len() as u64).to_le_bytes());
+    out[..PALETTE_COUNT].copy_from_slice(&(palette.len() as u64).to_le_bytes());
     out.extend_from_slice(&indices);
     Encoding::Paletted
 }
@@ -193,8 +235,8 @@ pub struct Section<'a> {
 enum Blocks<'a> {
     Empty,
     Uniform(Voxel),
-    Paletted(&'a [[u8; WORD]], &'a [u8]),
-    Dense(&'a [[u8; WORD]]),
+    Paletted(&'a [[u8; VOXEL_RECORD]], &'a [u8]),
+    Dense(&'a [[u8; VOXEL_RECORD]]),
 }
 
 impl Section<'_> {
@@ -247,10 +289,10 @@ fn read_bytes(r: &mut impl Read, b: &mut [u8]) -> DeepTimeResult<()> {
 impl<R: Read> DtvaReader<R> {
     pub fn new(mut reader: R) -> DeepTimeResult<Self> {
         let header: [u8; HEADER] = exact(&mut reader)?;
-        if &header[..4] != b"DTVA" {
+        if &header[..4] != MAGIC {
             return Err(DeepTimeError::corrupt_archive("invalid DTVA magic"));
         }
-        if header[4..6] != 2u16.to_le_bytes() {
+        if header[4..6] != VERSION.to_le_bytes() {
             return Err(DeepTimeError::unsupported_version(
                 "unsupported DTVA version",
             ));
@@ -320,21 +362,15 @@ impl<R: Read> DtvaReader<R> {
             return Ok(None);
         }
         let frame: [u8; FRAME] = exact(&mut self.reader)?;
-        let len = u64::from_le_bytes(frame[25..].try_into().unwrap());
-        let valid_length = match frame[24] {
-            0 => len == 0,
-            1 => len == WORD as u64,
-            2 => (8 + SECTION_VOLUME as u64 + 2 * WORD as u64
-                ..=8 + SECTION_VOLUME as u64 + 256 * WORD as u64)
-                .contains(&len),
-            3 => len == (SECTION_VOLUME * WORD) as u64,
-            _ => false,
-        };
-        if !valid_length {
+        let len = u64::from_le_bytes(exact(&mut &frame[FRAME_LEN])?);
+        let valid = Encoding::from_tag(frame[FRAME_TAG])
+            .is_some_and(|encoding| encoding.accepts_payload_len(len));
+        if !valid {
             return Err(DeepTimeError::corrupt_archive(
                 "invalid DTVA tag or frame length",
             ));
         }
+        // Validated above to be at most a dense section, so this cannot truncate.
         Ok(Some((frame, len as usize)))
     }
 }
@@ -375,7 +411,7 @@ fn verified_section<'a>(
             "DTVA section digest mismatch",
         ));
     }
-    let mut words = &frame[..24];
+    let mut words = &frame[..FRAME_TAG];
     let coords = [
         i64::from_le_bytes(exact(&mut words)?),
         i64::from_le_bytes(exact(&mut words)?),
@@ -383,32 +419,36 @@ fn verified_section<'a>(
     ];
     Ok(Section {
         coords,
-        blocks: parse_blocks(frame[24], payload)?,
+        blocks: parse_blocks(frame[FRAME_TAG], payload)?,
         payload,
     })
 }
 
+/// Payload lengths were validated against the tag in `begin_frame`, so the
+/// fixed slicing below is in bounds. Every record's cave flag must be 0 or 1.
 fn parse_blocks(tag: u8, data: &[u8]) -> DeepTimeResult<Blocks<'_>> {
-    fn words(data: &[u8]) -> DeepTimeResult<&[[u8; WORD]]> {
-        let (words, rest) = data.as_chunks::<WORD>();
-        if !rest.is_empty() || words.iter().any(|v| v[6] > 1) {
+    fn records(data: &[u8]) -> DeepTimeResult<&[[u8; VOXEL_RECORD]]> {
+        let (records, rest) = data.as_chunks::<VOXEL_RECORD>();
+        if !rest.is_empty() || records.iter().any(|r| r[6] > 1) {
             return Err(DeepTimeError::corrupt_archive("invalid DTVA voxel record"));
         }
-        Ok(words)
+        Ok(records)
     }
-    match tag {
-        0 => Ok(Blocks::Empty),
-        1 => Ok(Blocks::Uniform(Voxel::decode(&words(data)?[0]))),
-        2 => {
-            let count = u64::from_le_bytes(data[..8].try_into().unwrap());
-            let (entries, indices) = data[8..].split_at(data.len() - 8 - SECTION_VOLUME);
-            let palette = words(entries)?;
+    let encoding = Encoding::from_tag(tag)
+        .ok_or_else(|| DeepTimeError::corrupt_archive("unknown DTVA frame tag"))?;
+    Ok(match encoding {
+        Encoding::Empty => Blocks::Empty,
+        Encoding::Uniform => Blocks::Uniform(Voxel::decode(&records(data)?[0])),
+        Encoding::Paletted => {
+            let (count, rest) = data.split_at(PALETTE_COUNT);
+            let count = u64::from_le_bytes(exact(&mut &count[..])?);
+            let (entries, indices) = rest.split_at(rest.len() - SECTION_VOLUME);
+            let palette = records(entries)?;
             if count != palette.len() as u64 || indices.iter().any(|&i| u64::from(i) >= count) {
                 return Err(DeepTimeError::corrupt_archive("invalid DTVA palette"));
             }
-            Ok(Blocks::Paletted(palette, indices))
+            Blocks::Paletted(palette, indices)
         }
-        3 => Ok(Blocks::Dense(words(data)?)),
-        _ => Err(DeepTimeError::corrupt_archive("unknown DTVA frame tag")),
-    }
+        Encoding::Dense => Blocks::Dense(records(data)?),
+    })
 }

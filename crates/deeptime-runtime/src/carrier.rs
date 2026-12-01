@@ -19,8 +19,17 @@ fn norm(a: Vec3) -> f64 {
     a[0].hypot(a[1]).hypot(a[2])
 }
 
+/// Allowed drift of a unit position or tangent from unit length and orthogonality.
+const FRAME_TOLERANCE: f64 = 1e-10;
+/// Allowed deviation of a particle's deposition stencil weights from a unit sum.
+/// This bounds the per-particle P2G volume error (Gate #5 requires < 1e-12).
+const STENCIL_WEIGHT_TOLERANCE: f64 = 1e-12;
+
+/// Whether `p` is a unit position and `east` a unit tangent orthogonal to it.
 fn frame_ok(p: Vec3, east: Vec3) -> bool {
-    (norm(p) - 1.).abs() < 1e-10 && (norm(east) - 1.).abs() < 1e-10 && dot(p, east).abs() < 1e-10
+    (norm(p) - 1.).abs() < FRAME_TOLERANCE
+        && (norm(east) - 1.).abs() < FRAME_TOLERANCE
+        && dot(p, east).abs() < FRAME_TOLERANCE
 }
 fn divergent(message: impl Into<String>) -> DeepTimeError {
     DeepTimeError::new(deeptime_model::ErrorCode::NumericalDivergence, message)
@@ -208,6 +217,11 @@ impl CarrierStore {
             .sum()
     }
 
+    /// Particle-to-grid thickness: each cell receives the weighted rock volume
+    /// and weighted area of the particles whose stencil covers it, and reports
+    /// their ratio. Because every particle's weights sum to one, the summed
+    /// deposited volume equals `rock_volume()` up to rounding.
+    ///
     /// The stencil supplies (cell, weight) pairs, with unit total weight per particle.
     /// An uncovered cell is represented explicitly by None.
     pub fn deposit_thickness_ratio<I: IntoIterator<Item = (usize, f64)>>(
@@ -231,7 +245,7 @@ impl CarrierStore {
                 *a += w * self.area_m2[i];
                 total += w;
             }
-            if (total - 1.).abs() > 1e-12 {
+            if (total - 1.).abs() > STENCIL_WEIGHT_TOLERANCE {
                 return Err(DeepTimeError::invalid_config(
                     "deposition weights must sum to one",
                 ));

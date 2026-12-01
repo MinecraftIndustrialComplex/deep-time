@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! DTB3: magic, u64 raw length, then independent 1 MiB LZ4 blocks, each
 //! prefixed by its u64 compressed length. All integers are little endian.
+//!
+//! Blobs are content addressed by the SHA-256 of their raw bytes and are
+//! verified in full (header, every block length, decompressed size, trailing
+//! bytes and digest) on every read.
 
 use deeptime_model::{ContentHash, DeepTimeError, DeepTimeResult, Sha256};
 use serde::{Deserialize, Serialize};
@@ -8,7 +12,9 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-const BLOCK: usize = 1024 * 1024;
+const MAGIC: &[u8; 4] = b"DTB3";
+/// Raw bytes per independently compressed block.
+const BLOCK_SIZE: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct BlobRef {
@@ -20,54 +26,72 @@ pub(super) fn sync_dir(path: &Path) -> DeepTimeResult<()> {
     Ok(File::open(path)?.sync_all()?)
 }
 
-// All calls run under the archive's exclusive writer lock. A crash may leave
-// the temporary name in place. Truncating it on the next write is safe.
+/// Atomically replace `path`: write a sibling temporary file, fsync it, rename
+/// it over the target and fsync the parent directory so the rename is durable.
+///
+/// All calls run under the archive's exclusive writer lock. A crash may leave
+/// the temporary name in place; the next write truncates it, so it is never
+/// observed as content. A failed write removes it before returning the error.
 pub(super) fn publish(
     path: &Path,
     write: impl FnOnce(&mut File) -> DeepTimeResult<()>,
 ) -> DeepTimeResult<()> {
+    let parent = path.parent().ok_or_else(|| {
+        DeepTimeError::invalid_config(format!("{} has no parent directory", path.display()))
+    })?;
     let mut name = path.as_os_str().to_owned();
     name.push(".tmp");
     let tmp = PathBuf::from(name);
-    let mut file = File::create(&tmp)?;
-    write(&mut file)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(tmp, path)?;
-    sync_dir(path.parent().expect("archive file has a parent"))
+    let written = File::create(&tmp)
+        .map_err(DeepTimeError::from)
+        .and_then(|mut file| {
+            write(&mut file)?;
+            file.flush()?;
+            Ok(file.sync_all()?)
+        })
+        .and_then(|()| Ok(fs::rename(&tmp, path)?));
+    if let Err(error) = written {
+        // The temporary file is unreferenced either way. Removal only keeps
+        // the archive tidy, so its own failure must not mask the real error.
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    sync_dir(parent)
 }
 
-fn location(root: &Path, hash: ContentHash) -> PathBuf {
+/// Returns the shard directory and the blob path for a content hash.
+fn location(root: &Path, hash: ContentHash) -> (PathBuf, PathBuf) {
     let hex = hash.to_hex();
-    root.join("blobs")
-        .join(&hex[..2])
-        .join(format!("{hex}.blob"))
+    let shard = root.join("blobs").join(&hex[..2]);
+    let path = shard.join(format!("{hex}.blob"));
+    (shard, path)
 }
 
+/// Store `raw` once. An existing blob with the same hash is fully re-verified
+/// instead of trusted, so a corrupt prior copy fails loudly.
 pub(super) fn put(root: &Path, raw: &[u8]) -> DeepTimeResult<BlobRef> {
     let hash = ContentHash::of_bytes(raw);
-    let path = location(root, hash);
+    let (shard, path) = location(root, hash);
     let reference = BlobRef {
         sha256: hash.to_hex(),
         uncompressed_len: raw.len() as u64,
     };
     if path.try_exists()? {
-        decode(root, hash, Some(reference.uncompressed_len), io::sink())?;
-    } else {
-        fs::create_dir_all(path.parent().unwrap())?;
-        sync_dir(&root.join("blobs"))?;
-        publish(&path, |file| {
-            file.write_all(b"DTB3")?;
-            file.write_all(&reference.uncompressed_len.to_le_bytes())?;
-            for chunk in raw.chunks(BLOCK) {
-                let compressed = lz4_flex::block::compress(chunk);
-                file.write_all(&(compressed.len() as u64).to_le_bytes())?;
-                file.write_all(&compressed)?;
-            }
-            Ok(())
-        })?;
+        read_verified(root, hash, Some(reference.uncompressed_len), io::sink())?;
+        return Ok(reference);
     }
+    fs::create_dir_all(&shard)?;
+    sync_dir(&root.join("blobs"))?;
+    publish(&path, |file| {
+        file.write_all(MAGIC)?;
+        file.write_all(&reference.uncompressed_len.to_le_bytes())?;
+        for chunk in raw.chunks(BLOCK_SIZE) {
+            let compressed = lz4_flex::block::compress(chunk);
+            file.write_all(&(compressed.len() as u64).to_le_bytes())?;
+            file.write_all(&compressed)?;
+        }
+        Ok(())
+    })?;
     Ok(reference)
 }
 
@@ -77,7 +101,7 @@ pub(super) fn hash(reference: &BlobRef) -> DeepTimeResult<ContentHash> {
 
 pub(super) fn get(root: &Path, reference: &BlobRef) -> DeepTimeResult<Vec<u8>> {
     let mut raw = Vec::new();
-    decode(
+    read_verified(
         root,
         hash(reference)?,
         Some(reference.uncompressed_len),
@@ -88,18 +112,27 @@ pub(super) fn get(root: &Path, reference: &BlobRef) -> DeepTimeResult<Vec<u8>> {
 
 pub(super) fn get_hash(root: &Path, hash: ContentHash) -> DeepTimeResult<Vec<u8>> {
     let mut raw = Vec::new();
-    decode(root, hash, None, &mut raw)?;
+    read_verified(root, hash, None, &mut raw)?;
     Ok(raw)
 }
 
-fn decode(
+fn read_exact_or_truncated(reader: &mut impl Read, buf: &mut [u8]) -> DeepTimeResult<()> {
+    reader.read_exact(buf).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => DeepTimeError::corrupt_archive("truncated DTB3 blob"),
+        _ => e.into(),
+    })
+}
+
+/// Stream-decode a blob into `out`. Every allocation is bounded by one block,
+/// so a corrupt length can never request more than ~1 MiB of memory.
+fn read_verified(
     root: &Path,
     hash: ContentHash,
-    length: Option<u64>,
+    expected_len: Option<u64>,
     mut out: impl Write,
 ) -> DeepTimeResult<()> {
     let corrupt = |reason: &str| DeepTimeError::corrupt_archive(format!("blob {hash}: {reason}"));
-    let file = File::open(location(root, hash)).map_err(|e| {
+    let file = File::open(location(root, hash).1).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             corrupt("missing")
         } else {
@@ -107,42 +140,43 @@ fn decode(
         }
     })?;
     let mut reader = BufReader::new(file);
-    fn exact(reader: &mut impl Read, buf: &mut [u8]) -> DeepTimeResult<()> {
-        reader.read_exact(buf).map_err(|e| match e.kind() {
-            io::ErrorKind::UnexpectedEof => DeepTimeError::corrupt_archive("truncated DTB3 blob"),
-            _ => e.into(),
-        })
-    }
     let mut magic = [0; 4];
     let mut word = [0; 8];
-    exact(&mut reader, &mut magic)?;
-    exact(&mut reader, &mut word)?;
+    read_exact_or_truncated(&mut reader, &mut magic)?;
+    read_exact_or_truncated(&mut reader, &mut word)?;
     let mut remaining = u64::from_le_bytes(word);
-    if &magic != b"DTB3" || length.is_some_and(|n| remaining != n) {
+    if &magic != MAGIC || expected_len.is_some_and(|n| remaining != n) {
         return Err(corrupt("bad header or uncompressed length"));
     }
     let mut digest = Sha256::new();
+    let mut compressed = Vec::new();
+    let mut raw = Vec::new();
     while remaining > 0 {
-        let n = remaining.min(BLOCK as u64) as usize;
-        exact(&mut reader, &mut word)?;
-        let packed = u64::from_le_bytes(word);
-        if packed == 0 || packed > lz4_flex::block::get_maximum_output_size(n) as u64 {
+        // Bounded by BLOCK_SIZE, so the cast cannot truncate.
+        let block_len = remaining.min(BLOCK_SIZE as u64) as usize;
+        read_exact_or_truncated(&mut reader, &mut word)?;
+        let packed_len = u64::from_le_bytes(word);
+        let max_packed = lz4_flex::block::get_maximum_output_size(block_len) as u64;
+        if packed_len == 0 || packed_len > max_packed {
             return Err(corrupt("invalid LZ4 block length"));
         }
-        let mut compressed = vec![0; packed as usize];
-        exact(&mut reader, &mut compressed)?;
-        let mut raw = vec![0; n];
+        compressed.resize(packed_len as usize, 0);
+        read_exact_or_truncated(&mut reader, &mut compressed)?;
+        raw.resize(block_len, 0);
         let actual = lz4_flex::block::decompress_into(&compressed, &mut raw)
             .map_err(|e| corrupt(&e.to_string()))?;
-        if actual != n {
+        if actual != block_len {
             return Err(corrupt("wrong decompressed block length"));
         }
         digest.update(&raw);
         out.write_all(&raw)?;
-        remaining -= n as u64;
+        remaining -= block_len as u64;
     }
-    if reader.read(&mut word)? != 0 || digest.finalize() != hash {
-        return Err(corrupt("trailing data or SHA-256 mismatch"));
+    if reader.read(&mut word)? != 0 {
+        return Err(corrupt("trailing data"));
+    }
+    if digest.finalize() != hash {
+        return Err(corrupt("SHA-256 mismatch"));
     }
     Ok(())
 }

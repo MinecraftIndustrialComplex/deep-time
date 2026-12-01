@@ -1,15 +1,43 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Per-stage state hash chain with divergence bisection, conservation budget
+//! accounting, stage benchmarks and the runtime failure bundle.
 use crate::{DeepTimeError, DeepTimeResult, scheduler::SimState};
 use deeptime_model::{
     ConservationRecord, ContentHash, FailureBundleHeader, Sha256, SimEra, StageDigest,
 };
 use serde::{Deserialize, Serialize};
 
+/// Ordered stage digests plus a running hash chain over them.
+///
+/// Invariant: `prefixes.len() == entries.len()` and `prefixes[i]` is the chain
+/// hash of `entries[..=i]`. `record` maintains it and deserialization verifies
+/// it, so a hand-edited or truncated ledger is rejected on load instead of
+/// making `bisect_first_divergence` index out of range or report a false point.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "LedgerWire")]
 pub struct StateHashLedger {
     entries: Vec<StageDigest>,
     // Prefix digests allow binary search even when later stage outputs reconverge.
     prefixes: Vec<ContentHash>,
+}
+
+/// Unverified wire form of `StateHashLedger`, with identical field names.
+#[derive(Deserialize)]
+struct LedgerWire {
+    entries: Vec<StageDigest>,
+    prefixes: Vec<ContentHash>,
+}
+
+impl TryFrom<LedgerWire> for StateHashLedger {
+    type Error = DeepTimeError;
+    fn try_from(wire: LedgerWire) -> DeepTimeResult<Self> {
+        let ledger = Self {
+            entries: wire.entries,
+            prefixes: wire.prefixes,
+        };
+        ledger.validate()?;
+        Ok(ledger)
+    }
 }
 
 impl StateHashLedger {
@@ -17,30 +45,41 @@ impl StateHashLedger {
         &self.entries
     }
     pub fn record(&mut self, entry: StageDigest) {
-        let mut h = Sha256::new();
-        h.update_hash(self.prefixes.last().copied().unwrap_or(ContentHash::ZERO));
-        h.update_u64(entry.epoch);
-        // Custom era names may coincide with the slugs of builtin eras.
-        h.update_u32(u32::from(matches!(&entry.era, SimEra::Custom(_))));
-        h.update_str(entry.era.slug());
-        h.update_str(&entry.stage);
-        h.update_str(&entry.field_name);
-        h.update_hash(entry.output_hash);
-        self.prefixes.push(h.finalize());
+        let previous = self.prefixes.last().copied().unwrap_or(ContentHash::ZERO);
+        self.prefixes.push(chain_hash(previous, &entry));
         self.entries.push(entry);
     }
     pub(crate) fn validate(&self) -> DeepTimeResult<()> {
-        let mut rebuilt = Self::default();
-        for d in &self.entries {
-            rebuilt.record(d.clone());
-        }
-        if &rebuilt != self {
+        let mut previous = ContentHash::ZERO;
+        let consistent = self.entries.len() == self.prefixes.len()
+            && self
+                .entries
+                .iter()
+                .zip(&self.prefixes)
+                .all(|(entry, &stored)| {
+                    previous = chain_hash(previous, entry);
+                    previous == stored
+                });
+        if !consistent {
             return Err(DeepTimeError::corrupt_archive(
                 "invalid ledger prefix chain",
             ));
         }
         Ok(())
     }
+}
+
+fn chain_hash(previous: ContentHash, entry: &StageDigest) -> ContentHash {
+    let mut h = Sha256::new();
+    h.update_hash(previous);
+    h.update_u64(entry.epoch);
+    // Custom era names may coincide with the slugs of builtin eras.
+    h.update_u32(u32::from(matches!(&entry.era, SimEra::Custom(_))));
+    h.update_str(entry.era.slug());
+    h.update_str(&entry.stage);
+    h.update_str(&entry.field_name);
+    h.update_hash(entry.output_hash);
+    h.finalize()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,12 +89,16 @@ pub struct DivergencePoint {
     pub field: String,
 }
 
+/// First entry at which two ledgers differ, or None when they are identical.
+/// A ledger that is a strict prefix of the other diverges at the first extra
+/// entry. Because each prefix hash covers every earlier entry, "prefixes
+/// equal" is monotone and a binary search finds the boundary.
 pub fn bisect_first_divergence(
     a: &StateHashLedger,
     b: &StateHashLedger,
 ) -> Option<DivergencePoint> {
     let mut lo = 0;
-    let mut hi = a.entries.len().min(b.entries.len());
+    let mut hi = a.prefixes.len().min(b.prefixes.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if a.prefixes[mid] == b.prefixes[mid] {
@@ -216,5 +259,56 @@ mod residual_bits {
             .into_iter()
             .map(f64::from_bits)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger(outputs: &[&[u8]]) -> StateHashLedger {
+        let mut ledger = StateHashLedger::default();
+        for (i, output) in outputs.iter().enumerate() {
+            ledger.record(StageDigest {
+                epoch: i as u64,
+                era: SimEra::DeepTime,
+                stage: format!("stage{i}"),
+                field_name: "out".into(),
+                output_hash: ContentHash::of_bytes(output),
+            });
+        }
+        ledger
+    }
+
+    #[test]
+    fn deserializing_an_inconsistent_ledger_fails_instead_of_bisecting() {
+        let valid = ledger(&[b"a", b"b", b"c"]);
+        let json = serde_json::to_value(&valid).unwrap();
+        let round_trip: StateHashLedger = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(round_trip, valid);
+
+        // Before validation on load, a short prefix list made bisection index
+        // out of range and panic.
+        let mut truncated = json.clone();
+        truncated["prefixes"].as_array_mut().unwrap().pop();
+        let mut swapped = json;
+        swapped["prefixes"][1] = swapped["prefixes"][0].clone();
+        for bad in [truncated, swapped] {
+            let err = serde_json::from_value::<StateHashLedger>(bad).unwrap_err();
+            assert!(err.to_string().contains("prefix chain"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bisect_reports_first_difference_or_first_extra_entry() {
+        let base = ledger(&[b"a", b"b", b"c", b"d"]);
+        assert_eq!(bisect_first_divergence(&base, &base), None);
+        let changed = ledger(&[b"a", b"b", b"X", b"d"]);
+        assert_eq!(bisect_first_divergence(&base, &changed).unwrap().epoch, 2);
+        let prefix = ledger(&[b"a", b"b"]);
+        assert_eq!(bisect_first_divergence(&base, &prefix).unwrap().epoch, 2);
+        assert_eq!(bisect_first_divergence(&prefix, &base).unwrap().epoch, 2);
+        let empty = StateHashLedger::default();
+        assert_eq!(bisect_first_divergence(&empty, &base).unwrap().epoch, 0);
     }
 }

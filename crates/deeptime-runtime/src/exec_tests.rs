@@ -128,3 +128,29 @@ fn explicit_errors_budget_and_cancellation_on_both_backends() {
     failures(&SerialExecutor);
     failures(&RayonExecutor::new(4).unwrap());
 }
+
+#[test]
+fn rayon_stops_ranges_above_a_failure_and_reports_the_lowest_error() {
+    use std::sync::atomic::AtomicUsize;
+    let pool = RayonExecutor::new(8).unwrap();
+    let executed = AtomicUsize::new(0);
+    let len = 4000;
+    let err = pool
+        .par_map(len, 1, &CancelToken::default(), &|i| {
+            executed.fetch_add(1, Ordering::Relaxed);
+            if i == 0 || i == len - 1 {
+                return Err(DeepTimeError::executor_failure(i.to_string()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            Ok(i)
+        })
+        .unwrap_err();
+    // Same error a serial run reports, never the internal "superseded" one.
+    assert_eq!(err.message, "0");
+    // Without early exit every one of the 4000 one-millisecond items runs.
+    let ran = executed.load(Ordering::Relaxed);
+    assert!(
+        ran < len / 2,
+        "{ran} items ran after the first range failed"
+    );
+}

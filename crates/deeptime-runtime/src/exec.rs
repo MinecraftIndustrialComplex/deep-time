@@ -4,10 +4,16 @@ use crate::{DeepTimeError, DeepTimeResult};
 use rayon::prelude::*;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
+/// Message of the error raised when a `YieldBudget` slice runs out. The driver
+/// recognises it to turn a stage's budget error into a cooperative yield.
+const SLICE_EXHAUSTED: &str = "execution slice exhausted";
+
+/// Cooperative cancellation shared by every clone, plus an optional per-slice
+/// wall-clock budget. Work checks it between items; nothing is interrupted.
 #[derive(Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
@@ -27,17 +33,18 @@ impl CancelToken {
             slice: Some(budget),
         }
     }
+    /// Whether `error` is this token's own slice-budget yield signal.
     pub(crate) fn slice_error(&self, error: &DeepTimeError) -> bool {
         self.slice.is_some()
             && error.code == deeptime_model::ErrorCode::ResourceBudgetExceeded
-            && error.message == "execution slice exhausted"
+            && error.message == SLICE_EXHAUSTED
     }
     pub fn check(&self) -> DeepTimeResult<()> {
         if self.is_cancelled() {
             return Err(DeepTimeError::cancelled("run cancelled"));
         }
         if self.slice.as_ref().is_some_and(YieldBudget::exhausted) {
-            return Err(DeepTimeError::budget_exceeded("execution slice exhausted"));
+            return Err(DeepTimeError::budget_exceeded(SLICE_EXHAUSTED));
         }
         Ok(())
     }
@@ -148,9 +155,23 @@ fn map_range<T>(
     cancel: &CancelToken,
     f: &(dyn Fn(usize) -> DeepTimeResult<T> + Sync),
 ) -> DeepTimeResult<Vec<T>> {
+    map_range_until(range, cancel, f, || false)
+}
+
+/// Maps `range` in order. `superseded` lets a parallel caller abandon a range
+/// whose result can no longer matter; the returned value is then discarded.
+fn map_range_until<T>(
+    range: std::ops::Range<usize>,
+    cancel: &CancelToken,
+    f: &(dyn Fn(usize) -> DeepTimeResult<T> + Sync),
+    superseded: impl Fn() -> bool,
+) -> DeepTimeResult<Vec<T>> {
     let mut values = Vec::with_capacity(range.len());
     for i in range {
         cancel.check()?;
+        if superseded() {
+            return Err(DeepTimeError::executor_failure("superseded range"));
+        }
         values.push(f(i)?);
     }
     cancel.check()?;
@@ -203,14 +224,27 @@ impl Executor for RayonExecutor {
     ) -> DeepTimeResult<Vec<T>> {
         check_chunk(min_chunk, cancel)?;
         // Keep a single Result per range. A Result per item retains error-sized
-        // storage for every scalar even when every job succeeds.
+        // storage for every scalar even when every job succeeds. The range
+        // size depends on the thread count, but results are concatenated in
+        // index order, so the output never does.
         let chunk = min_chunk.max(len.div_ceil(4 * self.0.current_num_threads()));
+        // The reported error is always the one from the lowest failing range,
+        // exactly as in a serial run. Ranges above a known failure cannot
+        // change that outcome, so they stop early instead of finishing.
+        let first_failed = AtomicUsize::new(usize::MAX);
         let ranges: Vec<_> = self.0.install(|| {
             (0..len.div_ceil(chunk))
                 .into_par_iter()
                 .map(|part| {
                     let start = part * chunk;
-                    map_range(start..start.saturating_add(chunk).min(len), cancel, f)
+                    let range = start..start.saturating_add(chunk).min(len);
+                    let result = map_range_until(range, cancel, f, || {
+                        first_failed.load(Ordering::Relaxed) < part
+                    });
+                    if result.is_err() {
+                        first_failed.fetch_min(part, Ordering::Relaxed);
+                    }
+                    result
                 })
                 .collect()
         });

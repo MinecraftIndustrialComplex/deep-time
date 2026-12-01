@@ -17,6 +17,12 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+const FORMAT_VERSION: u32 = 3;
+const MANIFEST: &str = "manifest.json";
+const WRITER_LOCK: &str = ".writer.lock";
+/// Rows per JSON table chunk. Bounds the memory of a single blob read.
+const ROWS_PER_CHUNK: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContainerProfile {
@@ -89,6 +95,42 @@ struct Manifest {
     provinces: Option<BlobRef>,
 }
 
+/// Only the version, parsed before the full manifest so a future layout is
+/// reported as an unsupported version rather than as a schema mismatch.
+#[derive(Deserialize)]
+struct ManifestVersion {
+    format_version: u32,
+}
+
+fn parse_manifest(bytes: &[u8]) -> DeepTimeResult<Manifest> {
+    let ManifestVersion { format_version } = serde_json::from_slice(bytes)?;
+    if format_version != FORMAT_VERSION {
+        return Err(DeepTimeError::unsupported_version(format!(
+            "container version {format_version}"
+        )));
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Serialize `value` and prove it decodes back to an equal value. JSON
+/// represents non-finite floats as null, including `Some(NaN)`, so a lossy
+/// encoding is rejected before it can replace a loadable root.
+fn lossless_json<T: Serialize + PartialEq + ?Sized>(
+    value: &T,
+    what: &str,
+) -> DeepTimeResult<Vec<u8>>
+where
+    Box<T>: DeserializeOwned,
+{
+    let bytes = serde_json::to_vec(value)?;
+    match serde_json::from_slice::<Box<T>>(&bytes) {
+        Ok(decoded) if *decoded == *value => Ok(bytes),
+        _ => Err(DeepTimeError::invalid_config(format!(
+            "{what} is not losslessly representable in archive JSON"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ContainerStore {
     root: PathBuf,
@@ -111,31 +153,31 @@ impl ContainerStore {
         let store = Self {
             root: root.as_ref().to_owned(),
         };
-        store.read_manifest(&store.root.join("manifest.json"))?;
+        store.read_manifest(&store.manifest_path())?;
         Ok(store)
     }
 
+    fn manifest_path(&self) -> PathBuf {
+        self.root.join(MANIFEST)
+    }
+
+    /// Exclusive advisory lock held for the duration of every write. Readers
+    /// never lock: they only follow the atomically renamed root manifest.
     fn lock(&self) -> DeepTimeResult<File> {
         let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.root.join(".writer.lock"))?;
+            .open(self.root.join(WRITER_LOCK))?;
         file.lock()?;
         Ok(file)
     }
 
     fn read_manifest(&self, path: &Path) -> DeepTimeResult<Manifest> {
-        let manifest: Manifest = serde_json::from_reader(File::open(path)?)?;
-        if manifest.format_version != 3 {
-            return Err(DeepTimeError::unsupported_version(format!(
-                "container version {}",
-                manifest.format_version
-            )));
-        }
-        Ok(manifest)
+        parse_manifest(&fs::read(path)?)
     }
 
+    /// Create a subdirectory and make its directory entry durable.
     fn dir(&self, name: &str) -> DeepTimeResult<PathBuf> {
         let path = self.root.join(name);
         fs::create_dir_all(&path)?;
@@ -147,15 +189,7 @@ impl ContainerStore {
         &self,
         value: &T,
     ) -> DeepTimeResult<BlobRef> {
-        let bytes = serde_json::to_vec(value)?;
-        // JSON represents non-finite floats as null, including Some(NaN).
-        // Reject a lossy encoding before it can replace a loadable root.
-        if serde_json::from_slice::<T>(&bytes).as_ref().ok() != Some(value) {
-            return Err(DeepTimeError::invalid_config(
-                "value is not losslessly representable in archive JSON",
-            ));
-        }
-        blob::put(&self.root, &bytes)
+        blob::put(&self.root, &lossless_json(value, "value")?)
     }
 
     fn get<T: DeserializeOwned>(&self, reference: &BlobRef) -> DeepTimeResult<T> {
@@ -166,16 +200,8 @@ impl ContainerStore {
         &self,
         rows: &[T],
     ) -> DeepTimeResult<Vec<BlobRef>> {
-        rows.chunks(4096)
-            .map(|chunk| {
-                let bytes = serde_json::to_vec(chunk)?;
-                if serde_json::from_slice::<Vec<T>>(&bytes).as_deref().ok() != Some(chunk) {
-                    return Err(DeepTimeError::invalid_config(
-                        "table row is not losslessly representable in archive JSON",
-                    ));
-                }
-                blob::put(&self.root, &bytes)
-            })
+        rows.chunks(ROWS_PER_CHUNK)
+            .map(|chunk| blob::put(&self.root, &lossless_json(chunk, "table row")?))
             .collect()
     }
 
@@ -205,18 +231,7 @@ impl ContainerStore {
         synth_fields: &[FieldId],
     ) -> DeepTimeResult<PlanetId> {
         let _lock = self.lock()?;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if entry.file_name() == ".writer.lock" {
-                continue;
-            }
-            if entry.file_name() == "blobs" && fs::read_dir(entry.path())?.next().is_none() {
-                continue;
-            }
-            return Err(DeepTimeError::invalid_config(
-                "export_planet_client requires an empty destination",
-            ));
-        }
+        self.require_empty_destination()?;
         let mut fields = BTreeMap::new();
         for &id in synth_fields {
             let field = source
@@ -252,39 +267,52 @@ impl ContainerStore {
         )
     }
 
+    /// Only the writer lock and an empty blob directory may already exist.
+    fn require_empty_destination(&self) -> DeepTimeResult<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_lock = name == WRITER_LOCK;
+            let is_empty_blobs = name == "blobs" && fs::read_dir(entry.path())?.next().is_none();
+            if !is_lock && !is_empty_blobs {
+                return Err(DeepTimeError::invalid_config(
+                    "export_planet_client requires an empty destination",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The source ID is provenance declared by the exporter. Check it against
     /// the trusted server pin independently of the local projection's ID.
     pub fn source_planet_id(&self) -> DeepTimeResult<Option<PlanetId>> {
-        Ok(self
-            .read_manifest(&self.root.join("manifest.json"))?
-            .source_planet_id)
+        Ok(self.read_manifest(&self.manifest_path())?.source_planet_id)
     }
 
+    /// Publish `model` as the new root. Order of operations is crash-safe:
+    /// all blobs are written and fsynced first, the superseded run root is
+    /// retained as an immutable epoch file, and only then is the root manifest
+    /// atomically replaced. A crash at any point leaves the previous root
+    /// loadable and at worst some unreferenced blobs.
     fn save(
         &self,
         profile: ContainerProfile,
         model: &ReadModel,
         source_id: Option<PlanetId>,
     ) -> DeepTimeResult<PlanetId> {
-        let root = self.root.join("manifest.json");
-        let prior = match fs::read(&root) {
-            Ok(bytes) => Some((serde_json::from_slice::<Manifest>(&bytes)?, bytes)),
+        let root_path = self.manifest_path();
+        let prior = match fs::read(&root_path) {
+            Ok(bytes) => Some((parse_manifest(&bytes)?, bytes)),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        if let Some((previous, _)) = &prior {
-            if previous.format_version != 3 {
-                return Err(DeepTimeError::unsupported_version(
-                    "existing manifest version",
-                ));
-            }
-            if previous.profile != profile
-                || (profile == ContainerProfile::Run && previous.epoch > model.epoch)
-            {
-                return Err(DeepTimeError::invalid_config(
-                    "profile change or decreasing run epoch",
-                ));
-            }
+        if let Some((previous, _)) = &prior
+            && (previous.profile != profile
+                || (profile == ContainerProfile::Run && previous.epoch > model.epoch))
+        {
+            return Err(DeepTimeError::invalid_config(
+                "profile change or decreasing run epoch",
+            ));
         }
         if profile != ContainerProfile::Run && self.root.join("checkpoints").try_exists()? {
             return Err(DeepTimeError::invalid_config(
@@ -304,7 +332,14 @@ impl ContainerStore {
             .iter()
             .map(|(&id, plane)| {
                 let (dtype, bytes) = encode_values(&plane.buffer);
-                validate_plane(model.face_res, &model.field_catalog, id, plane, dtype)?;
+                validate_plane(
+                    model.face_res,
+                    &model.field_catalog,
+                    id,
+                    plane,
+                    dtype,
+                    DeepTimeError::invalid_config,
+                )?;
                 Ok(Plane {
                     field_id: id,
                     dtype,
@@ -313,12 +348,14 @@ impl ContainerStore {
                 })
             })
             .collect::<DeepTimeResult<_>>()?;
-        let id = model.compute_planet_id();
+        let planet_id = model.compute_planet_id();
+        // Client projections omit the run-only causal tables.
+        let is_full_profile = source_id.is_none();
         let manifest = Manifest {
-            format_version: 3,
+            format_version: FORMAT_VERSION,
             profile,
             epoch: model.epoch,
-            planet_id: id,
+            planet_id,
             source_planet_id: source_id,
             catalog_digest: model.catalog_digest(),
             metadata: self.json(&metadata)?,
@@ -329,69 +366,81 @@ impl ContainerStore {
             interior: self.rows(&model.interior)?,
             anchored_headers: self.rows(&model.anchored_headers)?,
             anchored_payloads: self.json(&model.anchored_payloads)?,
-            events: if source_id.is_none() {
-                Some(self.rows(&model.events)?)
-            } else {
-                None
-            },
-            provinces: if source_id.is_none() {
-                Some(self.json(&model.provinces)?)
-            } else {
-                None
-            },
+            events: is_full_profile
+                .then(|| self.rows(&model.events))
+                .transpose()?,
+            provinces: is_full_profile
+                .then(|| self.json(&model.provinces))
+                .transpose()?,
         };
-        let (fc, mc) = self.catalogs(&manifest)?;
-        if fc != model.field_catalog || mc != model.material_catalog {
+        // Catalogs carry rebuilt indices, so they are checked after decoding
+        // rather than through the generic lossless JSON check.
+        let (field_catalog, material_catalog) = self.catalogs(&manifest)?;
+        if field_catalog != model.field_catalog || material_catalog != model.material_catalog {
             return Err(DeepTimeError::invalid_config(
                 "catalog indices or JSON values do not round trip",
             ));
         }
         let bytes = serde_json::to_vec_pretty(&manifest)?;
-        if let Some((previous, old)) = prior
+        if let Some((previous, previous_bytes)) = prior
             && profile == ContainerProfile::Run
         {
-            if previous.epoch == model.epoch && old != bytes {
+            if previous.epoch == model.epoch && previous_bytes != bytes {
                 return Err(DeepTimeError::invalid_config(
                     "run epoch already committed with different data",
                 ));
             }
             if previous.epoch < model.epoch {
-                immutable(
-                    &self
-                        .dir("epochs")?
-                        .join(format!("epoch_{}.json", previous.epoch)),
-                    &old,
-                )?;
+                let retained = self
+                    .dir("epochs")?
+                    .join(format!("epoch_{}.json", previous.epoch));
+                immutable(&retained, &previous_bytes)?;
             }
         }
-        blob::publish(&root, |f| Ok(f.write_all(&bytes)?))?;
-        Ok(id)
+        blob::publish(&root_path, |f| Ok(f.write_all(&bytes)?))?;
+        Ok(planet_id)
     }
 
     pub fn load_read_model(
         &self,
         selector: impl Into<ProfileOrEpoch>,
     ) -> DeepTimeResult<ReadModel> {
-        let mut m = self.read_manifest(&self.root.join("manifest.json"))?;
+        let mut manifest = self.read_manifest(&self.manifest_path())?;
         match selector.into() {
-            ProfileOrEpoch::Profile(p) if p != m.profile => {
+            ProfileOrEpoch::Profile(profile) if profile != manifest.profile => {
                 return Err(DeepTimeError::invalid_config("container profile mismatch"));
             }
-            ProfileOrEpoch::Epoch(epoch) if epoch != m.epoch => {
-                if m.profile != ContainerProfile::Run || epoch > m.epoch {
+            ProfileOrEpoch::Epoch(epoch) if epoch != manifest.epoch => {
+                if manifest.profile != ContainerProfile::Run || epoch > manifest.epoch {
                     return Err(DeepTimeError::invalid_config("unpublished epoch"));
                 }
-                m = self
-                    .read_manifest(&self.root.join("epochs").join(format!("epoch_{epoch}.json")))?;
-                if m.profile != ContainerProfile::Run || m.epoch != epoch {
-                    return Err(DeepTimeError::corrupt_archive(
-                        "wrong immutable epoch reference",
-                    ));
-                }
+                manifest = self.read_retained_epoch(epoch)?;
             }
             _ => {}
         }
-        self.decode(m)
+        self.decode(manifest)
+    }
+
+    /// Read the root that was superseded at `epoch`. A run may skip epochs, so
+    /// a missing file means that epoch was never committed, not corruption.
+    fn read_retained_epoch(&self, epoch: u64) -> DeepTimeResult<Manifest> {
+        let path = self.root.join("epochs").join(format!("epoch_{epoch}.json"));
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(DeepTimeError::invalid_config(format!(
+                    "unpublished epoch {epoch}: it was never committed"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let manifest = parse_manifest(&bytes)?;
+        if manifest.profile != ContainerProfile::Run || manifest.epoch != epoch {
+            return Err(DeepTimeError::corrupt_archive(
+                "wrong immutable epoch reference",
+            ));
+        }
+        Ok(manifest)
     }
 
     /// Verify the advertised source and projection pins against the expected
@@ -401,39 +450,50 @@ impl ContainerStore {
         source: PlanetId,
         projection: PlanetId,
     ) -> DeepTimeResult<ReadModel> {
-        let m = self.read_manifest(&self.root.join("manifest.json"))?;
-        if m.profile != ContainerProfile::PlanetClient
-            || m.source_planet_id != Some(source)
-            || m.planet_id != projection
+        let manifest = self.read_manifest(&self.manifest_path())?;
+        if manifest.profile != ContainerProfile::PlanetClient
+            || manifest.source_planet_id != Some(source)
+            || manifest.planet_id != projection
         {
             return Err(DeepTimeError::corrupt_archive(
                 "client source or projection pin mismatch",
             ));
         }
-        self.decode(m)
+        self.decode(manifest)
     }
 
-    fn decode(&self, m: Manifest) -> DeepTimeResult<ReadModel> {
-        let meta: Metadata = self.get(&m.metadata)?;
-        let (field_catalog, material_catalog) = self.catalogs(&m)?;
+    fn decode(&self, manifest: Manifest) -> DeepTimeResult<ReadModel> {
+        let meta: Metadata = self.get(&manifest.metadata)?;
+        let (field_catalog, material_catalog) = self.catalogs(&manifest)?;
         let mut fields = BTreeMap::new();
-        for p in m.fields {
+        for stored in manifest.fields {
             let plane = DenseFieldPlane {
-                field_id: p.field_id,
-                face_res: p.face_res,
-                buffer: decode_values(p.dtype, &blob::get(&self.root, &p.values_le)?)?,
+                field_id: stored.field_id,
+                face_res: stored.face_res,
+                buffer: decode_values(stored.dtype, &blob::get(&self.root, &stored.values_le)?)?,
             };
-            validate_plane(meta.face_res, &field_catalog, p.field_id, &plane, p.dtype)?;
-            if fields.insert(p.field_id, plane).is_some() {
+            validate_plane(
+                meta.face_res,
+                &field_catalog,
+                stored.field_id,
+                &plane,
+                stored.dtype,
+                DeepTimeError::corrupt_archive,
+            )?;
+            if fields.insert(stored.field_id, plane).is_some() {
                 return Err(DeepTimeError::corrupt_archive("duplicate field plane"));
             }
         }
-        let (events, provinces) = match (m.source_planet_id, m.events, m.provinces) {
+        let (events, provinces) = match (
+            manifest.source_planet_id,
+            manifest.events,
+            manifest.provinces,
+        ) {
             (None, Some(events), Some(provinces)) => (
                 self.read_rows::<CausalEvent>(&events)?,
                 self.get(&provinces)?,
             ),
-            (Some(_), None, None) if m.profile == ContainerProfile::PlanetClient => {
+            (Some(_), None, None) if manifest.profile == ContainerProfile::PlanetClient => {
                 (Vec::new(), ProvinceGraph::default())
             }
             _ => return Err(DeepTimeError::corrupt_archive("incomplete profile tables")),
@@ -441,7 +501,7 @@ impl ContainerStore {
         let model = ReadModel {
             run_id: meta.run_id,
             era: meta.era,
-            epoch: m.epoch,
+            epoch: manifest.epoch,
             sim_time_s: meta.sim_time_s,
             face_res: meta.face_res,
             spec: meta.spec,
@@ -449,25 +509,26 @@ impl ContainerStore {
             field_catalog,
             material_catalog,
             fields,
-            strata: self.read_rows::<StrataStack>(&m.strata)?,
-            interior: self.read_rows::<InteriorProfile>(&m.interior)?,
-            anchored_headers: self.read_rows::<AnchoredHeader>(&m.anchored_headers)?,
-            anchored_payloads: self.get::<BTreeMap<StableId, Value>>(&m.anchored_payloads)?,
+            strata: self.read_rows::<StrataStack>(&manifest.strata)?,
+            interior: self.read_rows::<InteriorProfile>(&manifest.interior)?,
+            anchored_headers: self.read_rows::<AnchoredHeader>(&manifest.anchored_headers)?,
+            anchored_payloads: self
+                .get::<BTreeMap<StableId, Value>>(&manifest.anchored_payloads)?,
             events,
             provinces,
         };
-        if model.compute_planet_id() != m.planet_id {
+        if model.compute_planet_id() != manifest.planet_id {
             return Err(DeepTimeError::corrupt_archive("planet ID mismatch"));
         }
         Ok(model)
     }
 
-    fn catalogs(&self, m: &Manifest) -> DeepTimeResult<(FieldCatalog, MaterialCatalog)> {
-        let mut field_catalog: FieldCatalog = self.get(&m.field_catalog)?;
+    fn catalogs(&self, manifest: &Manifest) -> DeepTimeResult<(FieldCatalog, MaterialCatalog)> {
+        let mut field_catalog: FieldCatalog = self.get(&manifest.field_catalog)?;
         field_catalog.rebuild_indices()?;
-        let mut material_catalog: MaterialCatalog = self.get(&m.material_catalog)?;
+        let mut material_catalog: MaterialCatalog = self.get(&manifest.material_catalog)?;
         material_catalog.rebuild_index()?;
-        if material_catalog.digest(&field_catalog) != m.catalog_digest {
+        if material_catalog.digest(&field_catalog) != manifest.catalog_digest {
             return Err(DeepTimeError::corrupt_archive(
                 "embedded catalog digest mismatch",
             ));
@@ -477,7 +538,7 @@ impl ContainerStore {
 
     pub fn save_checkpoint(&self, epoch: u64, raw: &[u8]) -> DeepTimeResult<ContentHash> {
         let _lock = self.lock()?;
-        let path = self.root.join("manifest.json");
+        let path = self.manifest_path();
         if path.try_exists()? && self.read_manifest(&path)?.profile != ContainerProfile::Run {
             return Err(DeepTimeError::invalid_config(
                 "checkpoint requires run profile",
@@ -526,6 +587,7 @@ impl ContainerStore {
     }
 }
 
+/// Write-once file: identical content is a no-op, different content is an error.
 fn immutable(path: &Path, bytes: &[u8]) -> DeepTimeResult<()> {
     match fs::read(path) {
         Ok(old) if old == bytes => Ok(()),
@@ -540,20 +602,25 @@ fn immutable(path: &Path, bytes: &[u8]) -> DeepTimeResult<()> {
     }
 }
 
+/// `mismatch` types the error: invalid caller input when saving, corrupt
+/// archive data when loading.
 fn validate_plane(
-    res: u32,
+    face_res: u32,
     catalog: &FieldCatalog,
     id: FieldId,
     plane: &DenseFieldPlane,
     dtype: FieldDType,
+    mismatch: fn(String) -> DeepTimeError,
 ) -> DeepTimeResult<()> {
-    let cells = (res as u64).pow(2).checked_mul(6);
-    if plane.face_res != res
+    // Six cube faces of face_res^2 cells. (2^32 - 1)^2 fits in u64; the
+    // multiplication by six is checked.
+    let cells = u64::from(face_res).pow(2).checked_mul(6);
+    if plane.face_res != face_res
         || plane.field_id != id
         || cells != Some(plane.buffer.len() as u64)
         || catalog.get_by_id(id)?.dtype != dtype
     {
-        return Err(DeepTimeError::corrupt_archive(format!(
+        return Err(mismatch(format!(
             "invalid dimensions, id or dtype of field {}",
             id.0
         )));
@@ -562,23 +629,14 @@ fn validate_plane(
 }
 
 fn encode_values(buffer: &FieldBuffer) -> (FieldDType, Vec<u8>) {
+    fn le_bytes<const N: usize, T: Copy>(values: &[T], to_le: fn(T) -> [u8; N]) -> Vec<u8> {
+        values.iter().flat_map(|&x| to_le(x)).collect()
+    }
     match buffer {
-        FieldBuffer::F32(v) => (
-            FieldDType::F32,
-            v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        ),
-        FieldBuffer::F64(v) => (
-            FieldDType::F64,
-            v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        ),
-        FieldBuffer::U16(v) => (
-            FieldDType::U16,
-            v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        ),
-        FieldBuffer::U32(v) => (
-            FieldDType::U32,
-            v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        ),
+        FieldBuffer::F32(v) => (FieldDType::F32, le_bytes(v, f32::to_le_bytes)),
+        FieldBuffer::F64(v) => (FieldDType::F64, le_bytes(v, f64::to_le_bytes)),
+        FieldBuffer::U16(v) => (FieldDType::U16, le_bytes(v, u16::to_le_bytes)),
+        FieldBuffer::U32(v) => (FieldDType::U32, le_bytes(v, u32::to_le_bytes)),
     }
 }
 
