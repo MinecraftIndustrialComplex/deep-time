@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lid-regime diagnosis from the sheet itself (spec 01 section 2.3, trap T16).
 //!
-//! A lid fails where the stress-plus-buoyancy nucleation drive of `S(x)` exceeds the intact
-//! lithosphere yield strength at a lateral buoyancy contrast. The probe ages an otherwise
+//! A lid fails where the stress-plus-buoyancy nucleation drive of `S(x)` (the unsupported edge
+//! load of the column plus the compressive line stress) exceeds the intact lithosphere yield
+//! strength at a lateral buoyancy contrast. The probe ages an otherwise
 //! quiescent lid (no damage, no slab) through `probe_ages_myr`, solves the sheet at each age and
 //! records the first age at which any cell fails:
 //!
@@ -76,7 +77,8 @@ pub fn failure_ratios(
         .map(|c| {
             let gm = net_grad[c][0].hypot(net_grad[c][1]);
             if fields.net_deficit_kg_m2[c] > 0.0 && gm > 0.0 {
-                fields.nucleation_drive_n_m(c, compressive_stress_n_m[c]) / intact_yield_n_m[c]
+                fields.nucleation_drive_n_m(grad, c, compressive_stress_n_m[c])
+                    / intact_yield_n_m[c]
             } else {
                 0.0
             }

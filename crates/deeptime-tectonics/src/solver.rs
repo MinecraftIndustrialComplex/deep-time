@@ -14,9 +14,12 @@
 //! log-space under-relaxed Picard iteration. Area creation and destruction happen at the trench
 //! through the weak megathrust and the slab sink, not through an oceanic `lambda_r` discount.
 //!
-//! Damage is slip-based crack-band damage: `D += eps_II * dx * dt / D_c` (slip across a band of
+//! Damage is slip-based crack-band damage: `D += eps_p * dx * dt / D_c` (slip across a band of
 //! one cell width `dx`, so grid independent) followed by thermal healing `D *= exp(-dt /
-//! tau_heal)`. Strength weakens as `f(D) = 1 - (1 - f_min) min(D, 1)`.
+//! tau_heal)`. Strength weakens as `f(D) = 1 - (1 - f_min) min(D, 1)`. The slip is frictional:
+//! `eps_p` is the plastic part of the strain rate (`SheetSolution::plastic_strain_rate_s`), so
+//! the ductile creep of plate interiors builds no faults and damage localizes on the yielding
+//! bands that become plate boundaries.
 #![allow(clippy::needless_range_loop)] // Index loops mirror the per-cell field notation.
 
 use crate::grad::GradientOperator;
@@ -25,9 +28,11 @@ use crate::slab::{SECONDS_PER_MYR, SlabParams, SlabState};
 use deeptime_kernel::column::{ColumnInput, ColumnModel};
 use deeptime_kernel::mesh::{CubedSphere, cross3, scale3};
 use deeptime_kernel::solver::{
-    LinearSolver, PreconditionerKind, SolverConfig, assemble_viscous_sheet, gpe_force_rhs,
+    LinearSolver, Preconditioner, PreconditionerKind, SolveReport, SolverConfig, SpdMatrix,
+    assemble_viscous_sheet, gpe_force_rhs,
 };
 use deeptime_model::{DeepTimeError, DeepTimeResult};
+use deeptime_runtime::{CancelToken, Executor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -77,7 +82,11 @@ impl DamageParams {
     }
 }
 
-/// Advances slip damage over `dt_s` with strain rates `eps_ii_s`.
+/// Advances slip damage over `dt_s` with slip strain rates `eps_ii_s`.
+///
+/// Pass the frictional slip rate `SheetSolution::plastic_strain_rate_s` (as `TectonicModel`
+/// does): ductile creep is not fault slip, and feeding the total `eps_II` damages slowly creeping
+/// plate interiors everywhere instead of localizing plate boundaries.
 pub fn damage_step(
     mesh: &CubedSphere,
     damage: &mut [f64],
@@ -149,6 +158,11 @@ pub struct SheetParams {
     /// Basal drag `c_b = eta_asthenosphere / h_channel` (Pa s/m), `> 0`.
     pub basal_drag_pa_s_m: f64,
     /// Mantle basal flow `v_b = -beta grad(delta_T_m)` coefficient (m^2 s^-1 K^-1).
+    ///
+    /// Buoyancy-driven channel flow of the shell under the plates,
+    /// `beta = alpha rho_m g D^3 / (12 eta_a)`: with `D` = 300 km and an asthenosphere of
+    /// `eta_a` about `5e19` Pa s, `beta` is about `4e-5`, so a 100 K anomaly varying over 2,500 km
+    /// drives a basal flow of about 5 cm/yr.
     pub mantle_flow_m2_s_k: f64,
     /// Megathrust trench line strength (N/m), about `1e12`.
     pub megathrust_strength_n_m: f64,
@@ -168,6 +182,11 @@ pub struct SheetParams {
 
 impl SheetParams {
     /// Earth-calibrated defaults with the planet's yield stress.
+    ///
+    /// Calibrated against the NNR-MORVEL56 present-day benchmark (prescribed slabs and damaged
+    /// boundaries) and the coupled self-organization test (no slab, no damage and no prescribed
+    /// kinematics at the start): mantle basal flow of about 5 cm/yr per 100 K anomaly, and a
+    /// 10 km critical slip so a plastic shear band weakens fully after about 10 km of fault slip.
     pub fn earth_like(yield_stress_pa: f64) -> Self {
         Self {
             yield_stress_pa,
@@ -176,7 +195,7 @@ impl SheetParams {
             reference_strain_rate_s: 1.0e-15,
             strain_rate_floor_s: 1.0e-21,
             basal_drag_pa_s_m: 5.0e14,
-            mantle_flow_m2_s_k: 0.0,
+            mantle_flow_m2_s_k: 4.0e-5,
             megathrust_strength_n_m: 1.0e12,
             semi_implicit_dt_s: 0.0,
             picard_max_iters: 60,
@@ -185,7 +204,10 @@ impl SheetParams {
             preconditioner: PreconditionerKind::CoarseGridGalerkin,
             linear_rel_tol: 1.0e-8,
             linear_max_iters: 4_000,
-            damage: DamageParams::default(),
+            damage: DamageParams {
+                critical_slip_m: 10_000.0,
+                ..DamageParams::default()
+            },
             slab: SlabParams::default(),
         }
     }
@@ -398,16 +420,40 @@ impl ColumnFields {
         self.gamma_n_m.is_empty()
     }
 
+    /// Unsupported edge load of cell `c` (kg/m^2): the part of its thermal mass deficit that is
+    /// not carried by an equally dense neighbour,
+    /// `min( dm'_thermal(c), max_s (dm_net(c) - dm_net(s)) )` over the stencil neighbours `s`.
+    ///
+    /// Negative buoyancy can only bend a hinge down where the lithosphere has a free edge against
+    /// more buoyant lithosphere (a passive continental margin, a young/old age offset, a thick
+    /// crust boundary). Inside a smoothly cooling plate every column hangs between neighbours of
+    /// almost the same density, so its weight is carried isostatically as a continuous plate and
+    /// only the small cell-to-cell step is free to sink. At a sharp margin the step exceeds the
+    /// column's own thermal deficit and the full slab weight is free.
+    pub fn edge_load_kg_m2(&self, grad: &GradientOperator, c: usize) -> f64 {
+        let net = &self.net_deficit_kg_m2;
+        let step = grad
+            .neighbors(c)
+            .iter()
+            .map(|&(s, _, _)| net[c] - net[s as usize])
+            .fold(0.0f64, f64::max);
+        step.min(self.thermal_deficit_kg_m2[c].max(0.0))
+    }
+
     /// Stress-plus-buoyancy nucleation drive of `S(x)` at cell `c` (N/m):
-    /// `g dm'_thermal L_lith + compressive line stress` for columns that sink (net deficit `> 0`,
+    /// `g edge_load L_lith + compressive line stress` for columns that sink (net deficit `> 0`,
     /// i.e. ocean floor past the crustal-buoyancy crossover), and zero for buoyant columns. The
-    /// pull of a nucleating slab is its thermal mass deficit, as in the slab-pull law (spec 01
-    /// section 2.7): the basaltic crust converts to eclogite on descent and stops resisting.
-    pub fn nucleation_drive_n_m(&self, c: usize, compressive_n_m: f64) -> f64 {
+    /// pull of a nucleating slab is its unsupported thermal mass deficit
+    /// ([`Self::edge_load_kg_m2`]), as in the slab-pull law (spec 01 section 2.7): the basaltic
+    /// crust converts to eclogite on descent and stops resisting.
+    pub fn nucleation_drive_n_m(
+        &self,
+        grad: &GradientOperator,
+        c: usize,
+        compressive_n_m: f64,
+    ) -> f64 {
         if self.net_deficit_kg_m2[c] > 0.0 {
-            self.gravity_m_s2
-                * self.thermal_deficit_kg_m2[c].max(0.0)
-                * self.lithosphere_thickness_m[c]
+            self.gravity_m_s2 * self.edge_load_kg_m2(grad, c) * self.lithosphere_thickness_m[c]
                 + compressive_n_m
         } else {
             0.0
@@ -442,6 +488,10 @@ pub struct SheetSolution {
     pub intact_yield_n_m: Vec<f64>,
     /// Cells where the plastic branch sets the viscosity.
     pub yielding: Vec<bool>,
+    /// Plastic (frictional) part of the strain rate (s^-1): the total `eps_II` less the creep
+    /// `sigma_II / (2 eta_ductile)` at the line stress of the solve,
+    /// `eps_II (1 - eta_bar / eta_ductile)`. Zero where ductile creep carries the deformation.
+    pub plastic_strain_rate_s: Vec<f64>,
     pub picard_iters: usize,
     pub picard_rel_change: f64,
     pub linear_iters: usize,
@@ -517,11 +567,75 @@ fn check_finite(name: &str, v: &[f64], iter: usize) -> DeepTimeResult<()> {
     Ok(())
 }
 
-/// Solves the viscoplastic sheet by Picard iteration.
+/// Linear back end of the Picard loop: where preconditioners are built and PCG runs.
+trait SheetLinear {
+    fn check(&self) -> DeepTimeResult<()>;
+    fn build(&self, kind: PreconditionerKind, a: &SpdMatrix) -> DeepTimeResult<Preconditioner>;
+    fn solve(
+        &self,
+        solver: &LinearSolver,
+        a: &SpdMatrix,
+        pc: &Preconditioner,
+        b: &[f64],
+        x0: &[f64],
+    ) -> DeepTimeResult<(Vec<f64>, SolveReport)>;
+}
+
+/// The caller's current Rayon pool, never cancelled (`solve_sheet`).
+struct CurrentPool;
+
+impl SheetLinear for CurrentPool {
+    fn check(&self) -> DeepTimeResult<()> {
+        Ok(())
+    }
+
+    fn build(&self, kind: PreconditionerKind, a: &SpdMatrix) -> DeepTimeResult<Preconditioner> {
+        Preconditioner::build(kind, a)
+    }
+
+    fn solve(
+        &self,
+        solver: &LinearSolver,
+        a: &SpdMatrix,
+        pc: &Preconditioner,
+        b: &[f64],
+        x0: &[f64],
+    ) -> DeepTimeResult<(Vec<f64>, SolveReport)> {
+        solver.solve_with(a, pc, b, Some(x0))
+    }
+}
+
+/// An explicit executor with cooperative cancellation (`solve_sheet_with_executor`).
+struct OnExecutor<'a, E: Executor> {
+    exec: &'a E,
+    cancel: &'a CancelToken,
+}
+
+impl<E: Executor> SheetLinear for OnExecutor<'_, E> {
+    fn check(&self) -> DeepTimeResult<()> {
+        self.cancel.check()
+    }
+
+    fn build(&self, kind: PreconditionerKind, a: &SpdMatrix) -> DeepTimeResult<Preconditioner> {
+        Preconditioner::build_on_executor(kind, a, self.exec, self.cancel)
+    }
+
+    fn solve(
+        &self,
+        solver: &LinearSolver,
+        a: &SpdMatrix,
+        pc: &Preconditioner,
+        b: &[f64],
+        x0: &[f64],
+    ) -> DeepTimeResult<(Vec<f64>, SolveReport)> {
+        solver.solve_with_executor(a, pc, b, Some(x0), self.exec, self.cancel)
+    }
+}
+
+/// Solves the viscoplastic sheet by Picard iteration on the caller's current Rayon pool.
 ///
-/// D-04: NaN or infinite values, a diverging Picard sequence (the velocity increment grows to
-/// `1e3` times the first increment) or exhausting `picard_max_iters` return
-/// `ErrorCode::NumericalDivergence`; nothing is accepted silently.
+/// Identical to [`solve_sheet_with_executor`] (bit for bit, for any executor) without
+/// cancellation.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_sheet(
     mesh: &CubedSphere,
@@ -532,7 +646,62 @@ pub fn solve_sheet(
     slab: &SlabState,
     v0: Option<&[f64]>,
 ) -> DeepTimeResult<SheetSolution> {
+    solve_sheet_impl(mesh, grad, params, fields, damage, slab, v0, &CurrentPool)
+}
+
+/// Solves the viscoplastic sheet by Picard iteration, running every preconditioner build and PCG
+/// kernel on `exec` and honouring `cancel` before each Picard iteration and inside every linear
+/// solve. The kernel's fixed chunking makes the result bit-identical for every executor.
+///
+/// Inexact Picard: iterations whose viscosity is still moving are solved to
+/// `max(linear_rel_tol, 0.1 picard_rel_tol)`, a tenth of the Picard tolerance, so the linear
+/// error never masks the Picard change; once the velocity change falls below `picard_rel_tol`
+/// the iterate is re-solved to the full `linear_rel_tol`, and only a full-tolerance iterate that
+/// meets `picard_rel_tol` is accepted. The multigrid hierarchy is built once from the first
+/// operator and reused as the preconditioner of the later operators (any SPD preconditioner
+/// keeps PCG exact to its tolerance), and rebuilt from the current operator for the
+/// full-tolerance solves.
+///
+/// D-04: NaN or infinite values, a diverging Picard sequence (the velocity increment grows to
+/// `1e3` times the first increment) or exhausting `picard_max_iters` return
+/// `ErrorCode::NumericalDivergence`; nothing is accepted silently.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_sheet_with_executor<E: Executor>(
+    mesh: &CubedSphere,
+    grad: &GradientOperator,
+    params: &SheetParams,
+    fields: &ColumnFields,
+    damage: &[f64],
+    slab: &SlabState,
+    v0: Option<&[f64]>,
+    exec: &E,
+    cancel: &CancelToken,
+) -> DeepTimeResult<SheetSolution> {
+    solve_sheet_impl(
+        mesh,
+        grad,
+        params,
+        fields,
+        damage,
+        slab,
+        v0,
+        &OnExecutor { exec, cancel },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_sheet_impl<L: SheetLinear>(
+    mesh: &CubedSphere,
+    grad: &GradientOperator,
+    params: &SheetParams,
+    fields: &ColumnFields,
+    damage: &[f64],
+    slab: &SlabState,
+    v0: Option<&[f64]>,
+    linear: &L,
+) -> DeepTimeResult<SheetSolution> {
     params.validate()?;
+    linear.check()?;
     let n = mesh.cell_count();
     if fields.len() != n || damage.len() != n || slab.s_kg_m2.len() != n {
         return Err(DeepTimeError::invalid_config(
@@ -584,10 +753,16 @@ pub fn solve_sheet(
             .collect()
     };
 
-    let mut cfg = SolverConfig::new(STAGE, params.preconditioner);
-    cfg.rel_tol = params.linear_rel_tol;
-    cfg.max_iters = params.linear_max_iters;
-    let solver = LinearSolver::new(cfg);
+    let solver_at = |rel_tol: f64| {
+        let mut cfg = SolverConfig::new(STAGE, params.preconditioner);
+        cfg.rel_tol = rel_tol;
+        cfg.max_iters = params.linear_max_iters;
+        LinearSolver::new(cfg)
+    };
+    let full_tol = params.linear_rel_tol;
+    let loose_tol = full_tol.max(0.1 * params.picard_rel_tol);
+    let full = solver_at(full_tol);
+    let loose = solver_at(loose_tol);
 
     let mut v = match v0 {
         Some(g) if g.len() == 2 * n => g.to_vec(),
@@ -612,12 +787,32 @@ pub fn solve_sheet(
     let mut iters = 0;
     let omega = params.picard_relaxation;
     let mut strain;
+    // Preconditioner of the loose solves, built from the first operator and reused.
+    let mut reused_pc: Option<Preconditioner> = None;
+    // Whether the next solve runs at the full linear tolerance.
+    let mut finishing = loose_tol <= full_tol;
     loop {
+        linear.check()?;
         iters += 1;
         let a = assemble_viscous_sheet(mesh, &eta, &drag, &k_thick)?;
-        let (v_new, rep) = solver
-            .solve(&a, &rhs, Some(&v))
-            .map_err(|e| e.with_context(STAGE, iters as u64))?;
+        let solved_full = finishing;
+        let (v_new, rep) = if solved_full {
+            let pc = linear
+                .build(params.preconditioner, &a)
+                .map_err(|e| e.with_context(STAGE, iters as u64))?;
+            linear.solve(&full, &a, &pc, &rhs, &v)
+        } else {
+            let pc = match reused_pc.take() {
+                Some(pc) => pc,
+                None => linear
+                    .build(params.preconditioner, &a)
+                    .map_err(|e| e.with_context(STAGE, iters as u64))?,
+            };
+            let solved = linear.solve(&loose, &a, &pc, &rhs, &v);
+            reused_pc = Some(pc);
+            solved
+        }
+        .map_err(|e| e.with_context(STAGE, iters as u64))?;
         linear_iters += rep.iters;
         check_finite("velocity", &v_new, iters)?;
         let dn: f64 = v_new
@@ -642,7 +837,10 @@ pub fn solve_sheet(
         v = v_new;
         strain = StrainFields::compute(mesh, grad, &v)?;
         if rel_change <= params.picard_rel_tol && iters > 1 {
-            break;
+            if solved_full {
+                break;
+            }
+            finishing = true;
         }
         if iters >= params.picard_max_iters {
             return Err(DeepTimeError::numerical_divergence(
@@ -665,6 +863,7 @@ pub fn solve_sheet(
     let mut line_stress = Vec::with_capacity(n);
     let mut compressive = Vec::with_capacity(n);
     let mut yielding = Vec::with_capacity(n);
+    let mut plastic_rate = Vec::with_capacity(n);
     for c in 0..n {
         let e = strain.strain[c];
         let tr = e[0] + e[1];
@@ -676,7 +875,10 @@ pub fn solve_sheet(
         let (smin, _, _) = crate::grad::sym_eigen(&s);
         line_stress.push(s);
         compressive.push((-smin).max(0.0));
-        yielding.push(plastic(strain.eps_ii_s[c], c) < eta_ductile[c]);
+        let eps = strain.eps_ii_s[c];
+        let creep = eta_ductile[c];
+        yielding.push(plastic(eps, c) < creep);
+        plastic_rate.push(eps * (1.0 - eta[c] / creep).clamp(0.0, 1.0));
     }
     let dotv = |f: &[f64]| f.iter().zip(&v).map(|(a, b)| a * b).sum::<f64>();
     let forces = ForceReport {
@@ -701,6 +903,7 @@ pub fn solve_sheet(
         yield_strength_n_m: yield_eff,
         intact_yield_n_m: yield_intact,
         yielding,
+        plastic_strain_rate_s: plastic_rate,
         picard_iters: iters,
         picard_rel_change: rel_change,
         linear_iters,

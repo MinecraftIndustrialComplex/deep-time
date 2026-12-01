@@ -41,7 +41,8 @@ pub use slab::{
 };
 pub use solver::{
     ColumnFields, DamageParams, ForceReport, SheetColumns, SheetParams, SheetSolution, damage_step,
-    net_rotation, plastic_dissipation_per_length, solve_sheet, yield_strengths,
+    net_rotation, plastic_dissipation_per_length, solve_sheet, solve_sheet_with_executor,
+    yield_strengths,
 };
 pub use trench::{
     AU_M3_S, TrenchLedger, TrenchParams, TrenchReservoir, TrenchSegmentInput, TrenchStepReport,

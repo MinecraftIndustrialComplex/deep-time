@@ -26,9 +26,31 @@ use deeptime_kernel::solver::{
     assemble_scalar_laplacian,
 };
 use deeptime_model::{DeepTimeError, DeepTimeResult, PlanetSpec};
+use deeptime_runtime::Philox4x64;
 use serde::{Deserialize, Serialize};
 
 const STAGE: &str = "mantle.shell_2d";
+/// Keyed stream of the convective seed planform.
+const CONVECTIVE_SEED_STREAM: &str = "mantle.shell_2d.convective_seed";
+/// Spherical-harmonic degrees of the convective seed (whole-mantle planform scales).
+const CONVECTIVE_SEED_DEGREES: std::ops::RangeInclusive<u32> = 2..=5;
+/// Keyed zonal-harmonic axes summed per degree.
+const CONVECTIVE_SEED_AXES_PER_DEGREE: u64 = 3;
+
+/// Legendre polynomial `P_l(x)` by the Bonnet recurrence.
+fn legendre(l: u32, x: f64) -> f64 {
+    let (mut p0, mut p1) = (1.0, x);
+    if l == 0 {
+        return p0;
+    }
+    for k in 1..l {
+        let k = f64::from(k);
+        let p2 = ((2.0 * k + 1.0) * x * p1 - k * p0) / (k + 1.0);
+        p0 = p1;
+        p1 = p2;
+    }
+    p1
+}
 
 /// Parameters of the buoyancy shell. [`ShellParams::from_spec`] takes gravity, mantle density
 /// and ocean presence from the planet; the rest are physical shell constants.
@@ -219,6 +241,69 @@ impl MantleShell {
             delta_t_k: vec![0.0; n],
             h_dyn_m: vec![0.0; n],
         })
+    }
+
+    /// A shell that starts from a large-scale convective planform instead of a quiescent mantle.
+    ///
+    /// `delta_t_k` is a keyed sum of zonal spherical harmonics `a P_l(u . x)` of degrees
+    /// `l = 2..=5` about keyed axes `u` (each one an exact degree-`l` harmonic), with a red
+    /// `1 / l` amplitude spectrum, projected to zero area-weighted mean and scaled to the
+    /// area-weighted RMS `rms_anomaly_k`. `h_dyn_m` is refreshed from it, so dynamic topography and
+    /// basal traction gradients are live from the first epoch. The pattern depends only on `seed`
+    /// and cell positions (never on thread count). `MantleShell::new` is unchanged.
+    pub fn with_convective_seed(
+        mesh: &CubedSphere,
+        params: ShellParams,
+        seed: u64,
+        rms_anomaly_k: f64,
+    ) -> DeepTimeResult<Self> {
+        if !(rms_anomaly_k.is_finite() && rms_anomaly_k >= 0.0) {
+            return Err(DeepTimeError::invalid_config(format!(
+                "convective seed rms_anomaly_k must be finite and >= 0, got {rms_anomaly_k}"
+            )));
+        }
+        let mut shell = Self::new(mesh, params)?;
+        if rms_anomaly_k == 0.0 {
+            return Ok(shell);
+        }
+        let mut field = vec![0.0; mesh.cell_count()];
+        for l in CONVECTIVE_SEED_DEGREES {
+            let rng = Philox4x64::new(seed, CONVECTIVE_SEED_STREAM, l as u64, 0);
+            for k in 0..CONVECTIVE_SEED_AXES_PER_DEGREE {
+                let d = 4 * k;
+                let axis = [
+                    rng.standard_normal(d),
+                    rng.standard_normal(d + 1),
+                    rng.standard_normal(d + 2),
+                ];
+                let norm = dot3(axis, axis).sqrt();
+                if !(norm.is_finite() && norm > 0.0) {
+                    return Err(DeepTimeError::numerical_divergence(
+                        STAGE,
+                        0,
+                        format!("degenerate convective seed axis for degree {l}"),
+                    ));
+                }
+                let axis = [axis[0] / norm, axis[1] / norm, axis[2] / norm];
+                let amp = rng.standard_normal(d + 3) / l as f64;
+                for (f, p) in field.iter_mut().zip(&mesh.pos) {
+                    *f += amp * legendre(l, dot3(axis, *p));
+                }
+            }
+        }
+        remove_area_mean(mesh, &mut field);
+        let rms = area_mean(mesh, &field.iter().map(|t| t * t).collect::<Vec<_>>()).sqrt();
+        if !(rms.is_finite() && rms > 0.0) {
+            return Err(DeepTimeError::numerical_divergence(
+                STAGE,
+                0,
+                format!("convective seed has degenerate RMS {rms}"),
+            ));
+        }
+        let scale = rms_anomaly_k / rms;
+        shell.delta_t_k = field.into_iter().map(|t| t * scale).collect();
+        shell.refresh_dynamic_topography(mesh)?;
+        Ok(shell)
     }
 
     fn operator(&self, mesh: &CubedSphere, dt_s: f64) -> DeepTimeResult<SpdMatrix> {

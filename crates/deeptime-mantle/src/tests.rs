@@ -328,6 +328,80 @@ fn tangent_gradient_recovers_a_linear_field_and_inputs_are_validated() {
     assert!(shell.step(&mesh, MYR_S, &forcing).is_err());
 }
 
+#[test]
+fn convective_seed_is_keyed_zero_mean_large_scale_and_drives_topography() {
+    let mesh = CubedSphere::new(16, 6.371e6).unwrap();
+    let n = mesh.cell_count();
+    let rms_k = 120.0;
+    let shell = MantleShell::with_convective_seed(&mesh, shell_params(), 42, rms_k).unwrap();
+    // Zero area mean and the requested RMS.
+    assert!(area_mean(&mesh, &shell.delta_t_k).abs() < 1e-9);
+    let sq: Vec<f64> = shell.delta_t_k.iter().map(|t| t * t).collect();
+    let rms = area_mean(&mesh, &sq).sqrt();
+    assert!((rms - rms_k).abs() < 1e-9 * rms_k, "rms {rms}");
+    // Degrees 2..=5 only: no dipole (l = 1) moment, and the planform is smooth cell to cell.
+    for axis in 0..3 {
+        let moment: Vec<f64> = shell
+            .delta_t_k
+            .iter()
+            .zip(&mesh.pos)
+            .map(|(t, p)| t * p[axis])
+            .collect();
+        let m = area_mean(&mesh, &moment);
+        assert!(m.abs() < 0.02 * rms_k, "dipole moment {axis}: {m}");
+    }
+    // Large-scale planform: the departure from the stencil mean (a discrete Laplacian) is a
+    // small fraction of the anomaly itself.
+    let rough: Vec<f64> = (0..n)
+        .map(|c| {
+            let st = &mesh.stencil_of(c)[1..];
+            let mean =
+                st.iter().map(|&s| shell.delta_t_k[s as usize]).sum::<f64>() / st.len() as f64;
+            (shell.delta_t_k[c] - mean).powi(2)
+        })
+        .collect();
+    let rough = area_mean(&mesh, &rough).sqrt();
+    assert!(rough < 0.15 * rms_k, "stencil roughness {rough} K");
+    // Live dynamic topography (+/- several hundred metres) and basal traction gradients.
+    let (lo, hi) = shell
+        .h_dyn_m
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| {
+            (a.min(*h), b.max(*h))
+        });
+    eprintln!("convective seed: h_dyn {lo:.0}..{hi:.0} m, stencil roughness {rough:.2} K");
+    assert!(lo < -300.0 && hi > 300.0, "h_dyn {lo}..{hi}");
+    assert!(lo > -2_500.0 && hi < 2_500.0, "h_dyn {lo}..{hi}");
+    let traction = shell.basal_traction_pa(&mesh).unwrap();
+    assert!(traction.iter().any(|t| t[0].hypot(t[1]) > 1.0e3));
+    // Keyed: same seed bit-identical, another seed different, and the pattern is a function of
+    // position, not of the mesh resolution.
+    let again = MantleShell::with_convective_seed(&mesh, shell_params(), 42, rms_k).unwrap();
+    assert_eq!(again, shell);
+    let other = MantleShell::with_convective_seed(&mesh, shell_params(), 43, rms_k).unwrap();
+    assert_ne!(other.delta_t_k, shell.delta_t_k);
+    let fine = CubedSphere::new(32, 6.371e6).unwrap();
+    let fine_shell = MantleShell::with_convective_seed(&fine, shell_params(), 42, rms_k).unwrap();
+    let mismatch: Vec<f64> = (0..fine.cell_count())
+        .map(|c| {
+            let coarse = mesh.locate(fine.pos[c]).unwrap() as usize;
+            (fine_shell.delta_t_k[c] - shell.delta_t_k[coarse]).powi(2)
+        })
+        .collect();
+    let mismatch = area_mean(&fine, &mismatch).sqrt();
+    eprintln!("convective seed: N=16 vs N=32 RMS mismatch {mismatch:.2} K");
+    assert!(
+        mismatch < 0.25 * rms_k,
+        "N=16 vs N=32 seed mismatch {mismatch} K"
+    );
+    // A zero amplitude is the quiescent shell; invalid amplitudes are explicit errors.
+    let quiet = MantleShell::with_convective_seed(&mesh, shell_params(), 42, 0.0).unwrap();
+    assert_eq!(quiet, MantleShell::new(&mesh, shell_params()).unwrap());
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(MantleShell::with_convective_seed(&mesh, shell_params(), 42, bad).is_err());
+    }
+}
+
 struct PlumeRun {
     pop: PlumePopulation,
     events: Vec<deeptime_model::CausalEvent>,

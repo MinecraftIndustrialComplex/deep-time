@@ -350,8 +350,11 @@ fn lid_regime_contrast_earth_mobile_venus_episodic_mars_stagnant() {
         let established = (0..n)
             .filter(|&c| tm.slab().presence(&mesh, slab_params, c) > 0.5)
             .count();
+        // Megathrust-weak: the slab has taken the yield strength more than half way from the
+        // intact lid toward the megathrust line strength.
+        let sol = tm.solution();
         let weak = (0..n)
-            .filter(|&c| tm.solution().yield_strength_n_m[c] < 2.0 * megathrust)
+            .filter(|&c| sol.yield_strength_n_m[c] < 0.5 * (sol.intact_yield_n_m[c] + megathrust))
             .count();
         eprintln!(
             "{name} coupled 16 Myr: rms {:.3} -> {:.3} cm/yr, slab mass {slab_mass:.3e} kg, \
@@ -1079,4 +1082,459 @@ fn resolution_convergence_across_n8_n16_n32_velocity_and_dissipation() {
         (pl16 - pl32).abs() / pl32 < 0.45 && (pl8 - pl32).abs() / pl32 < 0.65,
         "plastic dissipation N=8/16/32: {pl8:.3e} / {pl16:.3e} / {pl32:.3e}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coupled self-organization from an unstructured start
+// ---------------------------------------------------------------------------------------------
+
+/// Legendre polynomial `P_l(x)`.
+fn legendre(l: u32, x: f64) -> f64 {
+    let (mut p0, mut p1) = (1.0, x);
+    if l == 0 {
+        return p0;
+    }
+    for k in 1..l {
+        let k = f64::from(k);
+        let p2 = ((2.0 * k + 1.0) * x * p1 - k * p0) / (k + 1.0);
+        p0 = p1;
+        p1 = p2;
+    }
+    p1
+}
+
+fn unit(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Smooth zero-mean large-scale mantle anomaly (degrees 2..4 zonal harmonics about fixed axes),
+/// scaled to an area-weighted RMS of `rms_k`.
+fn mantle_anomaly_k(mesh: &CubedSphere, rms_k: f64) -> Vec<f64> {
+    let modes: [(u32, [f64; 3], f64); 5] = [
+        (2, [0.3, 0.9, 0.2], 1.0),
+        (2, [0.8, -0.1, 0.6], -0.7),
+        (3, [-0.5, 0.4, 0.75], 0.6),
+        (3, [0.2, -0.6, 0.7], -0.5),
+        (4, [0.9, 0.3, -0.3], 0.35),
+    ];
+    let mut f: Vec<f64> = mesh
+        .pos
+        .iter()
+        .map(|&p| {
+            modes
+                .iter()
+                .map(|&(l, u, a)| a * legendre(l, dot(unit(u), p)))
+                .sum()
+        })
+        .collect();
+    let area: f64 = mesh.area_m2.iter().sum();
+    let mean = f.iter().zip(&mesh.area_m2).map(|(t, a)| t * a).sum::<f64>() / area;
+    f.iter_mut().for_each(|t| *t -= mean);
+    let rms = (f
+        .iter()
+        .zip(&mesh.area_m2)
+        .map(|(t, a)| t * t * a)
+        .sum::<f64>()
+        / area)
+        .sqrt();
+    f.iter_mut().for_each(|t| *t *= rms_k / rms);
+    f
+}
+
+/// Oceanic + continental lithosphere over a convecting mantle, with no slab, no damage and no
+/// prescribed plate kinematics: young sea floor over upwellings, old sea floor over
+/// downwellings, three continental blocks with passive margins.
+fn unorganized_planet(face_res: u32) -> (CubedSphere, SheetColumns) {
+    let mesh = CubedSphere::new(face_res, R_EARTH).unwrap();
+    let n = mesh.cell_count();
+    let dt = mantle_anomaly_k(&mesh, 100.0);
+    let mut cols = ocean_columns(n, 60.0);
+    let continents: [([f64; 3], f64); 3] = [
+        ([1.0, 0.2, 0.3], 32.0),
+        ([-0.4, -0.3, 0.85], 26.0),
+        ([-0.5, 0.6, -0.6], 22.0),
+    ];
+    for c in 0..n {
+        let p = mesh.pos[c];
+        cols.mantle_delta_t_k[c] = dt[c];
+        let age = (70.0 - 0.6 * dt[c]).clamp(5.0, 150.0);
+        cols.thermal_age_myr[c] = (age / 5.0).round() * 5.0;
+        if continents
+            .iter()
+            .any(|&(u, r)| dot(unit(u), p) > r.to_radians().cos())
+        {
+            set_continent(&mut cols, c);
+        }
+    }
+    (mesh, cols)
+}
+
+/// Area-weighted RMS speed (cm/yr) over the cells selected by `keep`.
+fn rms_cm_yr(mesh: &CubedSphere, sol: &SheetSolution, keep: &dyn Fn(usize) -> bool) -> f64 {
+    let (mut s, mut a) = (0.0, 0.0);
+    for c in (0..mesh.cell_count()).filter(|&c| keep(c)) {
+        s += mesh.area_m2[c] * sol.speed_m_s(c).powi(2);
+        a += mesh.area_m2[c];
+    }
+    (s / a).sqrt() / CM_YR
+}
+
+#[test]
+fn coupled_lid_self_organizes_into_localized_subduction_and_mobile_plates() {
+    let t0 = Instant::now();
+    let (mesh, cols) = unorganized_planet(16);
+    let n = mesh.cell_count();
+    let grad = GradientOperator::new(&mesh).unwrap();
+    let model = earth_column_model();
+    let sea = ridge_sea_level(&model);
+    let params = SheetParams::earth_like(PlanetSpec::earthlike().yield_stress_pa);
+    let continental = |c: usize| cols.felsic_thickness_m[c] >= 5_000.0;
+    let ocean: Vec<usize> = (0..n).filter(|&c| !continental(c)).collect();
+    let margin = |c: usize| {
+        mesh.stencil_of(c)[1..]
+            .iter()
+            .any(|&s| continental(s as usize))
+    };
+
+    // Root cause of diffuse nucleation: driving nucleation with the full thermal deficit of
+    // every column that has any net-deficit gradient fails nearly the whole old ocean floor on
+    // its own weight. The edge-load drive fails on buoyancy only columns with a free edge
+    // against buoyant lithosphere; elsewhere only compression beyond yield (induced initiation)
+    // can fail the lid.
+    let mut tm = TectonicModel::new(
+        mesh.clone(),
+        model,
+        sea,
+        params,
+        BoundaryParams::default(),
+        cols.clone(),
+        vec![0.0; n],
+        SlabState::new(n),
+        17,
+    )
+    .unwrap();
+    let fields = tm.fields().clone();
+    let sol0 = tm.solution().clone();
+    let net_grad = grad.scalar_gradient(&fields.net_deficit_kg_m2).unwrap();
+    let buoyancy_fails = |c: usize, load_kg_m2: f64| {
+        fields.net_deficit_kg_m2[c] > 0.0
+            && fields.gravity_m_s2 * load_kg_m2 * fields.lithosphere_thickness_m[c]
+                > sol0.intact_yield_n_m[c]
+    };
+    let full_column: Vec<usize> = ocean
+        .iter()
+        .copied()
+        .filter(|&c| {
+            net_grad[c][0].hypot(net_grad[c][1]) > 0.0
+                && buoyancy_fails(c, fields.thermal_deficit_kg_m2[c].max(0.0))
+        })
+        .collect();
+    let edge: Vec<usize> = ocean
+        .iter()
+        .copied()
+        .filter(|&c| buoyancy_fails(c, fields.edge_load_kg_m2(&grad, c)))
+        .collect();
+    let edge_on_margin = edge.iter().filter(|&&c| margin(c)).count();
+    let ratios = failure_ratios(
+        &grad,
+        &fields,
+        &sol0.compressive_stress_n_m,
+        &sol0.intact_yield_n_m,
+    )
+    .unwrap();
+    let failing = ocean.iter().filter(|&&c| ratios[c] > 1.0).count();
+    eprintln!(
+        "epoch 0: {} ocean cells fail on buoyancy: full column {}, edge load {} ({edge_on_margin} \
+         on continental margins); {failing} fail with compression; rms {:.2} cm/yr",
+        ocean.len(),
+        full_column.len(),
+        edge.len(),
+        sol0.rms_speed_m_s(&mesh) / CM_YR
+    );
+    assert!(full_column.len() as f64 > 0.5 * ocean.len() as f64);
+    assert!(!edge.is_empty() && edge_on_margin == edge.len());
+
+    // Ten 5 Myr epochs from zero slab, zero damage and no prescribed kinematics.
+    for _ in 0..10 {
+        tm.advance(5.0 * MYR).unwrap();
+        assert!(tm.last_slab_report().relative_residual() < 1e-12);
+    }
+    tm.state().validate(&mesh).unwrap();
+    let sol = tm.solution();
+    let sp = &tm.params().slab;
+    let slab_cells: Vec<usize> = ocean
+        .iter()
+        .copied()
+        .filter(|&c| tm.slab().presence(&mesh, sp, c) > 0.1)
+        .collect();
+    let slab_frac = slab_cells.len() as f64 / ocean.len() as f64;
+    let mass = |cells: &mut dyn Iterator<Item = usize>| {
+        cells
+            .map(|c| tm.slab().s_kg_m2[c] * mesh.area_m2[c])
+            .sum::<f64>()
+    };
+    let total_mass = mass(&mut (0..n));
+    let b = &tm.state().boundaries;
+    let near_trench = |c: usize| {
+        mesh.stencil_of(c)
+            .iter()
+            .any(|&s| b.class[s as usize] == BoundaryClass::Trench)
+    };
+    let localized_mass = mass(&mut (0..n).filter(|&c| margin(c) || near_trench(c)));
+    let count = |k: BoundaryClass| b.count(k);
+    let mut eps = sol.strain.eps_ii_s.clone();
+    eps.sort_by(|a, b| a.total_cmp(b));
+    let median = eps[n / 2];
+    let p99 = eps[n * 99 / 100];
+    let boundary_cells = n - count(BoundaryClass::Interior);
+    let rms = sol.rms_speed_m_s(&mesh) / CM_YR;
+    let rms_ocean = rms_cm_yr(&mesh, sol, &|c| !continental(c));
+    let rms_cont = rms_cm_yr(&mesh, sol, &continental);
+    let damaged = tm.damage().iter().filter(|d| **d > 0.5).count();
+    eprintln!(
+        "50 Myr ({:.2}s): rms {rms:.2} cm/yr (ocean {rms_ocean:.2}, continent {rms_cont:.2}); \
+         slab on {:.1}% of ocean cells, {:.1}% of slab mass on margins or trenches; ridge {}, \
+         trench {}, transform {}, collision {}, rift {}; p99/median eps {:.1}, max/median {:.0}; \
+         {damaged} damaged cells; forces {:?}",
+        t0.elapsed().as_secs_f64(),
+        100.0 * slab_frac,
+        100.0 * localized_mass / total_mass,
+        count(BoundaryClass::Ridge),
+        count(BoundaryClass::Trench),
+        count(BoundaryClass::Transform),
+        count(BoundaryClass::CollisionOrogen),
+        count(BoundaryClass::Rift),
+        p99 / median,
+        eps[n - 1] / median,
+        sol.forces,
+    );
+    // Localized subduction: slabs on a minority of the ocean floor, on margins and trenches.
+    assert!(
+        slab_frac > 0.0 && slab_frac < 0.25,
+        "slab ocean fraction {slab_frac}"
+    );
+    assert!(localized_mass > 0.9 * total_mass);
+    // Mobile plates at plate-tectonic speeds, the oceans faster than the continents.
+    assert!((1.5..=10.0).contains(&rms), "rms {rms} cm/yr");
+    assert!(rms_ocean > rms_cont);
+    // Distinct boundary classes and crisp localization: a boundary network on a minority of
+    // cells, deforming far faster than the plate interiors, with damage confined to it.
+    assert!(count(BoundaryClass::Ridge) > 0);
+    assert!(count(BoundaryClass::Trench) > 0);
+    assert!(count(BoundaryClass::Transform) + count(BoundaryClass::CollisionOrogen) > 0);
+    assert!((boundary_cells as f64) < 0.4 * n as f64);
+    assert!(
+        p99 / median > 8.0,
+        "p99/median strain rate {}",
+        p99 / median
+    );
+    assert!(damaged > 0 && (damaged as f64) < 0.25 * n as f64);
+    // Trenches converge and carry slabs with a polarity.
+    let trenches: Vec<usize> = (0..n)
+        .filter(|&c| b.class[c] == BoundaryClass::Trench)
+        .collect();
+    let fed = trenches
+        .iter()
+        .filter(|&&c| b.convergence_m_s[c] > 0.0 && b.slab_kg_m2[c] > 0.0)
+        .count();
+    assert!(fed as f64 > 0.5 * trenches.len() as f64);
+}
+
+#[test]
+fn executor_sheet_solve_is_thread_count_independent_and_fully_converged() {
+    let (model, _) = run_nnr_morvel56_benchmark(16).unwrap();
+    let mesh = model.mesh();
+    let params = model.params();
+    let solve_on = |threads: Option<usize>| {
+        let cancel = deeptime_runtime::CancelToken::default();
+        match threads {
+            None => solve_sheet_with_executor(
+                mesh,
+                model.gradient(),
+                params,
+                model.fields(),
+                model.damage(),
+                model.slab(),
+                None,
+                &deeptime_runtime::SerialExecutor,
+                &cancel,
+            ),
+            Some(t) => solve_sheet_with_executor(
+                mesh,
+                model.gradient(),
+                params,
+                model.fields(),
+                model.damage(),
+                model.slab(),
+                None,
+                &deeptime_runtime::RayonExecutor::new(t).unwrap(),
+                &cancel,
+            ),
+        }
+        .unwrap()
+    };
+    let serial = solve_on(None);
+    let four = solve_on(Some(4));
+    let pool = solve_sheet(
+        mesh,
+        model.gradient(),
+        params,
+        model.fields(),
+        model.damage(),
+        model.slab(),
+        None,
+    )
+    .unwrap();
+    // D-07: bit-identical for every executor and thread count.
+    assert_eq!(serial, four);
+    assert_eq!(serial, pool);
+    assert_eq!(&serial, model.solution());
+    // The accepted iterate solves its own linear system to the full linear tolerance.
+    let n = mesh.cell_count();
+    let a = deeptime_kernel::solver::assemble_viscous_sheet(
+        mesh,
+        &serial.eta_bar,
+        &vec![params.basal_drag_pa_s_m; n],
+        &vec![0.0; n],
+    )
+    .unwrap();
+    let gpe = deeptime_kernel::solver::gpe_force_rhs(mesh, &model.fields().gamma_n_m).unwrap();
+    let pull = model
+        .slab()
+        .pull_rhs(
+            mesh,
+            model.gradient(),
+            &params.slab,
+            model.fields().gravity_m_s2,
+        )
+        .unwrap();
+    let rhs: Vec<f64> = gpe.iter().zip(&pull).map(|(g, p)| g + p).collect();
+    let mut av = vec![0.0; 2 * n];
+    a.csr().matvec(&serial.v, &mut av);
+    let res = av
+        .iter()
+        .zip(&rhs)
+        .map(|(x, b)| (b - x) * (b - x))
+        .sum::<f64>()
+        .sqrt()
+        / rhs.iter().map(|b| b * b).sum::<f64>().sqrt();
+    eprintln!(
+        "executor solve N=16: Picard {}, PCG {}, final relative residual {res:.2e}",
+        serial.picard_iters, serial.linear_iters
+    );
+    assert!(res <= 2.0 * params.linear_rel_tol, "final residual {res:e}");
+    // Cancellation is honoured with no partial result.
+    let cancel = deeptime_runtime::CancelToken::default();
+    cancel.cancel();
+    let err = solve_sheet_with_executor(
+        mesh,
+        model.gradient(),
+        params,
+        model.fields(),
+        model.damage(),
+        model.slab(),
+        None,
+        &deeptime_runtime::SerialExecutor,
+        &cancel,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, deeptime_model::ErrorCode::Cancelled);
+}
+
+/// `N = 32` (6,144 cells) sheet solve timing on the NNR-MORVEL56 present-day Earth.
+#[test]
+#[ignore]
+fn bench_sheet_solve_n32() {
+    let (model, rep) = run_nnr_morvel56_benchmark(32).unwrap();
+    eprintln!(
+        "NNR-MORVEL56 N=32: rms {:.2} vs {:.2} cm/yr, vec_corr {:.3}, speed_r {:.3}",
+        rep.global_rms_predicted_cm_yr,
+        rep.global_rms_reference_cm_yr,
+        rep.global_vector_correlation,
+        rep.plate_speed_pearson_r
+    );
+    let mesh = model.mesh();
+    let cold = || {
+        solve_sheet(
+            mesh,
+            model.gradient(),
+            model.params(),
+            model.fields(),
+            model.damage(),
+            model.slab(),
+            None,
+        )
+        .unwrap()
+    };
+    let warm_v0 = model.solution().v.clone();
+    for _ in 0..2 {
+        let t = Instant::now();
+        let sol = cold();
+        let cold_s = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let warm = solve_sheet(
+            mesh,
+            model.gradient(),
+            model.params(),
+            model.fields(),
+            model.damage(),
+            model.slab(),
+            Some(&warm_v0),
+        )
+        .unwrap();
+        let warm_s = t.elapsed().as_secs_f64();
+        eprintln!(
+            "solve_sheet N=32: cold {cold_s:.3}s (Picard {}, PCG {}), warm {warm_s:.3}s \
+             (Picard {}, PCG {})",
+            sol.picard_iters, sol.linear_iters, warm.picard_iters, warm.linear_iters
+        );
+    }
+    let cancel = deeptime_runtime::CancelToken::default();
+    let serial = deeptime_runtime::SerialExecutor;
+    let four = deeptime_runtime::RayonExecutor::new(4).unwrap();
+    let on = |exec_name: &str, sol: &dyn Fn() -> SheetSolution| {
+        let t = Instant::now();
+        let s = sol();
+        eprintln!(
+            "solve_sheet_with_executor N=32 cold, {exec_name}: {:.3}s (Picard {}, PCG {})",
+            t.elapsed().as_secs_f64(),
+            s.picard_iters,
+            s.linear_iters
+        );
+        s
+    };
+    let a = on("SerialExecutor", &|| {
+        solve_sheet_with_executor(
+            mesh,
+            model.gradient(),
+            model.params(),
+            model.fields(),
+            model.damage(),
+            model.slab(),
+            None,
+            &serial,
+            &cancel,
+        )
+        .unwrap()
+    });
+    let b = on("RayonExecutor(4)", &|| {
+        solve_sheet_with_executor(
+            mesh,
+            model.gradient(),
+            model.params(),
+            model.fields(),
+            model.damage(),
+            model.slab(),
+            None,
+            &four,
+            &cancel,
+        )
+        .unwrap()
+    });
+    assert_eq!(a, b);
 }

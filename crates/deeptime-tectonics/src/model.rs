@@ -2,8 +2,9 @@
 //! `TectonicModel`: the coupled continuum provider (sheet solve, boundary classification, slip
 //! damage, slab state) behind the `TectonicProvider` seam.
 //!
-//! Operator splitting per `advance(dt)` (spec 01 T19, tectonic part): (1) damage and `S(x)` are
-//! advanced over `dt` with the strain rates, stresses and boundaries of the current epoch; (2) the
+//! Operator splitting per `advance(dt)` (spec 01 T19, tectonic part): (1) damage (from the
+//! plastic slip rate) and `S(x)` are advanced over `dt` with the strain rates, stresses and
+//! boundaries of the current epoch; (2) the
 //! sheet is re-solved (warm-started) at the new state; (3) boundaries are re-classified and
 //! segment identities tracked. Column state is held fixed in the mantle frame here: its
 //! advection, aging and the crustal ledger belong to the marker stage.
@@ -28,9 +29,11 @@ use deeptime_model::{DeepTimeError, DeepTimeResult};
 /// - The entering column of a cell is its stencil neighbour most opposed to the slab polarity
 ///   (upstream on the subducting side); without a slab it is the denser boundary side, and
 ///   away from boundaries the cell itself.
-/// - Nucleation drive is `ColumnFields::nucleation_drive_n_m`; polarity points
-///   down the net-deficit gradient (toward the buoyant side), with contrast weight
-///   `clamp(|grad dm_net| h / scale, 0, 1)`.
+/// - Nucleation drive is `ColumnFields::nucleation_drive_n_m` (the unsupported edge load of the
+///   column plus the compressive line stress, so a smoothly cooling ocean floor whose columns
+///   hang between equally dense neighbours does not fail, while a passive margin or a sharp
+///   age offset does); polarity points down the net-deficit gradient (toward the buoyant side),
+///   with contrast weight `clamp(|grad dm_net| h / scale, 0, 1)`.
 #[allow(clippy::too_many_arguments)]
 pub fn slab_forcing(
     mesh: &CubedSphere,
@@ -101,7 +104,7 @@ pub fn slab_forcing(
         f.feed_dir[c] = feed_dir;
         f.entering_thermal_deficit_kg_m2[c] = fields.thermal_deficit_kg_m2[entering];
         f.entering_net_deficit_kg_m2[c] = net[entering];
-        f.nucleation_drive_n_m[c] = fields.nucleation_drive_n_m(c, compressive_stress_n_m[c]);
+        f.nucleation_drive_n_m[c] = fields.nucleation_drive_n_m(grad, c, compressive_stress_n_m[c]);
         f.yield_strength_n_m[c] = yield_strength_n_m[c];
         let gl = net_grad[c];
         let gm = gl[0].hypot(gl[1]);
@@ -283,7 +286,7 @@ impl TectonicProvider for TectonicModel {
         damage_step(
             &self.mesh,
             &mut self.damage,
-            &self.solution.strain.eps_ii_s,
+            &self.solution.plastic_strain_rate_s,
             &self.params.damage,
             dt_s,
         )

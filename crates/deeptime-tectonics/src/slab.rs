@@ -5,10 +5,17 @@
 //! area). It evolves as
 //!
 //! ```text
-//! dS/dt = F_feed - S (1 / tau_sink + b / tau_breakoff) + N_nucleation
+//! dS/dt = F_feed - S (max(v_free, v_conv) / l_um + b / tau_breakoff) + N_nucleation
 //! F_feed = dm'(entering) * v_conv * l_c / A_c * phi_ocean * w_established   (thermal deficit inflow)
 //! N      = (m_seed / h) / tau_nuc * clamp(drive / yield - 1, 0, 1) * contrast * (1 - w_established)
 //! ```
+//!
+//! with `l_um` the slab length that hangs in the upper mantle and `v_free = l_um / tau_sink` the
+//! free sinking speed. A slab descends at the faster of its free sinking speed and the rate at
+//! which the plate feeds it (a slab cannot descend slower than it is pushed in), so a fed slab is
+//! a conveyor whose upper-mantle mass saturates at `dm' l_um` (the mass that pulls): slab pull
+//! is bounded by the length of slab the upper mantle can hold, not by how fast the plate already
+//! moves, and the pull and convergence feedback has a finite plate speed.
 //!
 //! with `h` the cell spacing, `l_c` the trench length attributed to the cell, `A_c` its area,
 //! `phi_ocean` a ramp on the entering column's net negative
@@ -29,9 +36,13 @@ pub const SECONDS_PER_MYR: f64 = 3.155_76e13;
 /// Physical parameters of the slab state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlabParams {
-    /// Upper-mantle residence time of slab mass (s); `l_s / v_sink` (660 km at 6 cm/yr is about
-    /// 11 Myr).
+    /// Upper-mantle residence time of slab mass sinking freely (s); `l_um / v_sink` (660 km at
+    /// 6 cm/yr is about 11 Myr).
     pub tau_sink_s: f64,
+    /// Slab length hanging in the upper mantle (m): the 660 km transition depth along the slab
+    /// dip. A slab fed faster than `l_um / tau_sink` descends at the feed rate.
+    #[serde(default = "default_upper_mantle_slab_length_m")]
+    pub upper_mantle_slab_length_m: f64,
     /// Break-off e-folding time once buoyant material enters the trench (s).
     pub tau_breakoff_s: f64,
     /// Slab line density created by one nucleation (kg/m): a stub of about 150 km of 50 Myr
@@ -54,10 +65,15 @@ pub struct SlabParams {
     pub backarc_reach_m: f64,
 }
 
+fn default_upper_mantle_slab_length_m() -> f64 {
+    660_000.0
+}
+
 impl Default for SlabParams {
     fn default() -> Self {
         Self {
             tau_sink_s: 10.0 * SECONDS_PER_MYR,
+            upper_mantle_slab_length_m: default_upper_mantle_slab_length_m(),
             tau_breakoff_s: 2.0 * SECONDS_PER_MYR,
             nucleation_seed_kg_m: 9.0e11,
             nucleation_time_s: 2.0 * SECONDS_PER_MYR,
@@ -75,6 +91,10 @@ impl SlabParams {
     pub fn validate(&self) -> DeepTimeResult<()> {
         let positive = [
             ("tau_sink_s", self.tau_sink_s),
+            (
+                "upper_mantle_slab_length_m",
+                self.upper_mantle_slab_length_m,
+            ),
             ("tau_breakoff_s", self.tau_breakoff_s),
             ("nucleation_seed_kg_m", self.nucleation_seed_kg_m),
             ("nucleation_time_s", self.nucleation_time_s),
@@ -104,6 +124,13 @@ impl SlabParams {
     /// Slab line density (kg/m^2 at cell spacing `h_m`) at which a slab is half established.
     pub fn established_kg_m2(&self, h_m: f64) -> f64 {
         self.nucleation_seed_kg_m / h_m
+    }
+
+    /// Upper-mantle loss rate of slab mass (1/s) at convergence `v_conv_m_s`:
+    /// `max(v_free, v_conv) / l_um` with `v_free = l_um / tau_sink`.
+    pub fn sink_rate_per_s(&self, v_conv_m_s: f64) -> f64 {
+        let l = self.upper_mantle_slab_length_m;
+        (l / self.tau_sink_s).max(v_conv_m_s) / l
     }
 }
 
@@ -388,7 +415,7 @@ impl SlabState {
             if nuc > 0.0 {
                 rep.nucleating_cells += 1;
             }
-            let lambda = 1.0 / params.tau_sink_s + b / params.tau_breakoff_s;
+            let lambda = params.sink_rate_per_s(conv) + b / params.tau_breakoff_s;
             let decay = (-lambda * dt_s).exp();
             let src = feed + nuc;
             let s1 = s0 * decay + src * (1.0 - decay) / lambda;
