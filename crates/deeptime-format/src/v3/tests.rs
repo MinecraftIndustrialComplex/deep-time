@@ -531,3 +531,97 @@ fn borrowed_sections_can_be_retained_and_forwarded_byte_for_byte() {
     }
     assert_eq!(out.finish().unwrap(), wire);
 }
+
+#[test]
+fn future_manifest_version_is_unsupported_not_a_schema_error() {
+    let t = Temp::new();
+    let s = t.store();
+    let root = t.0.join("archive");
+    // A future layout need not share any other field with version 3.
+    fs::write(
+        root.join("manifest.json"),
+        br#"{"format_version": 4, "layout": "next"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ContainerStore::open(&root).unwrap_err().code,
+        ErrorCode::UnsupportedVersion
+    );
+    assert_eq!(
+        s.save_read_model(ContainerProfile::Planet, &model())
+            .unwrap_err()
+            .code,
+        ErrorCode::UnsupportedVersion
+    );
+}
+
+#[test]
+fn skipped_run_epoch_is_unpublished_not_an_io_error() {
+    let t = Temp::new();
+    let s = t.store();
+    let first = model();
+    s.save_read_model(ContainerProfile::Run, &first).unwrap();
+    let mut later = first.clone();
+    later.epoch += 2;
+    s.save_read_model(ContainerProfile::Run, &later).unwrap();
+    let err = s.load_read_model(first.epoch + 1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidConfig);
+    assert!(err.message.contains("unpublished epoch"), "{err}");
+    assert_eq!(s.load_read_model(first.epoch).unwrap(), first);
+    assert_eq!(s.load_read_model(later.epoch).unwrap(), later);
+}
+
+#[test]
+fn invalid_input_plane_is_invalid_config_and_publishes_nothing() {
+    let t = Temp::new();
+    let s = t.store();
+    let original = model();
+    s.save_read_model(ContainerProfile::Planet, &original)
+        .unwrap();
+    let mut invalid = original.clone();
+    invalid.fields.get_mut(&FieldId(30)).unwrap().buffer = FieldBuffer::F32(vec![0.5; 5]);
+    assert_eq!(
+        s.save_read_model(ContainerProfile::Planet, &invalid)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidConfig
+    );
+    assert_eq!(
+        s.load_read_model(ContainerProfile::Planet).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn failed_publish_removes_its_temporary_file_and_keeps_the_target() {
+    let t = Temp::new();
+    let target = t.0.join("file.json");
+    fs::write(&target, b"committed").unwrap();
+    let err = super::blob::publish(&target, |file| {
+        file.write_all(b"half")?;
+        Err(DeepTimeError::executor_failure("writer died"))
+    })
+    .unwrap_err();
+    assert_eq!(err.message, "writer died");
+    assert!(!t.0.join("file.json.tmp").exists());
+    assert_eq!(fs::read(&target).unwrap(), b"committed");
+}
+
+#[test]
+fn palette_holds_exactly_256_records_then_falls_back_to_dense() {
+    for (distinct, expected) in [(256, Encoding::Paletted), (257, Encoding::Dense)] {
+        let voxels = std::array::from_fn(|i| voxel(i % distinct));
+        let mut writer = DtvaWriter::new(Vec::new(), pin(), 1).unwrap();
+        writer
+            .write_section([0; 3], SectionBlocks::Voxels(&voxels))
+            .unwrap();
+        let bytes = writer.finish().unwrap();
+        let mut reader = DtvaReader::new(&bytes[..]).unwrap();
+        let section = reader.next_borrowed_section().unwrap().unwrap();
+        assert_eq!(section.encoding(), expected);
+        for (i, v) in voxels.iter().enumerate() {
+            assert_eq!(section.voxel(i), Some(*v));
+        }
+        assert!(reader.next_borrowed_section().unwrap().is_none());
+    }
+}

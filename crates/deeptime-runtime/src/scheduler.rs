@@ -106,9 +106,6 @@ impl SimState {
         }
         Ok(())
     }
-    fn stage_trial(&self) -> StageTrial {
-        StageTrial::default()
-    }
 }
 fn digest(value: &impl Serialize) -> DeepTimeResult<ContentHash> {
     Ok(ContentHash::of_bytes(&serde_json::to_vec(value)?))
@@ -304,10 +301,19 @@ impl StageTrial {
         let mut hashes = BTreeMap::new();
         for (name, v) in &self.fields {
             if let Some(i) = v.nonfinite_index() {
-                self.offending_cells.push(
-                    u32::try_from(i)
-                        .map_err(|_| DeepTimeError::invalid_config("cell exceeds u32"))?,
-                );
+                // The failure bundle header stores cell indices as u32. A cell
+                // beyond that range still fails as a divergence, with the full
+                // index in the message, rather than as an unrelated error.
+                let Ok(cell) = u32::try_from(i) else {
+                    return Err(DeepTimeError::new(
+                        ErrorCode::NumericalDivergence,
+                        format!(
+                            "{name}[{i}] is nonfinite; the cell index exceeds the u32 \
+                             failure bundle range"
+                        ),
+                    ));
+                };
+                self.offending_cells.push(cell);
             }
             validate_field(name, v)?;
             hashes.insert(name.clone(), digest(v)?);
@@ -635,7 +641,7 @@ impl<E: Executor> RunDriver<E> {
             .map(|(i, _)| i)
             .collect();
         Ok(EpochTrial {
-            delta: state.stage_trial(),
+            delta: StageTrial::default(),
             state,
             stages,
             next: 0,
@@ -738,10 +744,13 @@ impl<E: Executor> RunDriver<E> {
                 return Ok(StepResult::Yielded);
             }
         }
-        self.commit_or_abort(t)?;
+        self.commit(t)?;
         Ok(StepResult::Accepted)
     }
-    fn commit_or_abort(&mut self, t: EpochTrial) -> DeepTimeResult<()> {
+    /// Publish a fully prepared trial as the new accepted state. Every stage
+    /// already passed its own conservation check; the ledger is re-checked as
+    /// a whole here because this is the only point that mutates `self.state`.
+    fn commit(&mut self, t: EpochTrial) -> DeepTimeResult<()> {
         self.cancel.check()?;
         t.conservation.check_commit()?;
         self.state = t.state;
@@ -853,7 +862,7 @@ impl<E: Executor> RunDriver<E> {
             end_time_s: input.sim_time_s,
             dt_s: phase.dt_s,
         };
-        let mut delta = input.stage_trial();
+        let mut delta = StageTrial::default();
         let error = loop {
             self.cancel.check()?;
             match ctx

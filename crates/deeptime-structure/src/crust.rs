@@ -3,6 +3,7 @@ use crate::{finite, nonnegative, positive, require};
 use deeptime_kernel::column::{ColumnInput, ColumnModel};
 use deeptime_model::{DeepTimeError, DeepTimeResult, InteriorProfile};
 
+/// Lithospheric layer at a depth, oceanic (Penrose) or continental.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrustLayer {
     PelagicSediment,
@@ -19,6 +20,7 @@ pub enum CrustLayer {
     LowerMaficGranulite,
     ContinentalMantle,
 }
+/// Residual mantle below the oceanic Moho transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MantleTectonite {
     DepletedHarzburgite,
@@ -36,6 +38,7 @@ pub struct CrustSample {
     pub altered: Option<(Alteration, f64)>,
 }
 
+/// Penrose (1972) oceanic lithosphere parameters for one seafloor age.
 #[derive(Clone, Copy, Debug)]
 pub struct Penrose {
     pub seafloor_age_s: f64,
@@ -44,11 +47,23 @@ pub struct Penrose {
     /// of igneous thickness. All must be positive; relative weights suffice.
     pub igneous_weights: [f64; 5],
     pub mantle: MantleTectonite,
+    /// E-folding time of ridge-flank hydration.
     pub hydrothermal_timescale_s: f64,
+    /// E-folding depth of seawater circulation below the sediment-basement contact.
     pub water_penetration_m: f64,
+    /// Asymptotic altered fraction at the basement top.
     pub connected_porosity_fraction: f64,
 }
 
+impl Penrose {
+    /// Pelagic sediment accumulated since the crust formed at the ridge.
+    fn sediment_thickness_m(&self) -> f64 {
+        self.seafloor_age_s * self.sedimentation_m_s
+    }
+}
+
+/// Lithosphere layering from the surface to the LAB. The Moho and LAB depths
+/// always come from the supplied interior profile.
 #[derive(Clone, Debug)]
 pub struct CrustColumn {
     pub interior: InteriorProfile,
@@ -73,16 +88,19 @@ impl CrustColumn {
             "invalid crustal interfaces",
         )?;
         let mut layers = Vec::new();
-        if sediment > 0. {
+        if sediment > 0.0 {
             layers.push((sediment, cover));
         }
-        let sum = finite(units.iter().map(|u| u.1).sum(), "nonfinite crustal weights")?;
-        let mut cumulative = 0.;
-        let mut previous = sediment;
-        for &(layer, weight) in units {
+        for &(_, weight) in units {
             positive(weight, "invalid crustal subdivision")?;
+        }
+        let sum = finite(units.iter().map(|u| u.1).sum(), "nonfinite crustal weights")?;
+        let mut cumulative = 0.0;
+        let mut previous = sediment;
+        for (index, &(layer, weight)) in units.iter().enumerate() {
             cumulative += weight;
-            let bottom = if cumulative == sum {
+            // The deepest unit always ends exactly on the profile Moho.
+            let bottom = if index + 1 == units.len() {
                 moho
             } else {
                 sediment + (moho - sediment) * (cumulative / sum)
@@ -101,6 +119,8 @@ impl CrustColumn {
         })
     }
 
+    /// Penrose column: pelagic sediment, pillow basalt, sheeted dikes, isotropic
+    /// and layered gabbro, the Moho transition zone, then mantle tectonite to the LAB.
     pub fn oceanic(interior: InteriorProfile, p: Penrose) -> DeepTimeResult<Self> {
         use CrustLayer as L;
         nonnegative(p.seafloor_age_s, "invalid seafloor age")?;
@@ -117,7 +137,7 @@ impl CrustColumn {
         let [a, b, c, d, e] = p.igneous_weights;
         Self::build(
             interior,
-            p.seafloor_age_s * p.sedimentation_m_s,
+            p.sediment_thickness_m(),
             L::PelagicSediment,
             &[
                 (L::PillowBasalt, a),
@@ -135,19 +155,23 @@ impl CrustColumn {
     }
 
     /// ColumnModel owns the Moho. A newly formed ridge starts with no pelagic
-    /// sediment. Sediment accreted through time adds to the igneous thickness.
+    /// sediment. The column's Moho depth includes the sediment load, so sediment
+    /// accreted through time lies on top of the igneous section.
+    /// The column input must carry exactly the sediment this history deposited.
     pub fn at_ridge_age(
         model: &ColumnModel,
         input: &ColumnInput,
         p: Penrose,
     ) -> DeepTimeResult<Self> {
         require(
-            input.sediment_thickness_m == p.seafloor_age_s * p.sedimentation_m_s,
+            input.sediment_thickness_m == p.sediment_thickness_m(),
             "column sediment load disagrees with seafloor sedimentation history",
         )?;
         Self::oceanic(model.evaluate(input)?.interior_profile, p)
     }
 
+    /// Continental column: supracrustal cover, then upper, middle and lower
+    /// basement in proportion to `basement_weights`, then mantle to the LAB.
     pub fn continental(
         interior: InteriorProfile,
         cover_m: f64,
@@ -187,11 +211,12 @@ impl CrustColumn {
                 }
                 _ => return None,
             };
-            let basement_depth = depth_m - p.seafloor_age_s * p.sedimentation_m_s;
+            // Hydration saturates with age and decays with depth into the basement.
+            let basement_depth = depth_m - p.sediment_thickness_m();
             let hydration = p.connected_porosity_fraction
                 * (-(-p.seafloor_age_s / p.hydrothermal_timescale_s).exp_m1())
                 * (-basement_depth / p.water_penetration_m).exp();
-            (hydration > 0.).then_some((kind, hydration))
+            (hydration > 0.0).then_some((kind, hydration))
         });
         Ok(CrustSample { layer, altered })
     }
@@ -223,6 +248,8 @@ impl CrustColumn {
         })
     }
 }
+/// Oceanic lithosphere slice emplaced on land. Restored depth grows downward
+/// from the sheet top exactly as in the source column.
 pub struct OphioliteSheet<'a> {
     source: &'a CrustColumn,
     source_top_m: f64,
@@ -230,6 +257,7 @@ pub struct OphioliteSheet<'a> {
     top_elevation_m: f64,
 }
 impl OphioliteSheet<'_> {
+    /// Layer at a present-day elevation, or None outside the preserved slice.
     pub fn sample(&self, elevation_m: f64) -> DeepTimeResult<Option<CrustSample>> {
         finite(elevation_m, "invalid ophiolite query elevation")?;
         let depth = finite(

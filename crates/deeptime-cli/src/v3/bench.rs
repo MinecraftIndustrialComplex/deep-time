@@ -56,6 +56,16 @@ pub fn run(raw: &[String]) -> CliResult<Output> {
     }
 }
 
+/// Runs the vertical-slice benchmark at `face_res` and returns its JSON report.
+pub(super) fn measure_json(face_res: u32) -> CliResult<Value> {
+    if !KERNEL_FACE_RES.contains(&face_res) {
+        return Err(CliError::new(format!(
+            "face_res {face_res} is not a kernel resolution (expected one of {KERNEL_FACE_RES:?})"
+        )));
+    }
+    Ok(measure(face_res)?.to_json())
+}
+
 struct Rss {
     rss_kb: u64,
     hwm_kb: u64,

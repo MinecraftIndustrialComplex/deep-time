@@ -5,6 +5,24 @@ use deeptime_model::{DeepTimeError, DeepTimeResult, MaterialCatalog, MaterialId}
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Kelvin at zero degrees Celsius.
+const ZERO_CELSIUS_K: f64 = 273.15;
+
+/// Contact isograds in degrees Celsius: spotted slate, albite-epidote,
+/// hornblende and pyroxene hornfels onsets (science chapter 06, section 2.5).
+const HORNFELS_ISOGRADS_C: [f64; 4] = [200.0, 250.0, 500.0, 650.0];
+
+/// Beyond this scaled distance `exp(-u^2)` is below the smallest normal `f64`,
+/// so the sheet contributes nothing representable.
+const NEGLIGIBLE_SCALED_DISTANCE: f64 = 27.0;
+
+/// Below this `span * (1 + u)` the two error functions agree to almost every
+/// digit, and the midpoint quadrature (error `O((span (1 + u))^2)`) is used.
+const THIN_SHEET_LIMIT: f64 = 1e-5;
+
+/// Instantaneous planar intrusion of half width `half_width_m` (Jaeger 1957).
+/// Magma and host share one diffusivity. Latent heat raises the effective
+/// excess temperature by `latent_heat_over_cp_k`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThermalSheet {
     pub half_width_m: f64,
@@ -16,6 +34,7 @@ pub struct ThermalSheet {
 }
 
 impl ThermalSheet {
+    /// Require positive widths, temperatures and diffusivity, with magma hotter than host.
     pub fn validate(self) -> DeepTimeResult<()> {
         positive(self.half_width_m, "invalid thermal half width")?;
         positive(self.country_k, "invalid country rock temperature")?;
@@ -28,24 +47,26 @@ impl ThermalSheet {
         nonnegative(self.latent_heat_over_cp_k, "invalid latent heat correction")
     }
 
-    /// Jaeger sheet solution in host rock. The value on the contact at t=0
-    /// is the t -> 0+ interface temperature for equal thermal properties.
+    /// Jaeger sheet solution in host rock at `distance_m` outside the margin:
+    /// `T = T_host + theta_eff / 2 * [erf((2a + d) / D) - erf(d / D)]`, `D = 2 sqrt(kappa t)`.
+    /// The value on the contact at t=0 is the t -> 0+ interface temperature
+    /// for equal thermal properties.
     pub fn temperature(self, distance_m: f64, elapsed_s: f64) -> DeepTimeResult<f64> {
         self.validate()?;
         nonnegative(distance_m, "invalid distance outside margin")?;
         nonnegative(elapsed_s, "invalid contact elapsed time")?;
-        let fraction = if elapsed_s == 0. {
-            if distance_m == 0. { 0.5 } else { 0. }
+        let fraction = if elapsed_s == 0.0 {
+            if distance_m == 0.0 { 0.5 } else { 0.0 }
         } else {
-            let diffusion = 2. * self.diffusivity_m2_s.sqrt() * elapsed_s.sqrt();
+            let diffusion = 2.0 * self.diffusivity_m2_s.sqrt() * elapsed_s.sqrt();
             positive(diffusion, "invalid sheet diffusion length")?;
             let u = distance_m / diffusion;
-            let span = 2. * self.half_width_m / diffusion;
-            if u > 27. {
-                0.
-            } else if span * (1. + u) < 1e-5 {
+            let span = 2.0 * self.half_width_m / diffusion;
+            if u > NEGLIGIBLE_SCALED_DISTANCE {
+                0.0
+            } else if span * (1.0 + u) < THIN_SHEET_LIMIT {
                 // Midpoint integral avoids subtracting indistinguishable erf
-                // values for distant thin sheets. Error is O((span*(1+u))^2).
+                // values for distant thin sheets.
                 let mid = u + 0.5 * span;
                 span * (-mid * mid).exp() / std::f64::consts::PI.sqrt()
             } else {
@@ -59,7 +80,8 @@ impl ThermalSheet {
         )
     }
 
-    /// Exact stationary point of the error-function difference at x=a+d.
+    /// Exact stationary point of the error-function difference at x = a + d:
+    /// `t_peak = a (a + d) / (kappa ln(1 + 2a / d))`. Zero on the contact.
     pub fn peak_time_s(self, distance_m: f64) -> DeepTimeResult<f64> {
         self.validate()?;
         nonnegative(distance_m, "invalid distance outside margin")?;
@@ -72,11 +94,13 @@ impl ThermalSheet {
             "invalid Jaeger peak time",
         )
     }
+    /// Highest temperature ever reached at `distance_m`.
     pub fn peak_temperature(self, distance_m: f64) -> DeepTimeResult<f64> {
         self.temperature(distance_m, self.peak_time_s(distance_m)?)
     }
 }
 
+/// One intrusion seen from a host point: when it arrived and how far away its margin was.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactPulse {
     pub emplacement_s: f64,
@@ -103,6 +127,7 @@ impl PressureTemperature {
         let g = f64::from(profile.surface_gravity_m_s2);
         positive(g, "invalid column gravity")?;
         let lab = f64::from(profile.lab_depth_m);
+        // Depths above the solid surface are negative (water or ice loads).
         positive(lab, "invalid column LAB")?;
         require(
             depth_m <= lab,
@@ -154,7 +179,9 @@ pub enum Protolith {
 
 /// Requires an explicit compositional interpretation of each queried catalog material.
 pub struct ProtolithTable(BTreeMap<MaterialId, Protolith>);
+
 impl ProtolithTable {
+    /// Register each material once. Unknown or duplicate materials are errors.
     pub fn new(
         catalog: &MaterialCatalog,
         entries: impl IntoIterator<Item = (MaterialId, Protolith)>,
@@ -169,6 +196,7 @@ impl ProtolithTable {
         }
         Ok(Self(map))
     }
+    /// Protolith of a registered material. Never falls back to a default class.
     pub fn get(&self, id: MaterialId) -> DeepTimeResult<Protolith> {
         self.0.get(&id).copied().ok_or_else(|| {
             DeepTimeError::unknown_material(&format!("no protolith registered for {id:?}"))
@@ -223,7 +251,16 @@ pub struct Assemblage {
     pub partial_melt: bool,
 }
 
-/// Approximate textbook facies envelopes from the structure science chapter.
+/// Approximate textbook facies envelopes from science chapter 06, section 2.5,
+/// evaluated on one simultaneous `(P, T)` pair. Pressure in GPa and temperature
+/// in degrees Celsius below:
+///
+/// * eclogite: `T >= 400`, `P >= 0.80 + 0.0009 T`
+/// * blueschist: `150 <= T < 500`, `P >= 0.35 + 0.0020 (T - 150)`
+/// * hornfels: contact setting, `P < 0.3`, `T >= 200`
+/// * otherwise by temperature: diagenetic, zeolite (100), prehnite-pumpellyite
+///   (230), greenschist (330), amphibolite (530), granulite (780)
+///
 /// Wet felsic, mafic and ultramafic solidi are compositional approximations;
 /// carbonate decarbonation and skarn formation do not imply silicate anatexis.
 pub fn classify(
@@ -236,17 +273,18 @@ pub fn classify(
     use Protolith as P;
     pt.validate()?;
     let p = pt.pressure_pa * 1e-9;
-    let t = pt.temperature_k - 273.15;
+    let t = pt.temperature_k - ZERO_CELSIUS_K;
+    let [spotted_slate_c, albite_epidote_c, hornblende_c, pyroxene_c] = HORNFELS_ISOGRADS_C;
     let facies = if t >= 400. && p >= 0.8 + 0.0009 * t {
         F::Eclogite
     } else if (150.0..500.).contains(&t) && p >= 0.35 + 0.002 * (t - 150.) {
         F::Blueschist
-    } else if contact && p < 0.3 && t >= 200. {
-        F::Hornfels(if t < 250. {
+    } else if contact && p < 0.3 && t >= spotted_slate_c {
+        F::Hornfels(if t < albite_epidote_c {
             HornfelsZone::SpottedSlate
-        } else if t < 500. {
+        } else if t < hornblende_c {
             HornfelsZone::AlbiteEpidote
-        } else if t < 650. {
+        } else if t < pyroxene_c {
             HornfelsZone::Hornblende
         } else {
             HornfelsZone::Pyroxene
@@ -299,6 +337,7 @@ pub fn classify(
     })
 }
 
+/// Depth of a rock at one instant, with the column state that sets its `(P, T)`.
 pub struct BurialStep<'a> {
     pub time_s: f64,
     pub depth_m: f64,
@@ -376,9 +415,10 @@ pub fn burial_path(
         }
         // Diagnose a contact overprint when the combined local thermal anomaly
         // crosses an aureole isograd above the regional temperature.
-        let contact = [200., 250., 500., 650.]
-            .iter()
-            .any(|c| regional_t < 273.15 + c && pt.temperature_k >= 273.15 + c);
+        let contact = HORNFELS_ISOGRADS_C.iter().any(|isograd_c| {
+            let isograd_k = ZERO_CELSIUS_K + isograd_c;
+            regional_t < isograd_k && pt.temperature_k >= isograd_k
+        });
         result.push(BurialObservation {
             time_s: step.time_s,
             depth_m: step.depth_m,

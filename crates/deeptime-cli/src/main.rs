@@ -241,7 +241,14 @@ fn main() {
         }
         _ => {
             println!(
-                "Deep Time CLI (v3 store commands: deeptime v3 <fixture-run|inspect|pack-client|bisect|bench>)"
+                "Deep Time CLI (v3 store commands: deeptime v3 <fixture-run|inspect|pack-client|bisect|bench|serve|experiment|select-seed>)"
+            );
+            println!(
+                "  deeptime v3 serve       --runs-root <dir> [--port 8643] [--max-cache-mb 512] [--allow-non-loopback] [--once-check]"
+            );
+            println!("  deeptime v3 experiment  --manifest <file.json> [--out-dir <dir>]");
+            println!(
+                "  deeptime v3 select-seed --require <wonder_class>[,...] --seed-start <u64> --max-seeds <usize> --out-store <dir>"
             );
             println!(
                 "  deeptime watch    --port 8642 --preset earthlike --seed 42 --res 32 --myr 500"

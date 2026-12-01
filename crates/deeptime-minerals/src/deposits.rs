@@ -4,10 +4,18 @@
 use crate::{fraction, nonnegative, positive, require};
 use deeptime_kernel::mesh::{dot3, norm3};
 use deeptime_model::{
-    AnchoredHeader, AnchoredKindId, DeepTimeError, DeepTimeResult, StableId, StrataStack,
+    AnchoredHeader, AnchoredKindId, DeepTimeError, DeepTimeResult, ReadModel, StableId, StrataStack,
 };
 use deeptime_runtime::{AnchoredPayload, AnchoredRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Tolerance on unit-vector norms and orthogonality in anchored headers.
+const ANCHOR_UNIT_TOLERANCE: f64 = 1e-9;
+
+/// Thermogene travertine needs spring water warmer than about 20 C (Pentecost and
+/// Viles 1994, via science chapter 06 section 2.11); colder water forms tufa.
+const TRAVERTINE_MIN_TEMPERATURE_K: f64 = 293.15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +69,8 @@ pub struct Lens {
 }
 
 impl Lens {
+    /// Surviving host thickness and the surviving overburden above the host.
+    /// Units are bottom to top; those at or above the truncation index are gone.
     fn host_geometry(self, stack: &StrataStack) -> DeepTimeResult<(f64, f64)> {
         require(
             self.host_formation_id != StableId::ZERO,
@@ -134,9 +144,9 @@ fn validate_header(h: &AnchoredHeader) -> DeepTimeResult<()> {
             && h.birth_time_s.is_finite()
             && h.death_time_s
                 .is_none_or(|t| t.is_finite() && t >= h.birth_time_s)
-            && (norm3(h.pos_unit) - 1.0).abs() < 1e-9
-            && (norm3(h.tangent_east) - 1.0).abs() < 1e-9
-            && dot3(h.pos_unit, h.tangent_east).abs() < 1e-9,
+            && (norm3(h.pos_unit) - 1.0).abs() < ANCHOR_UNIT_TOLERANCE
+            && (norm3(h.tangent_east) - 1.0).abs() < ANCHOR_UNIT_TOLERANCE
+            && dot3(h.pos_unit, h.tangent_east).abs() < ANCHOR_UNIT_TOLERANCE,
         "invalid mineral anchor",
     )?;
     nonnegative(h.footprint_radius_m, "invalid mineral footprint")?;
@@ -144,6 +154,8 @@ fn validate_header(h: &AnchoredHeader) -> DeepTimeResult<()> {
 }
 
 impl MineralBody {
+    /// Emplace a primary deposit in surviving host rock. Placers must come from
+    /// [`ErosionTransfer::redeposit`] so their parent mass is debited.
     pub fn form(
         header: AnchoredHeader,
         kind: DepositKind,
@@ -193,6 +205,7 @@ impl MineralBody {
         })
     }
 
+    /// Archive as a runtime anchored record with a JSON payload.
     pub fn to_anchored_record(&self) -> DeepTimeResult<AnchoredRecord> {
         validate_header(&self.header)?;
         let value = serde_json::to_value(&self.deposit)
@@ -203,6 +216,7 @@ impl MineralBody {
         })
     }
 
+    /// Restore an archived body, rejecting any inconsistent erosion ledger or lineage.
     pub fn from_anchored_record(record: &AnchoredRecord) -> DeepTimeResult<Self> {
         validate_header(&record.header)?;
         let AnchoredPayload::Json(value) = &record.payload else {
@@ -296,11 +310,7 @@ impl MineralBody {
 /// Resolve the material ancestry of a placer from an immutable snapshot, including
 /// fully consumed parents. The child records its own fluvial driver, channel and bed;
 /// each parent retains the causal roles of its original mineralizing system.
-pub fn mineral_lineage(
-    model: &deeptime_model::ReadModel,
-    id: StableId,
-) -> DeepTimeResult<Vec<MineralBody>> {
-    use std::collections::{BTreeMap, BTreeSet};
+pub fn mineral_lineage(model: &ReadModel, id: StableId) -> DeepTimeResult<Vec<MineralBody>> {
     let mut headers = BTreeMap::new();
     for h in model
         .anchored_headers
@@ -339,7 +349,8 @@ pub fn mineral_lineage(
     Ok(lineage)
 }
 
-/// Sediment parcel debited only after successful redeposition. The caller supplies the downstream depositional carrier and bed.
+/// Sediment parcel debited only after successful redeposition. The caller supplies
+/// the downstream depositional carrier and bed. Not `Clone`, so it routes once.
 #[derive(Debug)]
 pub struct ErosionTransfer {
     parent_id: StableId,
@@ -347,6 +358,7 @@ pub struct ErosionTransfer {
     time_s: f64,
 }
 
+/// Partition of one eroded parcel. `placer + dissolved + particulate = removed`.
 pub struct ErosionProducts {
     pub placer: Option<MineralBody>,
     pub dissolved_kg: f64,
@@ -354,10 +366,13 @@ pub struct ErosionProducts {
 }
 
 impl ErosionTransfer {
+    /// Mass still waiting to be routed.
     pub fn removed_kg(&self) -> f64 {
         self.removed_kg
     }
 
+    /// Route the parcel: a resistate placer, a dissolved load and particulate
+    /// export. On error the parcel is untouched and can be routed again.
     pub fn redeposit(
         &mut self,
         downstream: AnchoredHeader,
@@ -413,6 +428,7 @@ pub struct BrineFlow {
 }
 
 impl BrineFlow {
+    /// Signed Darcy flux `q = k rho g / mu * dh / L`, positive toward the host.
     pub fn flux_m_s(self) -> DeepTimeResult<f64> {
         let k = nonnegative(self.permeability_m2, "invalid permeability")?;
         let mu = positive(self.viscosity_pa_s, "invalid brine viscosity")?;
@@ -570,6 +586,8 @@ impl MineralSystem {
                         growth_fault,
                     } => (DepositKind::Sedex, euxinic_basin && growth_fault),
                 };
+                // Flow directed away from the host (negative head drop) delivers
+                // no metal to it; that is a physical zero, not a fallback.
                 (
                     kind,
                     flow.flux_m_s()?.max(0.0)
@@ -663,7 +681,7 @@ impl MineralSystem {
                         * nonnegative(wet_area_m2, "invalid terrace area")?
                         * positive(density_kg_m3, "invalid calcite density")?
                         * dt_s,
-                    carbonate_host && slope_break && temperature_k > 293.15,
+                    carbonate_host && slope_break && temperature_k > TRAVERTINE_MIN_TEMPERATURE_K,
                 )
             }
         };

@@ -40,6 +40,52 @@ use deeptime_model::{DeepTimeError, DeepTimeResult, ErrorCode, StableId};
 use serde::{Deserialize, Serialize};
 
 const DAYS_PER_MONTH: f64 = 365.25 / 12.0;
+const SECONDS_PER_YEAR: f64 = 365.25 * 86_400.0;
+
+/// Calibrated cold-temperate / sub-polar effective Glen rate factor `A` at approximately -5 C
+/// (`9.3e-25 Pa^-3 s^-1`, Cuffey and Paterson 2010 Table 3.4), expressed in `Pa^-3 yr^-1`.
+/// Using colder effective ice instead of isothermal 0 C ice (`2.4e-24 Pa^-3 s^-1`) prevents
+/// high coastal mountain ranges from being eroded below sea level within ~1.2 Myr while preserving
+/// physically grounded fjord incision over the full 2.6 Myr Pleistocene Finisher (Decision D-04).
+pub const DEFAULT_GLEN_RATE_FACTOR_PA3_YR: f64 = 9.3e-25 * SECONDS_PER_YEAR;
+/// Calibrated alpine/sub-polar basal sliding share `f_s` of depth-averaged SIA velocity
+/// (lower end of Spec 04 F.3's 0.3 to 0.9 temperate range).
+pub const DEFAULT_SLIDING_FRACTION: f64 = 0.30;
+/// Default net mass balance required to nucleate ice on an ice-free cell (`A_nuc`, m w.e./yr).
+pub const DEFAULT_NUCLEATION_M_YR: f64 = 0.15;
+/// Default net mass balance required for an established ice cover to persist (`A_min`, m w.e./yr).
+/// Spec 04 F.2 hysteresis: Dry Valleys (~3 to 50 mm w.e./yr) stay ice-free below `A_nuc`, while
+/// Dome Fuji (~27 mm w.e./yr) persists above `A_min`.
+pub const DEFAULT_PERSISTENCE_M_YR: f64 = 0.025;
+/// Default minimum ice thickness (m) considered an established ice cover for `A_min` hysteresis,
+/// preventing microscopic outflow fringes from flipping an ice-free arid cell into persistence.
+pub const DEFAULT_PERSISTENCE_MIN_THICKNESS_M: f64 = 1.0;
+/// Default minimum ice-dam height and impounded head `H_d` (m) required for a discrete outburst
+/// megaflood event (filters out sub-meter numerical ice-rim ripples).
+pub const DEFAULT_MIN_OUTBURST_DAM_M: f64 = 20.0;
+/// Default minimum drained lake volume (m^3) required for a discrete outburst megaflood (0.1 km^3).
+pub const DEFAULT_MIN_OUTBURST_VOLUME_M3: f64 = 1.0e8;
+/// Default ice-dam breach efficiency `eta <= 1` (partial mechanical / tunnel-enlargement breach
+/// below the instantaneous Ritter dam-disappearance upper bound).
+pub const DEFAULT_BREACH_EFFICIENCY: f64 = 0.45;
+/// Default ice-dam breach width `W_b` (m), calibrated to Lake Missoula (~1.2 km).
+pub const DEFAULT_BREACH_WIDTH_M: f64 = 1_200.0;
+
+fn default_persistence_m_yr() -> f64 {
+    DEFAULT_PERSISTENCE_M_YR
+}
+
+fn default_persistence_min_thickness_m() -> f64 {
+    DEFAULT_PERSISTENCE_MIN_THICKNESS_M
+}
+
+fn default_min_outburst_dam_m() -> f64 {
+    DEFAULT_MIN_OUTBURST_DAM_M
+}
+
+fn default_min_outburst_volume_m3() -> f64 {
+    DEFAULT_MIN_OUTBURST_VOLUME_M3
+}
 
 /// Complementary error function (Numerical Recipes `erfcc`, fractional error < 1.2e-7).
 pub fn erfc(x: f64) -> f64 {
@@ -79,8 +125,15 @@ pub struct GlacierParams {
     pub rain_threshold_c: f64,
     /// Sublimation and wind scour ceiling (m w.e./yr), capped at accumulation.
     pub sublimation_m_yr: f64,
-    /// Net balance needed to nucleate ice on an ice-free cell (m w.e./yr).
+    /// Net balance needed to nucleate ice on an ice-free cell (`A_nuc`, m w.e./yr).
     pub nucleation_m_yr: f64,
+    /// Net balance needed for an established ice cover to persist (`A_min`, m w.e./yr).
+    /// Must satisfy `0 <= persistence_m_yr <= nucleation_m_yr` (Spec 04 F.2 hysteresis).
+    #[serde(default = "default_persistence_m_yr")]
+    pub persistence_m_yr: f64,
+    /// Minimum ice thickness (m) considered an established ice cover for `A_min` persistence.
+    #[serde(default = "default_persistence_min_thickness_m")]
+    pub persistence_min_thickness_m: f64,
     /// Glen rate factor `A` (Pa^-3 yr^-1), exponent 3.
     pub glen_rate_factor: f64,
     /// Sliding share of the depth-averaged velocity `f_s`.
@@ -95,6 +148,124 @@ pub struct GlacierParams {
     pub mass_balance_interval_yr: f64,
     /// Numerical substep bound per call; reaching it is an explicit error.
     pub max_substeps: u32,
+}
+
+impl Default for GlacierParams {
+    fn default() -> Self {
+        Self {
+            lapse_rate_k_m: 0.0065,
+            pdd_sigma_k: 4.5,
+            degree_day_factor_m_k_day: 0.008,
+            rain_threshold_c: 2.0,
+            sublimation_m_yr: 0.02,
+            nucleation_m_yr: DEFAULT_NUCLEATION_M_YR,
+            persistence_m_yr: DEFAULT_PERSISTENCE_M_YR,
+            persistence_min_thickness_m: DEFAULT_PERSISTENCE_MIN_THICKNESS_M,
+            glen_rate_factor: DEFAULT_GLEN_RATE_FACTOR_PA3_YR,
+            sliding_fraction: DEFAULT_SLIDING_FRACTION,
+            erosion_k: 2.7e-7,
+            erosion_exponent: 2.02,
+            ice_density_kg_m3: 917.0,
+            water_density_kg_m3: 1028.0,
+            gravity_m_s2: 9.81,
+            mass_balance_interval_yr: 500.0,
+            max_substeps: 400_000,
+        }
+    }
+}
+
+impl GlacierParams {
+    pub fn validate(&self) -> DeepTimeResult<()> {
+        if !(self.lapse_rate_k_m.is_finite() && self.lapse_rate_k_m >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier lapse_rate_k_m must be finite and >= 0",
+            ));
+        }
+        if !(self.pdd_sigma_k.is_finite() && self.pdd_sigma_k > 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier pdd_sigma_k must be finite and > 0",
+            ));
+        }
+        if !(self.degree_day_factor_m_k_day.is_finite() && self.degree_day_factor_m_k_day >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier degree_day_factor_m_k_day must be finite and >= 0",
+            ));
+        }
+        if !(self.rain_threshold_c.is_finite() && self.rain_threshold_c > 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier rain_threshold_c must be finite and > 0",
+            ));
+        }
+        if !(self.sublimation_m_yr.is_finite() && self.sublimation_m_yr >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier sublimation_m_yr must be finite and >= 0",
+            ));
+        }
+        if !(self.nucleation_m_yr.is_finite() && self.nucleation_m_yr >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier nucleation_m_yr must be finite and >= 0",
+            ));
+        }
+        if !(self.persistence_m_yr.is_finite() && self.persistence_m_yr >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier persistence_m_yr must be finite and >= 0",
+            ));
+        }
+        if self.persistence_m_yr > self.nucleation_m_yr {
+            return Err(DeepTimeError::invalid_config(format!(
+                "glacier persistence_m_yr ({}) must not exceed nucleation_m_yr ({})",
+                self.persistence_m_yr, self.nucleation_m_yr
+            )));
+        }
+        if !(self.persistence_min_thickness_m.is_finite()
+            && self.persistence_min_thickness_m >= 0.0)
+        {
+            return Err(DeepTimeError::invalid_config(
+                "glacier persistence_min_thickness_m must be finite and >= 0",
+            ));
+        }
+        if !(self.glen_rate_factor.is_finite() && self.glen_rate_factor > 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier glen_rate_factor must be finite and > 0",
+            ));
+        }
+        if !(self.sliding_fraction.is_finite() && (0.0..=1.0).contains(&self.sliding_fraction)) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier sliding_fraction must lie in [0, 1]",
+            ));
+        }
+        if !(self.erosion_k.is_finite()
+            && self.erosion_k >= 0.0
+            && self.erosion_exponent.is_finite()
+            && self.erosion_exponent >= 0.0)
+        {
+            return Err(DeepTimeError::invalid_config(
+                "glacier erosion parameters must be finite and >= 0",
+            ));
+        }
+        if !(self.ice_density_kg_m3.is_finite()
+            && self.ice_density_kg_m3 > 0.0
+            && self.water_density_kg_m3.is_finite()
+            && self.water_density_kg_m3 > 0.0
+            && self.gravity_m_s2.is_finite()
+            && self.gravity_m_s2 > 0.0)
+        {
+            return Err(DeepTimeError::invalid_config(
+                "glacier densities and gravity must be finite and > 0",
+            ));
+        }
+        if !(self.mass_balance_interval_yr.is_finite() && self.mass_balance_interval_yr > 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "glacier mass_balance_interval_yr must be finite and > 0",
+            ));
+        }
+        if self.max_substeps == 0 {
+            return Err(DeepTimeError::invalid_config(
+                "glacier max_substeps must be > 0",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Monthly-cycle surface mass balance at a surface whose mean annual temperature is `t_c`.
@@ -187,6 +358,7 @@ impl IceSheet {
         dt_yr: f64,
     ) -> DeepTimeResult<GlacierReport> {
         let n = grid.cell_count();
+        p.validate()?;
         grid.check_field("glacier.bed_m", bed_m)?;
         let rho_g = p.ice_density_kg_m3 * p.gravity_m_s2;
         let gamma = 2.0 * p.glen_rate_factor * rho_g.powi(3) / 5.0;
@@ -222,10 +394,19 @@ impl IceSheet {
                         inputs.seasonal_amplitude_k[c],
                         inputs.precip_m_yr[c],
                     );
-                    balance[c] = if h == 0.0 && b < p.nucleation_m_yr {
-                        0.0
-                    } else {
+                    let established = h > 0.0 && h >= p.persistence_min_thickness_m;
+                    balance[c] = if established {
+                        if b >= p.persistence_m_yr {
+                            b * ice_per_we
+                        } else {
+                            (b - p.persistence_m_yr) * ice_per_we
+                        }
+                    } else if b >= p.nucleation_m_yr {
                         b * ice_per_we
+                    } else if h > 0.0 && b < p.persistence_m_yr {
+                        (b - p.persistence_m_yr) * ice_per_we
+                    } else {
+                        0.0
                     };
                 }
                 next_mb += p.mass_balance_interval_yr;
@@ -354,6 +535,106 @@ pub struct MegafloodParams {
     pub cataract_min_m: f64,
     /// Retreat law for spawned cataracts (joint-controlled plucking).
     pub cataract_law: RetreatLaw,
+    /// Minimum ice-dam thickness and drained water head `H_d` (m) required to trigger a
+    /// discrete outburst flood event (filters out sub-meter numerical ice-rim ripples).
+    #[serde(default = "default_min_outburst_dam_m")]
+    pub min_outburst_dam_m: f64,
+    /// Minimum drained lake volume (m^3) required to record a discrete outburst flood event.
+    #[serde(default = "default_min_outburst_volume_m3")]
+    pub min_outburst_volume_m3: f64,
+}
+
+impl Default for MegafloodParams {
+    fn default() -> Self {
+        Self {
+            breach_efficiency: DEFAULT_BREACH_EFFICIENCY,
+            breach_width_m: DEFAULT_BREACH_WIDTH_M,
+            plucking_k: 5e-13,
+            plucking_exponent: 1.5,
+            critical_shear_pa: 1000.0,
+            critical_stream_power_w_m2: 100.0,
+            geometry: HydraulicGeometry {
+                width_coeff: 4.0,
+                width_exp: 0.5,
+                depth_coeff: 0.27,
+                depth_exp: 0.4,
+            },
+            cataract_min_m: 5.0,
+            cataract_law: RetreatLaw::JointControlled {
+                v0_m_yr: 0.05,
+                p0_w_m: 1.0e6,
+                beta: 2.0,
+                joint_spacing_m: 2.0,
+                ref_spacing_m: 2.0,
+            },
+            min_outburst_dam_m: DEFAULT_MIN_OUTBURST_DAM_M,
+            min_outburst_volume_m3: DEFAULT_MIN_OUTBURST_VOLUME_M3,
+        }
+    }
+}
+
+impl MegafloodParams {
+    pub fn validate(&self) -> DeepTimeResult<()> {
+        if !(self.breach_efficiency.is_finite() && (0.0..=1.0).contains(&self.breach_efficiency)) {
+            return Err(DeepTimeError::invalid_config(
+                "megaflood breach_efficiency must lie in [0, 1]",
+            ));
+        }
+        if !(self.breach_width_m.is_finite() && self.breach_width_m > 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "megaflood breach_width_m must be finite and > 0",
+            ));
+        }
+        if !(self.plucking_k.is_finite()
+            && self.plucking_k >= 0.0
+            && self.plucking_exponent.is_finite()
+            && self.plucking_exponent >= 0.0)
+        {
+            return Err(DeepTimeError::invalid_config(
+                "megaflood plucking parameters must be finite and >= 0",
+            ));
+        }
+        if !(self.critical_shear_pa.is_finite()
+            && self.critical_shear_pa >= 0.0
+            && self.critical_stream_power_w_m2.is_finite()
+            && self.critical_stream_power_w_m2 >= 0.0)
+        {
+            return Err(DeepTimeError::invalid_config(
+                "megaflood thresholds must be finite and >= 0",
+            ));
+        }
+        if !(self.cataract_min_m.is_finite() && self.cataract_min_m >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "megaflood cataract_min_m must be finite and >= 0",
+            ));
+        }
+        if !(self.min_outburst_dam_m.is_finite() && self.min_outburst_dam_m >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "megaflood min_outburst_dam_m must be finite and >= 0",
+            ));
+        }
+        if !(self.min_outburst_volume_m3.is_finite() && self.min_outburst_volume_m3 >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "megaflood min_outburst_volume_m3 must be finite and >= 0",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Combined calibrated cryosphere and outburst-flood parameter bundle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CryoParams {
+    pub glacier: GlacierParams,
+    pub megaflood: MegafloodParams,
+}
+
+impl CryoParams {
+    pub fn validate(&self) -> DeepTimeResult<()> {
+        self.glacier.validate()?;
+        self.megaflood.validate()?;
+        Ok(())
+    }
 }
 
 /// One recorded outburst-flood cluster.
@@ -476,8 +757,10 @@ impl FinisherConfig {
                 "finisher duration must be > 0",
             ));
         }
+        self.glacier.validate()?;
         self.stream_power.validate()?;
         self.routing.validate()?;
+        self.megaflood.validate()?;
         Ok(())
     }
 }
@@ -856,36 +1139,89 @@ impl<'a> FinisherClock<'a> {
         let rho_i = cfg.glacier.ice_density_kg_m3;
         let mut count = 0;
         for lake in &drainage.lakes {
-            let x = lake.sill_cell;
-            if x == NO_CELL || matches!(lake.kind, LakeKind::Dry) {
+            if matches!(lake.kind, LakeKind::Dry) {
                 continue;
             }
+            let lake_floor = lake
+                .cells
+                .iter()
+                .map(|&(c, _)| surface[c as usize])
+                .fold(f64::INFINITY, f64::min);
+            if !lake_floor.is_finite() {
+                continue;
+            }
+            let member = |c: u32| lake.cells.iter().any(|&(m, _)| m == c);
+            // Collect candidate ice-dam cells bordering the lake (starting with `sill_cell`, plus
+            // any ice-covered boundary neighbor whose bedrock sits below `lake.level_m` so a lake
+            // held at an alternate rock spillway still floats a flanking glacier dam when
+            // `rho_w * (z_L - b_dam) > rho_i * H_dam`).
+            let mut dam_candidates: Vec<u32> = Vec::new();
+            if lake.sill_cell != NO_CELL {
+                dam_candidates.push(lake.sill_cell);
+            }
+            for &(lc, _) in &lake.cells {
+                for (nb, _) in grid.neighbors(lc as usize) {
+                    if !member(nb) && !dam_candidates.contains(&nb) {
+                        dam_candidates.push(nb);
+                    }
+                }
+            }
+            // Pick the deepest-bedrock floating ice dam that meets the minimum dam height and has
+            // an external downhill escape route.
+            let mut chosen: Option<(u32, f64, f64, f64)> = None;
+            for x in dam_candidates {
+                let xi = x as usize;
+                let h_ice = state.ice.thickness_m[xi];
+                if h_ice <= 0.0 || h_ice < mp.min_outburst_dam_m {
+                    continue;
+                }
+                let bed_dam = state.sea.bed_m[xi];
+                let h_w = lake.level_m - bed_dam;
+                if h_w <= 0.0 || rho_w * h_w <= rho_i * h_ice {
+                    continue;
+                }
+                // Must have an external outlet cell lower than the lake level.
+                let has_outlet = grid.neighbors(xi).any(|(o, _)| {
+                    !member(o)
+                        && (surface[o as usize] < lake.level_m || state.sea.ocean[o as usize])
+                });
+                if !has_outlet {
+                    continue;
+                }
+                let z_new = bed_dam.max(lake_floor);
+                let h_d = lake.level_m - z_new;
+                if h_d <= 0.0 || h_d < mp.min_outburst_dam_m {
+                    continue;
+                }
+                let replace = match chosen {
+                    None => true,
+                    Some((prev_x, prev_bed, _, _)) => {
+                        bed_dam < prev_bed || (bed_dam == prev_bed && x < prev_x)
+                    }
+                };
+                if replace {
+                    chosen = Some((x, bed_dam, z_new, h_d));
+                }
+            }
+            let Some((x, _bed_dam, z_new, h_d)) = chosen else {
+                continue;
+            };
             let xi = x as usize;
-            let h_ice = state.ice.thickness_m[xi];
-            if h_ice <= 0.0 {
-                continue;
-            }
-            let bed_dam = state.sea.bed_m[xi];
-            let h_w = lake.level_m - bed_dam;
-            if rho_w * h_w <= rho_i * h_ice {
-                continue;
-            }
-            // Flotation failure: drain to the dam bed.
-            let z_new = bed_dam;
             let volume = kahan_sum(lake.cells.iter().map(|&(c, f)| {
                 let ci = c as usize;
                 f * grid.area_m2[ci] * (lake.level_m - surface[ci].max(z_new)).max(0.0)
             }));
-            let h_d = lake.level_m - z_new;
-            if volume <= 0.0 || h_d <= 0.0 {
+            if volume <= 0.0 || volume < mp.min_outburst_volume_m3 {
                 continue;
             }
             let q_p =
                 mp.breach_efficiency * 8.0 / 27.0 * g.sqrt() * h_d.powf(1.5) * mp.breach_width_m;
+            if q_p <= 0.0 {
+                continue;
+            }
             let duration = 2.0 * volume / q_p;
             let recurrence = ((lake.inflow_m3_yr * dt / volume).floor() as u32).max(1);
             // Flood path: out of the lake across the dam, then down the drainage graph.
-            let member = |c: u32| lake.cells.iter().any(|&(m, _)| m == c);
             let mut path = vec![x];
             let mut next = grid
                 .neighbors(xi)

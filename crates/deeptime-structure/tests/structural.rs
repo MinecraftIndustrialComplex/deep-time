@@ -488,3 +488,181 @@ fn salt_dome_emplacement_has_compact_support_in_its_own_time_frame() {
         [15., 3., 1.]
     );
 }
+
+#[test]
+fn biot_fold_uses_stock_earthlike_competence_without_overrides() {
+    // No competence overrides: the contrast comes straight from data/earthlike/rocks.json.
+    let c = MaterialCatalog::earthlike_default().unwrap();
+    let limestone = c.resolve("limestone").unwrap();
+    let shale = c.resolve("shale").unwrap();
+    let contrast = f64::from(c.get(limestone).unwrap().competence)
+        / f64::from(c.get(shale).unwrap().competence);
+    assert!(contrast > 1.0, "stock catalog lost its competence contrast");
+    let f = FoldEvent {
+        layer: limestone,
+        matrix: shale,
+        ..fold(&c)
+    };
+    let g = f.compile(&c).unwrap();
+    // Biot (1961); Schmalholz and Mancktelow (2016) eq. 13.
+    let scale = (contrast / 6.).cbrt();
+    near(g.dominant_wavelength_m, TAU * f.thickness_m * scale, 1e-12);
+    near(
+        g.wavelength_m,
+        g.dominant_wavelength_m * (1. - f.shortening_fraction),
+        1e-12,
+    );
+    // Natural single-layer folds have L/H between 2 and 16 (SM2016, Hudleston and Treagus).
+    let aspect = g.dominant_wavelength_m / f.thickness_m;
+    assert!((2.0..=16.0).contains(&aspect), "L/H = {aspect}");
+    // Eq. 29 with alpha = 4 (R/6)^(2/3) holds at the stock contrast too.
+    let alpha = 4. * scale * scale;
+    let r0 = f.initial_amplitude_m / g.dominant_wavelength_m;
+    let r = g.amplitude_m / g.wavelength_m;
+    let arc = |ratio: f64| 1. + (PI * ratio).powi(2);
+    let stretch = ((r / r0) * (arc(r) / arc(r0)).powf(alpha)).powf(1. / (2. + alpha));
+    near(stretch, 1. / (1. - f.shortening_fraction), 1e-12);
+    assert!(g.amplitude_m > f.initial_amplitude_m);
+    // The fold inverts exactly through its detachment.
+    for x in [-20., 3., 17.] {
+        let q = g.forward([x, 0., -50.]).unwrap();
+        near(g.undo(q).unwrap()[2], -50., 1e-12);
+    }
+    // A weaker layer in a stiffer matrix cannot buckle; no silent swap.
+    assert!(
+        FoldEvent {
+            layer: shale,
+            matrix: limestone,
+            ..f
+        }
+        .compile(&c)
+        .is_err()
+    );
+}
+
+#[test]
+fn positive_tilt_raises_the_right_of_strike() {
+    let c = cat();
+    let granite = c.resolve("granite").unwrap();
+    let angle: f64 = 0.2;
+    let h = StructuralHistory::new(
+        &c,
+        [
+            dated(1, bed(-1., 2., granite)),
+            dated(
+                2,
+                StructuralEvent::Tilt {
+                    pivot_m: [0.; 3],
+                    strike_rad: 0.,
+                    angle_rad: angle,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    // Strike north: east is the right of strike and rises.
+    let (sin, cos) = angle.sin_cos();
+    let raised = h
+        .evaluate([100. * cos, 0., 100. * sin], 2.)
+        .unwrap()
+        .unwrap();
+    assert_eq!(raised.material, granite);
+    near(raised.formation_point_m[0], 100., 1e-12);
+    near(raised.formation_point_m[2], 0., 1e-12);
+    assert!(
+        h.evaluate([100. * cos, 0., -100. * sin], 2.)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.evaluate([-100. * cos, 0., -100. * sin], 2.)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn stacked_unconformities_test_each_surface_in_its_own_restored_frame() {
+    let c = cat();
+    let granite = c.resolve("granite").unwrap();
+    let limestone = c.resolve("limestone").unwrap();
+    let h = StructuralHistory::new(
+        &c,
+        [
+            dated(1, bed(-100., 200., granite)),
+            dated(
+                2,
+                StructuralEvent::Unconformity {
+                    surface: Surface {
+                        elevation_m: 50.,
+                        gradient: [0.; 2],
+                    },
+                },
+            ),
+            dated(3, StructuralEvent::Uplift { rise_m: 20. }),
+            dated(4, bed(70., 10., limestone)),
+            dated(
+                5,
+                StructuralEvent::Unconformity {
+                    surface: Surface {
+                        elevation_m: 75.,
+                        gradient: [0.; 2],
+                    },
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let material = |z: f64| h.evaluate([0., 0., z], 5.).unwrap().map(|s| s.material);
+    // Below the first surface only after the younger uplift is undone.
+    assert_eq!(material(60.), Some(granite));
+    assert_eq!(material(69.9), Some(granite));
+    assert_eq!(material(72.), Some(limestone));
+    // The younger surface removes the top of the younger bed.
+    assert_eq!(material(75.), None);
+    assert_eq!(material(78.), None);
+    // Before the second unconformity the whole younger bed survives.
+    assert_eq!(
+        h.evaluate([0., 0., 78.], 4.).unwrap().map(|s| s.material),
+        Some(limestone)
+    );
+}
+
+#[test]
+fn nonfinite_parameters_name_the_offending_field() {
+    let c = cat();
+    let err = FoldEvent {
+        axis_azimuth_deg: f64::NAN,
+        ..fold(&c)
+    }
+    .compile(&c)
+    .unwrap_err();
+    assert!(err.message.contains("azimuth"), "{}", err.message);
+    let err = StructuralHistory::new(
+        &c,
+        [dated(
+            1,
+            StructuralEvent::Diapir {
+                centre_m: [0.; 2],
+                radius_m: 10.,
+                rise_m: f64::INFINITY,
+            },
+        )],
+    )
+    .unwrap_err();
+    assert!(err.message.contains("diapir"), "{}", err.message);
+    let err = StructuralHistory::new(
+        &c,
+        [dated(
+            1,
+            StructuralEvent::Unconformity {
+                surface: Surface {
+                    elevation_m: 0.,
+                    gradient: [f64::NAN, 0.],
+                },
+            },
+        )],
+    )
+    .unwrap_err();
+    assert!(err.message.contains("surface"), "{}", err.message);
+}

@@ -847,28 +847,13 @@ fn finisher_scenario() -> Scenario {
 }
 
 fn finisher_config() -> FinisherConfig {
+    let cryo = CryoParams::default();
     FinisherConfig {
         seed: 42,
         start_time_yr: -2.6e6,
         duration_yr: 2.6e6,
         step_yr: 2.0e4,
-        glacier: GlacierParams {
-            lapse_rate_k_m: 0.0065,
-            pdd_sigma_k: 4.5,
-            degree_day_factor_m_k_day: 0.008,
-            rain_threshold_c: 2.0,
-            sublimation_m_yr: 0.02,
-            nucleation_m_yr: 0.15,
-            glen_rate_factor: 2.4e-24 * 365.25 * 86_400.0,
-            sliding_fraction: 0.5,
-            erosion_k: 2.7e-7,
-            erosion_exponent: 2.02,
-            ice_density_kg_m3: 917.0,
-            water_density_kg_m3: 1028.0,
-            gravity_m_s2: 9.81,
-            mass_balance_interval_yr: 500.0,
-            max_substeps: 400_000,
-        },
+        glacier: cryo.glacier,
         stream_power: StreamPowerParams {
             erodibility: 2e-6,
             area_exponent_m: 0.4,
@@ -885,28 +870,7 @@ fn finisher_config() -> FinisherConfig {
             evaporite_density_kg_m3: 2160.0,
             evaporite_porosity: 0.45,
         },
-        megaflood: MegafloodParams {
-            breach_efficiency: 1.0,
-            breach_width_m: 1500.0,
-            plucking_k: 5e-13,
-            plucking_exponent: 1.5,
-            critical_shear_pa: 1000.0,
-            critical_stream_power_w_m2: 100.0,
-            geometry: HydraulicGeometry {
-                width_coeff: 4.0,
-                width_exp: 0.5,
-                depth_coeff: 0.27,
-                depth_exp: 0.4,
-            },
-            cataract_min_m: 5.0,
-            cataract_law: RetreatLaw::JointControlled {
-                v0_m_yr: 0.05,
-                p0_w_m: 1.0e6,
-                beta: 2.0,
-                joint_spacing_m: 2.0,
-                ref_spacing_m: 2.0,
-            },
-        },
+        megaflood: cryo.megaflood,
         knickpoint_env: KnickpointEnv {
             water_density_kg_m3: 1000.0,
             gravity_m_s2: 9.81,
@@ -1043,4 +1007,368 @@ fn finisher_kyr_clock_makes_waterfall_fjord_salar_and_megaflood() {
     assert!(biggest > 1.0e6, "peak {biggest} m^3/s");
     assert!(state.scabland_intensity.iter().any(|&x| x > 0.0));
     assert!(state.megaflood_incision_m.iter().any(|&x| x > 0.0));
+}
+
+fn pleistocene_forcing() -> PrescribedMilankovitch {
+    PrescribedMilankovitch {
+        mean_anomaly_k: -2.5,
+        cycles: vec![
+            OrbitalCycle {
+                period_yr: 1.0e5,
+                amplitude_k: 3.5,
+                phase_rad: 0.0,
+            },
+            OrbitalCycle {
+                period_yr: 4.1e4,
+                amplitude_k: 1.5,
+                phase_rad: 0.0,
+            },
+            OrbitalCycle {
+                period_yr: 2.3e4,
+                amplitude_k: 0.8,
+                phase_rad: 0.0,
+            },
+        ],
+        precipitation_per_k: 0.03,
+        far_field_ice_per_k_kg: 1.7e17,
+    }
+}
+
+#[test]
+fn calibrated_pleistocene_finisher_preserves_coastal_ranges_and_glacial_cycles() {
+    let sc = finisher_scenario();
+    let g = &sc.grid;
+    let cfg = finisher_config();
+    let forcing = pleistocene_forcing();
+    let ocean_mass = sc
+        .baseline
+        .trial_ocean_mass_kg(g, &vec![0.0; g.cell_count()], 0.0)
+        .unwrap();
+    let mut state =
+        FinisherState::new(g, sc.baseline.clone(), ocean_mass, cfg.start_time_yr).unwrap();
+    let clock = FinisherClock::new(g, cfg.clone(), sc.climate.clone(), &forcing).unwrap();
+    let reports = clock.run(&mut state).unwrap();
+    assert_eq!(reports.len(), 130);
+
+    // Coastal mountain range crests (j=11) and mid-range (j=12) survive the full 2.6 Myr
+    // Pleistocene Finisher instead of eroding below sea level by 1.2 Ma (zero hard caps, D-04).
+    let crest_max = (2..=6)
+        .map(|i| state.sea.bed_m[f0(sc.n, i, 11) as usize])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mid_max = (2..=6)
+        .map(|i| state.sea.bed_m[f0(sc.n, i, 12) as usize])
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        crest_max > 900.0 && crest_max < 2_500.0,
+        "coastal crest should erode realistically yet survive above 900 m: {crest_max:.1} m"
+    );
+    assert!(
+        mid_max > 500.0,
+        "coastal mid-range should survive above 500 m: {mid_max:.1} m"
+    );
+
+    // Drowned coastal fjords still incise below sea level at the range margin.
+    let fjords = state.drowned_fjord_cells(cfg.fjord_min_erosion_m);
+    assert!(
+        fjords.iter().any(|&c| (11..=13).contains(&(c / sc.n))),
+        "expected drowned coastal fjords: {fjords:?}"
+    );
+
+    // Glacial cycles remain active throughout the second half (-1.3 Ma to 0 Ma).
+    let second_half_glaciated = reports
+        .iter()
+        .skip(65)
+        .filter(|r| r.ice_volume_m3 > 0.0)
+        .count();
+    let final_20_glaciated = reports
+        .iter()
+        .skip(110)
+        .filter(|r| r.ice_volume_m3 > 0.0)
+        .count();
+    assert!(
+        second_half_glaciated >= 50,
+        "expected persistent glacial cycles in second half, got {second_half_glaciated}/65"
+    );
+    assert!(
+        final_20_glaciated >= 15,
+        "expected active late-Pleistocene glaciation, got {final_20_glaciated}/20"
+    );
+
+    // Confirm no hard elevation cap exists (D-04): zero sliding fraction leaves crest un-eroded.
+    let mut no_slide_cfg = cfg;
+    no_slide_cfg.glacier.sliding_fraction = 0.0;
+    let mut no_slide = FinisherState::new(
+        g,
+        sc.baseline.clone(),
+        ocean_mass,
+        no_slide_cfg.start_time_yr,
+    )
+    .unwrap();
+    let no_slide_clock = FinisherClock::new(g, no_slide_cfg, sc.climate.clone(), &forcing).unwrap();
+    no_slide_clock.run(&mut no_slide).unwrap();
+    let unglacially_eroded_crest = (2..=6)
+        .map(|i| no_slide.sea.bed_m[f0(sc.n, i, 11) as usize])
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        unglacially_eroded_crest > crest_max + 500.0,
+        "crest height must be governed by physical sliding erosion, not a cap ({unglacially_eroded_crest:.1} vs {crest_max:.1})"
+    );
+}
+
+#[test]
+fn megaflood_dam_threshold_filters_ripples_and_hits_missoula_scale() {
+    let sc = finisher_scenario();
+    let g = &sc.grid;
+    let cfg = finisher_config();
+    let forcing = pleistocene_forcing();
+    let ocean_mass = sc
+        .baseline
+        .trial_ocean_mass_kg(g, &vec![0.0; g.cell_count()], 0.0)
+        .unwrap();
+
+    // 1. Full calibrated Pleistocene run: every discrete outburst flood lands in the realistic
+    // Missoula range (1e6 to 3e7 m^3/s), with zero sub-threshold micro-ripples.
+    let mut state =
+        FinisherState::new(g, sc.baseline.clone(), ocean_mass, cfg.start_time_yr).unwrap();
+    let clock = FinisherClock::new(g, cfg.clone(), sc.climate.clone(), &forcing).unwrap();
+    clock.run(&mut state).unwrap();
+    assert!(
+        !state.megafloods.is_empty() && state.megafloods.len() <= 130,
+        "expected discrete outburst count, got {}",
+        state.megafloods.len()
+    );
+    let mut min_q = f64::INFINITY;
+    let mut max_q = 0.0f64;
+    for ev in &state.megafloods {
+        assert!(
+            ev.dam_height_m >= cfg.megaflood.min_outburst_dam_m,
+            "dam_height_m {} below threshold {}",
+            ev.dam_height_m,
+            cfg.megaflood.min_outburst_dam_m
+        );
+        assert!(
+            ev.volume_m3 >= cfg.megaflood.min_outburst_volume_m3,
+            "volume_m3 {} below threshold {}",
+            ev.volume_m3,
+            cfg.megaflood.min_outburst_volume_m3
+        );
+        assert!(
+            ev.recurrence >= 1 && ev.recurrence < 10_000,
+            "unrealistic recurrence {}",
+            ev.recurrence
+        );
+        min_q = min_q.min(ev.peak_discharge_m3_s);
+        max_q = max_q.max(ev.peak_discharge_m3_s);
+    }
+    assert!(
+        min_q >= 1.0e6 && max_q <= 3.0e7,
+        "megaflood peak range [{min_q:.3e}, {max_q:.3e}] outside Missoula bounds [1e6, 3e7] m^3/s"
+    );
+
+    // 2. Direct sub-threshold ripple test: a 5 cm ice veneer on a lake sill must NOT trigger
+    // an outburst event when min_outburst_dam_m = 20 m, whereas a 150 m ice dam does.
+    let n = 16u32;
+    let g2 = grid(n, 1.0e6);
+    let cells = g2.cell_count();
+    let mut bed = vec![-3000.0; cells];
+    for j in 2..=13 {
+        for i in 2..=13 {
+            bed[f0(n, i, j) as usize] = 100.0;
+        }
+    }
+    for j in 5..=9 {
+        for i in 5..=9 {
+            let inner = (6..=8).contains(&i) && (6..=8).contains(&j);
+            bed[f0(n, i, j) as usize] = if inner { 400.0 } else { 1200.0 };
+        }
+    }
+    let sill = f0(n, 9, 7) as usize;
+    bed[sill] = 550.0;
+    let seed = 3 * n * n + n * n / 2 + n / 2;
+    let base = SeaLevelBaseline::from_loaded(
+        &g2,
+        &bed,
+        &vec![0.0; cells],
+        &vec![0.0; cells],
+        vec![seed],
+        densities(),
+    )
+    .unwrap();
+    let ocean2 = base
+        .trial_ocean_mass_kg(&g2, &vec![0.0; cells], 0.0)
+        .unwrap();
+    // Warm ice-free basin draining through a cold ice-dammed sill with zero net mass balance so
+    // the seeded ice-dam thickness is preserved cleanly over one step.
+    let mut temp = vec![25.0; cells];
+    let mut precip = vec![1.0; cells];
+    temp[sill] = -30.0;
+    precip[sill] = 0.02;
+    let climate = FinisherClimate {
+        temperature_sl_c: temp,
+        seasonal_amplitude_k: vec![2.0; cells],
+        precip_m_yr: precip,
+        runoff_ratio: vec![0.8; cells],
+        lake_evaporation_m_yr: vec![0.1; cells],
+        solute_kg_m3: vec![0.0; cells],
+        uplift_m_yr: vec![0.0; cells],
+    };
+    let flat_forcing = PrescribedMilankovitch {
+        mean_anomaly_k: 0.0,
+        cycles: Vec::new(),
+        precipitation_per_k: 0.0,
+        far_field_ice_per_k_kg: 0.0,
+    };
+    let mut small_cfg = finisher_config();
+    small_cfg.step_yr = 5_000.0;
+    small_cfg.duration_yr = small_cfg.step_yr;
+    small_cfg.glacier.sublimation_m_yr = 0.02;
+    small_cfg.glacier.sliding_fraction = 0.0;
+    small_cfg.glacier.persistence_m_yr = 0.0;
+    small_cfg.glacier.persistence_min_thickness_m = 0.0;
+    small_cfg.glacier.glen_rate_factor = 1e-30;
+    small_cfg.megaflood.min_outburst_dam_m = 20.0;
+
+    // 5 cm ice ripple and 10 m sub-threshold dam on the sill: both filtered out completely.
+    for h_sub in [0.05, 10.0] {
+        let mut ripple_state =
+            FinisherState::new(&g2, base.clone(), ocean2, small_cfg.start_time_yr).unwrap();
+        ripple_state.ice.thickness_m[sill] = h_sub;
+        let ripple_clock =
+            FinisherClock::new(&g2, small_cfg.clone(), climate.clone(), &flat_forcing).unwrap();
+        ripple_clock.step(&mut ripple_state).unwrap();
+        assert!(
+            ripple_state.megafloods.is_empty(),
+            "{h_sub} m ice dam below 20 m threshold must not trigger a megaflood: {:?}",
+            ripple_state.megafloods
+        );
+    }
+
+    // 250 m ice dam on the sill: exceeds min_outburst_dam_m and records one Missoula-scale flood.
+    let mut dam_state = FinisherState::new(&g2, base, ocean2, small_cfg.start_time_yr).unwrap();
+    dam_state.ice.thickness_m[sill] = 250.0;
+    let dam_clock = FinisherClock::new(&g2, small_cfg, climate, &flat_forcing).unwrap();
+    dam_clock.step(&mut dam_state).unwrap();
+    assert_eq!(dam_state.megafloods.len(), 1);
+    let ev = &dam_state.megafloods[0];
+    assert!(ev.dam_height_m >= 200.0, "dam_height_m {}", ev.dam_height_m);
+    assert!(
+        (1.0e6..=3.0e7).contains(&ev.peak_discharge_m3_s),
+        "peak {} m^3/s",
+        ev.peak_discharge_m3_s
+    );
+}
+
+#[test]
+fn glacial_persistence_hysteresis_separates_dry_valleys_from_dome_fuji() {
+    let n = 8u32;
+    let g = grid(n, 6.371e6);
+    let cells = g.cell_count();
+    let mut bed = vec![-2000.0; cells];
+    // Four isolated plateau cells on face 0 (spaced apart so no lateral SIA flow couples them).
+    let dry_free = f0(n, 1, 1) as usize;
+    let dry_existing = f0(n, 1, 5) as usize;
+    let dome_free = f0(n, 5, 1) as usize;
+    let dome_veneer = f0(n, 3, 3) as usize;
+    let dome_existing = f0(n, 5, 5) as usize;
+    let humid_free = f0(n, 6, 3) as usize;
+    for &c in &[
+        dry_free,
+        dry_existing,
+        dome_free,
+        dome_veneer,
+        dome_existing,
+        humid_free,
+    ] {
+        bed[c] = 1000.0;
+    }
+
+    // All test cells are deeply cold (-30 C) so PDD melt is negligible; net balance is
+    // `precip - sublimation_m_yr` (sublimation = 0.02 m w.e./yr).
+    let mut temp = vec![20.0; cells];
+    let mut precip = vec![0.0; cells];
+    for &c in &[dry_free, dry_existing] {
+        // Dry Valleys: A_net = 0.030 - 0.020 = 0.010 m w.e./yr (< A_min = 0.025).
+        temp[c] = -30.0;
+        precip[c] = 0.030;
+    }
+    for &c in &[dome_free, dome_veneer, dome_existing] {
+        // Dome Fuji hysteresis band: A_net = 0.055 - 0.020 = 0.035 m w.e./yr (in [0.025, 0.15]).
+        temp[c] = -30.0;
+        precip[c] = 0.055;
+    }
+    // Humid polar cell: A_net = 0.300 - 0.020 = 0.280 m w.e./yr (> A_nuc = 0.15).
+    temp[humid_free] = -30.0;
+    precip[humid_free] = 0.300;
+
+    let params = GlacierParams {
+        nucleation_m_yr: 0.15,
+        persistence_m_yr: 0.025,
+        persistence_min_thickness_m: 1.0,
+        sliding_fraction: 0.0,
+        glen_rate_factor: 1e-30, // isolate pure mass-balance hysteresis from lateral creep
+        ..Default::default()
+    };
+
+    let mut ice = IceSheet::new(&g);
+    ice.thickness_m[dry_existing] = 50.0;
+    ice.thickness_m[dome_veneer] = 0.2;
+    ice.thickness_m[dome_existing] = 200.0;
+
+    ice.step(
+        &g,
+        &params,
+        &GlacierInputs {
+            temperature_sl_c: &temp,
+            seasonal_amplitude_k: &vec![2.0; cells],
+            precip_m_yr: &precip,
+            sea_level_m: 0.0,
+        },
+        &mut bed,
+        1_000.0,
+    )
+    .unwrap();
+
+    // Dry Valleys (< A_min): ice-free stays bare; existing ice retreats instead of persisting.
+    assert_eq!(ice.thickness_m[dry_free], 0.0);
+    assert!(
+        ice.thickness_m[dry_existing] < 40.0,
+        "existing ice below A_min should thin, got {} m",
+        ice.thickness_m[dry_existing]
+    );
+    // Dome Fuji band ([A_min, A_nuc)): ice-free stays bare, thin veneer does not lock into
+    // persistence, while established ice sheet (>= 1 m) persists and thickens!
+    assert_eq!(ice.thickness_m[dome_free], 0.0);
+    assert!(
+        (ice.thickness_m[dome_veneer] - 0.2).abs() < 1e-9,
+        "sub-threshold veneer must not accumulate in hysteresis band: {} m",
+        ice.thickness_m[dome_veneer]
+    );
+    assert!(
+        ice.thickness_m[dome_existing] > 230.0,
+        "established ice sheet above A_min must persist and grow: {} m",
+        ice.thickness_m[dome_existing]
+    );
+    // Humid cell (>= A_nuc): nucleates from bare rock and grows past persistence thickness.
+    assert!(
+        ice.thickness_m[humid_free] > 250.0,
+        "humid cell above A_nuc must nucleate: {} m",
+        ice.thickness_m[humid_free]
+    );
+
+    // Validation rejects invalid threshold orderings and negative bounds.
+    let bad_glacier = GlacierParams {
+        persistence_m_yr: DEFAULT_NUCLEATION_M_YR + 0.05,
+        ..Default::default()
+    };
+    assert!(bad_glacier.validate().is_err());
+    let bad_flood = MegafloodParams {
+        min_outburst_dam_m: -1.0,
+        ..Default::default()
+    };
+    assert!(bad_flood.validate().is_err());
+    let bad_vol = MegafloodParams {
+        min_outburst_volume_m3: -10.0,
+        ..Default::default()
+    };
+    assert!(bad_vol.validate().is_err());
 }
