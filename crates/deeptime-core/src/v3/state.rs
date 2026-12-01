@@ -337,6 +337,8 @@ pub struct ClimateCarried {
     pub wind_east_m_s: Vec<f64>,
     pub wind_north_m_s: Vec<f64>,
     pub rgb: Vec<u32>,
+    #[serde(default)]
+    pub land_cover_class: Vec<u16>,
     pub global_mean_t_k: f64,
     pub hadley_extent_rad: f64,
     pub ebm_rel_error: f64,

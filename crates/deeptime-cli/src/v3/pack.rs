@@ -11,11 +11,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Field names the v3 evaluator and the live baseline read. `surface.elevation_m` is required;
-/// the others are shipped when the planet publishes them.
-const REQUIRED_FIELD: &str = "surface.elevation_m";
-const OPTIONAL_FIELDS: [&str; 2] = ["surface.rock_id", "climate.mean_temp_k"];
-
 /// Realization used for the post-export parity check (Orbis Mega, 64k blocks around).
 const PARITY_CIRC: i64 = 65_536;
 const PARITY_SECTIONS: u32 = 80;
@@ -77,19 +72,7 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
 }
 
 fn synth_fields(model: &ReadModel) -> CliResult<(Vec<FieldId>, Vec<String>)> {
-    let mut names = vec![REQUIRED_FIELD.to_string()];
-    for name in OPTIONAL_FIELDS {
-        if let Ok(desc) = model.field_catalog.get_by_name(name)
-            && model.fields.contains_key(&desc.id)
-        {
-            names.push(name.to_string());
-        }
-    }
-    for channel in &model.spec.extension_channels {
-        if !names.contains(&channel.field_name) {
-            names.push(channel.field_name.clone());
-        }
-    }
+    let names = deeptime_synth::v3::synthesis_field_names(model);
     let mut ids = Vec::with_capacity(names.len());
     for name in &names {
         let id = model.field_catalog.get_by_name(name)?.id;

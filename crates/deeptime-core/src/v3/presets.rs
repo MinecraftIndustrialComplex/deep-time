@@ -646,7 +646,7 @@ pub fn aether_fantasy(seed: u64, face_res: u32, duration_myr: f64) -> DeepTimeRe
 
 /// V3 field registrations (ids 100..): winds, satellite RGB, ocean mask, provinces, boundaries,
 /// plate identity and motion, the drainage graph, and per-cell structural history.
-pub const V3_FIELDS: [(u32, &str, FieldDType, &str, &str); 16] = [
+pub const V3_FIELDS: [(u32, &str, FieldDType, &str, &str); 17] = [
     (
         100,
         "climate.wind_east_m_s",
@@ -752,6 +752,13 @@ pub const V3_FIELDS: [(u32, &str, FieldDType, &str, &str); 16] = [
         FieldDType::F32,
         "1",
         "structure",
+    ),
+    (
+        116,
+        "climate.land_cover_class",
+        FieldDType::U16,
+        "code",
+        "climate",
     ),
 ];
 

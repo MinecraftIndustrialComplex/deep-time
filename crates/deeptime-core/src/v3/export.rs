@@ -74,6 +74,8 @@ pub const FIELD_DOWNSTREAM: FieldId = FieldId(112);
 pub const FIELD_FOLD_AMPLITUDE: FieldId = FieldId(113);
 pub const FIELD_FAULT_THROW: FieldId = FieldId(114);
 pub const FIELD_DEFORMATION_EVENTS: FieldId = FieldId(115);
+/// Categorical land-cover class matching `climate.satellite_rgb` (v1 18-class palette).
+pub const FIELD_LAND_COVER: FieldId = FieldId(116);
 
 /// Hydrology- and structure-born wonder anchors (core V3 namespace `0x0003_xxxx`).
 pub const KIND_CANYON: AnchoredKindId = AnchoredKindId(0x0003_0001);
@@ -464,6 +466,14 @@ pub fn build_read_model<E: Executor>(
         (
             FIELD_DEFORMATION_EVENTS,
             f32s(deformation.iter().map(|d| f64::from(d.events))),
+        ),
+        (
+            FIELD_LAND_COVER,
+            FieldBuffer::U16(if cl.land_cover_class.len() == n {
+                cl.land_cover_class.clone()
+            } else {
+                vec![0; n]
+            }),
         ),
     ];
     if let Some(ext) = &ctx.params.extension {

@@ -300,6 +300,7 @@ pub fn init_climate(ctx: &EngineContext) -> DeepTimeResult<ClimateCarried> {
         wind_east_m_s: vec![0.0; n],
         wind_north_m_s: vec![0.0; n],
         rgb: vec![0; n],
+        land_cover_class: vec![0; n],
         global_mean_t_k: t0,
         hadley_extent_rad: 0.0,
         ebm_rel_error: 0.0,
@@ -595,6 +596,11 @@ fn two_tier(
     c.land_albedo = comp.land_albedo.clone();
     c.surface_albedo = comp.surface_albedo.clone();
     c.rgb = comp.rgb.iter().map(|&px| pack_rgb(px)).collect();
+    c.land_cover_class = comp
+        .land_cover_class
+        .iter()
+        .map(|&v| u16::from(v))
+        .collect();
     c.mean_temp_k = (0..n)
         .map(|i| (0..12).map(|m| sweep.monthly_t_surf_k[m][i]).sum::<f64>() / 12.0)
         .collect();
