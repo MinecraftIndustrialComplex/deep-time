@@ -328,11 +328,12 @@ impl LandformConfig {
     }
 }
 
-/// Atmospheric oxygen and mineral-system configuration.
+/// Atmospheric oxygen and mineral-system configuration. Every mineral system whose physics
+/// yields mass forms its deposit (one per system and host); there is no per-epoch count cap
+/// (D-02 pure emergence, D-04 no caps). Ice-shell crusts run no silicate mineral systems.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MineralConfig {
     pub oxygen_pa: f64,
-    pub max_new_deposits_per_epoch: usize,
     /// Generative petroleum potential per square metre of kitchen (kg/m^2).
     pub organic_potential_kg_m2: f64,
     /// Areal extent of one source-rock kitchen (m^2).
@@ -643,8 +644,9 @@ pub fn aether_fantasy(seed: u64, face_res: u32, duration_myr: f64) -> DeepTimeRe
 // Field catalog shared by all presets: the 25 core fields plus the V3 export registrations.
 // ---------------------------------------------------------------------------------------------
 
-/// V3 field registrations (ids 100..): winds, satellite RGB, ocean mask, provinces, boundaries.
-pub const V3_FIELDS: [(u32, &str, FieldDType, &str, &str); 9] = [
+/// V3 field registrations (ids 100..): winds, satellite RGB, ocean mask, provinces, boundaries,
+/// plate identity and motion, the drainage graph, and per-cell structural history.
+pub const V3_FIELDS: [(u32, &str, FieldDType, &str, &str); 16] = [
     (
         100,
         "climate.wind_east_m_s",
@@ -702,12 +704,63 @@ pub const V3_FIELDS: [(u32, &str, FieldDType, &str, &str); 9] = [
         "hydrology",
     ),
     (108, "interior.ice_shell_m", FieldDType::F32, "m", "column"),
+    (
+        109,
+        "tectonics.plate_id",
+        FieldDType::U16,
+        "label",
+        "tectonics",
+    ),
+    (
+        110,
+        "tectonics.velocity_east_m_s",
+        FieldDType::F32,
+        "m/s",
+        "tectonics",
+    ),
+    (
+        111,
+        "tectonics.velocity_north_m_s",
+        FieldDType::F32,
+        "m/s",
+        "tectonics",
+    ),
+    (
+        112,
+        "hydrology.downstream_cell",
+        FieldDType::F64,
+        "cell_index",
+        "hydrology",
+    ),
+    (
+        113,
+        "structure.fold_amplitude_m",
+        FieldDType::F32,
+        "m",
+        "structure",
+    ),
+    (
+        114,
+        "structure.fault_throw_m",
+        FieldDType::F32,
+        "m",
+        "structure",
+    ),
+    (
+        115,
+        "structure.deformation_events",
+        FieldDType::F32,
+        "1",
+        "structure",
+    ),
 ];
 
 fn v3_field_catalog(extension: Option<&ExtensionConfig>) -> DeepTimeResult<FieldCatalog> {
     let mut fc = FieldCatalog::core_default();
     for (id, name, dtype, unit, owner) in V3_FIELDS {
-        let categorical = matches!(dtype, FieldDType::U16 | FieldDType::U32);
+        // Codes, labels, packed colours and cell indices compare exactly, never by difference.
+        let categorical =
+            matches!(dtype, FieldDType::U16 | FieldDType::U32) || unit == "cell_index";
         fc.register(FieldDesc {
             id: FieldId(id),
             name: name.to_string(),
@@ -1010,7 +1063,6 @@ fn build_earth(recipe: &RunRecipe, aether: bool) -> DeepTimeResult<PresetTuple> 
         landforms: earth_landforms(ImpactTarget::earth(), 2.0e-15, 0.01),
         minerals: MineralConfig {
             oxygen_pa: spec.initial_o2_pa,
-            max_new_deposits_per_epoch: 4,
             organic_potential_kg_m2: 40.0,
             kitchen_area_m2: 1.0e9,
         },
@@ -1121,7 +1173,6 @@ fn build_mars(recipe: &RunRecipe) -> DeepTimeResult<PresetTuple> {
         landforms: earth_landforms(ImpactTarget::mars(), 2.0e-14, 0.001),
         minerals: MineralConfig {
             oxygen_pa: spec.initial_o2_pa,
-            max_new_deposits_per_epoch: 3,
             organic_potential_kg_m2: 0.0,
             kitchen_area_m2: 1.0e9,
         },
@@ -1232,7 +1283,6 @@ fn build_venus(recipe: &RunRecipe) -> DeepTimeResult<PresetTuple> {
         landforms: earth_landforms(ImpactTarget::venus(), 2.0e-15, 1.0e-5),
         minerals: MineralConfig {
             oxygen_pa: 0.0,
-            max_new_deposits_per_epoch: 3,
             organic_potential_kg_m2: 0.0,
             kitchen_area_m2: 1.0e9,
         },
@@ -1451,7 +1501,6 @@ fn build_europa(recipe: &RunRecipe) -> DeepTimeResult<PresetTuple> {
         },
         minerals: MineralConfig {
             oxygen_pa: 0.0,
-            max_new_deposits_per_epoch: 0,
             organic_potential_kg_m2: 0.0,
             kitchen_area_m2: 1.0e9,
         },

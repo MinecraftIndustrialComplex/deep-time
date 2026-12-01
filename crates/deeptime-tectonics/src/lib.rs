@@ -11,10 +11,13 @@
 //! - `trench`: the Stern-Scholl trench sediment and subduction-erosion ledger.
 //! - `model`: the coupled `TectonicModel` provider.
 //! - `regime`: mobile / episodic / stagnant lid diagnosis from the same equations.
+//! - `plates`: plate identity of the sheet (rigid interiors between boundary zones, least-squares
+//!   Euler vectors, persistent labels), a diagnostic that never feeds back into the solve.
 
 pub mod benchmark;
 pub mod grad;
 pub mod model;
+pub mod plates;
 pub mod provider;
 pub mod regime;
 pub mod slab;
@@ -28,6 +31,7 @@ pub use benchmark::{
 };
 pub use grad::{GradientOperator, strain_invariant, strain_of, sym_eigen};
 pub use model::{TectonicModel, slab_forcing, slab_forcing_with_divergence};
+pub use plates::{PlateMotion, PlatePartition, PlateTracker, partition_plates};
 pub use provider::{
     BoundaryClass, BoundaryParams, BoundarySegment, BoundaryState, BoundaryTracker, EulerPlate,
     KinematicFixture, StrainFields, TectonicProvider, TectonicState, classify_boundaries,

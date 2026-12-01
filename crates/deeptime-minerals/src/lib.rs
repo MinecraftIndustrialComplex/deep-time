@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Temporal mineral systems and derived geography for immutable planet products.
+//! Temporal mineral systems and derived geography for immutable planet products: the
+//! data-driven deposit-type catalog (products, USGS grades, bodies), deposit formation,
+//! erosion, children and the per-type census.
 
+pub mod catalog;
+pub mod census;
 pub mod deposits;
 pub mod orientation;
 pub mod petroleum;

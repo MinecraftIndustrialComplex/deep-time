@@ -20,9 +20,9 @@ use deeptime_physics::structure::{
     Penrose, StructuralEvent, Surface,
 };
 use deeptime_physics::tectonics::{
-    BoundaryClass, ColumnFields, SheetColumns, SlabState, TrenchLedger, classify_boundaries,
-    damage_step, slab_forcing_with_divergence, solve_sheet_with_executor,
-    trench_inputs_from_boundaries,
+    BoundaryClass, ColumnFields, PlateTracker, SheetColumns, SlabState, TrenchLedger,
+    classify_boundaries, damage_step, partition_plates, slab_forcing_with_divergence,
+    solve_sheet_with_executor, trench_inputs_from_boundaries,
 };
 use deeptime_runtime::{
     AnchoredStore, CancelToken, CarrierStore, ColumnValues, Executor, Philox4x64, RegisteredColumn,
@@ -1408,7 +1408,10 @@ pub fn init_tectonics<E: Executor>(
         )?;
     }
     let mut tracker = SegmentTracker::new(ctx.params.seed());
-    let events = tracker.assign(&mut boundaries, &SimEra::DeepTime, 0, 0.0);
+    let events = tracker.assign(&mut boundaries, &ctx.mesh.pos, &SimEra::DeepTime, 0, 0.0);
+    let mut plate_tracker = PlateTracker::default();
+    let mut plates = partition_plates(&ctx.mesh, &sol.v, &sol.strain.eps_ii_s, &boundaries.class)?;
+    plate_tracker.assign(&ctx.mesh, &mut plates)?;
     let outputs = slab.outputs(&ctx.mesh, &ctx.params.sheet.slab)?;
     Ok((
         TectonicCarried {
@@ -1427,6 +1430,8 @@ pub fn init_tectonics<E: Executor>(
             last_arc_m3_s: 0.0,
             lithosphere_thickness_m: fields.lithosphere_thickness_m.clone(),
             slab,
+            plates,
+            plate_tracker,
         },
         events,
     ))
@@ -1513,7 +1518,10 @@ pub fn tectonics_stage<E: Executor>(
     .map_err(|e| e.with_context("tectonics.boundaries", epoch))?;
     let events = tect
         .tracker
-        .assign(&mut boundaries, &SimEra::DeepTime, epoch, t1);
+        .assign(&mut boundaries, &ctx.mesh.pos, &SimEra::DeepTime, epoch, t1);
+    let mut plates = partition_plates(&ctx.mesh, &sol.v, &sol.strain.eps_ii_s, &boundaries.class)
+        .map_err(|e| e.with_context("tectonics.plates", epoch))?;
+    tect.plate_tracker.assign(&ctx.mesh, &mut plates)?;
 
     let n = ctx.n();
     let weights: Vec<f64> = (0..n)
@@ -1553,6 +1561,8 @@ pub fn tectonics_stage<E: Executor>(
     tect.arc_volcanic_line = outputs.arc_volcanic_line;
     tect.last_arc_m3_s = trench_rep.arc_m3_s;
     tect.lithosphere_thickness_m = fields.lithosphere_thickness_m.clone();
+    log.metric("tectonics", "plates", plates.count() as f64, "1");
+    tect.plates = plates;
     log.metric(
         "tectonics",
         "rms_speed_cm_yr",

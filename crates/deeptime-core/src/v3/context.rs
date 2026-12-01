@@ -11,6 +11,7 @@ use deeptime_model::{
 use deeptime_physics::climate::satellite::ReflectanceTable;
 use deeptime_physics::hydrology::HydroGrid;
 use deeptime_physics::mantle::{PlumeEngine, ThermalModel};
+use deeptime_physics::minerals::catalog::DepositCatalog;
 use deeptime_physics::structure::Protolith;
 use deeptime_physics::tectonics::GradientOperator;
 use serde::Serialize;
@@ -133,6 +134,8 @@ pub struct EngineContext {
     pub mats: Mats,
     pub protoliths: BTreeMap<MaterialId, Protolith>,
     pub reflectance: ReflectanceTable,
+    /// Deposit types (products, USGS grades, bodies) of the mineral systems.
+    pub deposits: DepositCatalog,
     pub run_id: RunId,
 }
 
@@ -195,6 +198,13 @@ impl EngineContext {
         let mats = Mats::resolve(&materials, &params)?;
         let protoliths = protoliths(&materials);
         let reflectance = ReflectanceTable::earthlike()?;
+        let deposits = DepositCatalog::earthlike()?;
+        // Mineral systems run on silicate crust only; their bodies name catalog rocks there.
+        if params.crust.scheme == super::presets::CrustScheme::SilicatePenrose {
+            for key in deposits.rock_keys() {
+                materials.resolve(&key)?;
+            }
+        }
         let run_id = run_id(&params.recipe, &spec, &bodies, &materials, &fields)?;
         Ok(Self {
             recipe: params.recipe.clone(),
@@ -213,6 +223,7 @@ impl EngineContext {
             mats,
             protoliths,
             reflectance,
+            deposits,
             run_id,
         })
     }
