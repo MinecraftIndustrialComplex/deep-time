@@ -21,7 +21,8 @@ use deeptime_physics::structure::{
 };
 use deeptime_physics::tectonics::{
     BoundaryClass, ColumnFields, SheetColumns, SlabState, TrenchLedger, classify_boundaries,
-    damage_step, slab_forcing, solve_sheet_with_executor, trench_inputs_from_boundaries,
+    damage_step, slab_forcing_with_divergence, solve_sheet_with_executor,
+    trench_inputs_from_boundaries,
 };
 use deeptime_runtime::{
     AnchoredStore, CancelToken, CarrierStore, ColumnValues, Executor, Philox4x64, RegisteredColumn,
@@ -375,9 +376,22 @@ pub fn initial_crust(ctx: &EngineContext, mantle_dt_k: &[f64]) -> DeepTimeResult
     let sed_raw = |c: usize| 1.5 - interior(c) / 1.3;
     let mean_sed = area_mean_of(ctx, &cont_cells, sed_raw);
 
-    // Seafloor age fraction: young over mantle upwellings (the ridge network), old over the
-    // downwellings.
-    let age_frac = coldness;
+    // Seafloor age fraction: normalize mantle temperature anomaly across the oceanic cells
+    // themselves with a z-score tanh mapping so every seed forms both a young (a0) ridge belt
+    // over oceanic upwellings and old (a1) seafloor over oceanic downwellings, even if the
+    // hottest global plume happens to sit beneath a continent.
+    let ocean_dt_mean = area_mean_of(ctx, &ocean_cells, |c| mantle_dt_k[c]);
+    let ocean_dt_std = area_mean_of(ctx, &ocean_cells, |c| {
+        (mantle_dt_k[c] - ocean_dt_mean).powi(2)
+    })
+    .sqrt();
+    let age_frac = |c: usize| -> f64 {
+        if ocean_dt_std > 0.0 {
+            0.5 * (1.0 - ((mantle_dt_k[c] - ocean_dt_mean) / ocean_dt_std).tanh())
+        } else {
+            coldness(c)
+        }
+    };
     let mean_ocean_sed = area_mean_of(ctx, &ocean_cells, |c| 0.5 + age_frac(c));
     let inherited_damage = (0..n)
         .map(|c| {
@@ -859,7 +873,7 @@ pub fn init_tectonics<E: Executor>(
     )?;
     for _ in 0..TECTONIC_SPINUP_STEPS {
         cancel.check()?;
-        let forcing = slab_forcing(
+        let forcing = slab_forcing_with_divergence(
             &ctx.mesh,
             &ctx.grad,
             &boundaries,
@@ -867,6 +881,7 @@ pub fn init_tectonics<E: Executor>(
             &sol.compressive_stress_n_m,
             &sol.intact_yield_n_m,
             &slab,
+            Some(&sol.strain.div_v_s),
             p.sheet.slab.nucleation_contrast_scale_kg_m2,
         )?;
         damage_step(
@@ -948,7 +963,7 @@ pub fn tectonics_stage<E: Executor>(
     let sea = sheet_sea_level(ctx, sea_level_m, airy);
     let fields = ColumnFields::evaluate(&ctx.sheet_column, &cols, sea)
         .map_err(|e| e.with_context("tectonics.columns", epoch))?;
-    let forcing = slab_forcing(
+    let forcing = slab_forcing_with_divergence(
         &ctx.mesh,
         &ctx.grad,
         &tect.boundaries,
@@ -956,6 +971,7 @@ pub fn tectonics_stage<E: Executor>(
         &tect.compressive_stress_n_m,
         &tect.intact_yield_n_m,
         &tect.slab,
+        Some(&tect.div_v_s),
         p.sheet.slab.nucleation_contrast_scale_kg_m2,
     )
     .map_err(|e| e.with_context("tectonics.slab_forcing", epoch))?;

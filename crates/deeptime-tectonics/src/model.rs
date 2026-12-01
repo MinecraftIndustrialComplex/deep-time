@@ -45,12 +45,43 @@ pub fn slab_forcing(
     slab: &SlabState,
     contrast_scale_kg_m2: f64,
 ) -> DeepTimeResult<SlabForcing> {
+    slab_forcing_with_divergence(
+        mesh,
+        grad,
+        boundaries,
+        fields,
+        compressive_stress_n_m,
+        yield_strength_n_m,
+        slab,
+        None,
+        contrast_scale_kg_m2,
+    )
+}
+
+/// As [`slab_forcing`], optionally using the continuum velocity divergence `div_v_s` (s^-1) to
+/// feed an already-nucleated slab in converging lithosphere (`div_v_s[c] < 0`) continuously by
+/// the divergence theorem (`v_conv * l_c / A_c = -div_v_s[c]`), avoiding the artificial startup
+/// deadlock where a young trench below the discrete boundary classifier's median-ratio cutoff
+/// gets zero feed despite active convergence.
+#[allow(clippy::too_many_arguments)]
+pub fn slab_forcing_with_divergence(
+    mesh: &CubedSphere,
+    grad: &GradientOperator,
+    boundaries: &BoundaryState,
+    fields: &ColumnFields,
+    compressive_stress_n_m: &[f64],
+    yield_strength_n_m: &[f64],
+    slab: &SlabState,
+    div_v_s: Option<&[f64]>,
+    contrast_scale_kg_m2: f64,
+) -> DeepTimeResult<SlabForcing> {
     let n = mesh.cell_count();
     if boundaries.class.len() != n
         || fields.len() != n
         || compressive_stress_n_m.len() != n
         || yield_strength_n_m.len() != n
         || slab.s_kg_m2.len() != n
+        || div_v_s.is_some_and(|d| d.len() != n)
     {
         return Err(DeepTimeError::invalid_config(
             "slab_forcing: field lengths do not match the mesh",
@@ -68,6 +99,7 @@ pub fn slab_forcing(
         let pol = slab.polarity_dir[c];
         let mut entering = c;
         let mut feed_dir = [0.0; 3];
+        let mut continuous_conv: Option<(f64, f64)> = None;
         if norm3(pol) > 0.0 {
             let pl = mesh.tangent_from_3d(c, pol);
             let mut best = (0.0, c);
@@ -80,6 +112,15 @@ pub fn slab_forcing(
             entering = best.1;
             if convergent {
                 feed_dir = pol;
+            } else if let Some(div) = div_v_s
+                && div[c].is_finite()
+                && div[c] < 0.0
+            {
+                let h = mesh.cell_spacing_m(c);
+                let v_conv = -div[c] * h;
+                let l_c = mesh.area_m2[c] / h;
+                feed_dir = pol;
+                continuous_conv = Some((v_conv, l_c));
             }
         } else if convergent {
             let [sm, sp] = boundaries.side_cells[c];
@@ -100,6 +141,9 @@ pub fn slab_forcing(
         if convergent {
             f.convergence_m_s[c] = boundaries.convergence_m_s[c];
             f.trench_length_m[c] = boundaries.line_length_m[c];
+        } else if let Some((v_conv, l_c)) = continuous_conv {
+            f.convergence_m_s[c] = v_conv;
+            f.trench_length_m[c] = l_c;
         }
         f.feed_dir[c] = feed_dir;
         f.entering_thermal_deficit_kg_m2[c] = fields.thermal_deficit_kg_m2[entering];
@@ -273,7 +317,7 @@ impl TectonicProvider for TectonicModel {
             )));
         }
         let epoch = self.state.epoch + 1;
-        let forcing = slab_forcing(
+        let forcing = slab_forcing_with_divergence(
             &self.mesh,
             &self.grad,
             &self.state.boundaries,
@@ -281,6 +325,7 @@ impl TectonicProvider for TectonicModel {
             &self.solution.compressive_stress_n_m,
             &self.solution.intact_yield_n_m,
             &self.slab,
+            Some(&self.solution.strain.div_v_s),
             self.params.slab.nucleation_contrast_scale_kg_m2,
         )?;
         damage_step(

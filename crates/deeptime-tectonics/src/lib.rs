@@ -27,7 +27,7 @@ pub use benchmark::{
     run_nnr_morvel56_benchmark,
 };
 pub use grad::{GradientOperator, strain_invariant, strain_of, sym_eigen};
-pub use model::{TectonicModel, slab_forcing};
+pub use model::{TectonicModel, slab_forcing, slab_forcing_with_divergence};
 pub use provider::{
     BoundaryClass, BoundaryParams, BoundarySegment, BoundaryState, BoundaryTracker, EulerPlate,
     KinematicFixture, StrainFields, TectonicProvider, TectonicState, classify_boundaries,
