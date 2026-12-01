@@ -580,9 +580,7 @@ fn snowball_frozen_planet_keeps_moisture_iterates_non_negative() {
             p.t_air[m][c] = 215.0;
         }
     }
-    for a in &mut p.albedo {
-        *a = 0.65;
-    }
+    p.albedo.fill(0.65);
     let s = p.sweep();
     for m in 0..12 {
         let rep = &s.moisture[m];
