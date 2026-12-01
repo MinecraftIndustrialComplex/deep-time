@@ -88,6 +88,7 @@ dependencies = [
  "deeptime-kernel",
  "deeptime-live",
  "deeptime-model",
+ "deeptime-runtime",
  "deeptime-studio",
  "deeptime-synth",
  "serde_json",
@@ -155,6 +156,7 @@ dependencies = [
  "deeptime-kernel",
  "deeptime-live",
  "deeptime-model",
+ "deeptime-runtime",
  "deeptime-synth",
  "jni",
  "mic-native-abi",
@@ -327,17 +329,17 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mic-native-abi"
 version = "0.2.0"
-source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=fecb894ad12fa10ad22f2c099a2a6d7c59a654a9#fecb894ad12fa10ad22f2c099a2a6d7c59a654a9"
+source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=559e952d34bbd0611c24bf921f13c688fe379631#559e952d34bbd0611c24bf921f13c688fe379631"
 
 [[package]]
 name = "mic-native-bridge"
 version = "0.2.0"
-source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=fecb894ad12fa10ad22f2c099a2a6d7c59a654a9#fecb894ad12fa10ad22f2c099a2a6d7c59a654a9"
+source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=559e952d34bbd0611c24bf921f13c688fe379631#559e952d34bbd0611c24bf921f13c688fe379631"
 
 [[package]]
 name = "mic-native-rt"
 version = "0.2.0"
-source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=fecb894ad12fa10ad22f2c099a2a6d7c59a654a9#fecb894ad12fa10ad22f2c099a2a6d7c59a654a9"
+source = "git+ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git?rev=559e952d34bbd0611c24bf921f13c688fe379631#559e952d34bbd0611c24bf921f13c688fe379631"
 dependencies = [
  "arc-swap",
  "mic-native-abi",

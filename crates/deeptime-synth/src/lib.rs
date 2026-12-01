@@ -13,6 +13,8 @@
 //!   evaluated down to the core.
 //! - Live `PlanetDynamics` overlay queries (seasonal snowpack, arctic sea ice, fallout/ash plumes).
 
+pub mod v3;
+
 use deeptime_core::rng::fbm3;
 use deeptime_core::{KoppenClass, PlanetWorld, normalize3};
 use serde::{Deserialize, Serialize};

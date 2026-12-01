@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Standalone Deep Time V2 CLI (`run`, `validate`, `dynamics`, `export`).
+//! Standalone Deep Time CLI: the v2 commands (`run`, `validate`, `dynamics`, `export`, `watch`)
+//! and the v3 store-mediated commands under `v3` (see [`v3`]).
+
+mod v3;
+
+#[global_allocator]
+static ALLOC: v3::alloc::CountingAlloc = v3::alloc::CountingAlloc;
 
 use deeptime_core::{Impulse, PlanetSpec, RayonExecutor, SimSession, normalize3};
 use deeptime_format::ExportOptions;
@@ -42,6 +48,7 @@ fn main() {
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
 
     match cmd {
+        "v3" => std::process::exit(v3::run(&args[2..])),
         "run" => {
             let spec = build_spec(&args[2..]);
             let out = PathBuf::from(
@@ -233,7 +240,9 @@ fn main() {
             server.bind_and_serve(addr).expect("studio server failed");
         }
         _ => {
-            println!("Deep Time V2 CLI");
+            println!(
+                "Deep Time CLI (v3 store commands: deeptime v3 <fixture-run|inspect|pack-client|bisect|bench>)"
+            );
             println!(
                 "  deeptime watch    --port 8642 --preset earthlike --seed 42 --res 32 --myr 500"
             );

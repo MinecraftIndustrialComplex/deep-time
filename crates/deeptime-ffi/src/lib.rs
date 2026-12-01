@@ -2,6 +2,8 @@
 //! Stable C ABI (`include/deeptime.h`) exposing Deep Time V2 to non-Rust engines (C++, Godot,
 //! Unity, Unreal, Python, WASM).
 
+pub mod v3;
+
 use deeptime_core::{Impulse, PlanetSpec, PlanetWorld, RayonExecutor, SimSession, normalize3};
 use deeptime_synth::{HeightMapping, PlanetSynthesizer};
 use std::ffi::{CStr, c_char};

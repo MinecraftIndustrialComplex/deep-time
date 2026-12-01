@@ -369,15 +369,54 @@ impl ReadModel {
         self.material_catalog.digest(&self.field_catalog)
     }
 
-    /// Computes the canonical SHA-256 `PlanetId` content hash of this immutable read model.
+    /// Computes the canonical SHA-256 `PlanetId` content hash authenticating EVERY field of this
+    /// immutable read model (spec, body_params, catalogs, fields, strata, interior, anchored
+    /// records & payloads, events, and provinces).
     pub fn compute_planet_id(&self) -> PlanetId {
         let mut h = Sha256::new();
-        h.update_str("deeptime:read-model:v3");
+        h.update_str("deeptime:read-model:v3.1");
         h.update_hash(self.run_id.0);
         h.update_str(self.era.slug());
         h.update_u64(self.epoch);
         h.update_f64(self.sim_time_s);
         h.update_u32(self.face_res);
+        // Spec & evolving body params
+        h.update_str(&self.spec.preset_name);
+        h.update_f64(self.spec.radius_m);
+        h.update_f64(self.spec.gravity_m_s2);
+        h.update_f64(self.spec.core_radius_frac);
+        h.update_f64(self.spec.inner_core_radius_frac);
+        h.update_f64(self.spec.initial_mantle_temp_k);
+        h.update_f64(self.spec.radiogenic_heat_scale);
+        h.update_f64(self.spec.yield_stress_pa);
+        h.update_f64(self.spec.initial_felsic_fraction);
+        h.update_f64(self.spec.mantle_density_kg_m3);
+        h.update_f64(self.spec.felsic_density_kg_m3);
+        h.update_f64(self.spec.mafic_density_kg_m3);
+        h.update_f64(self.spec.ocean_water_mass_kg);
+        h.update_f64(self.spec.initial_co2_pa);
+        h.update_f64(self.spec.initial_o2_pa);
+        h.update_u64(self.spec.extension_channels.len() as u64);
+        for ext in &self.spec.extension_channels {
+            h.update_str(&ext.field_name);
+            h.update_f64(ext.wavelength_m);
+            h.update_f64(ext.amplitude);
+            h.update_f64(ext.density_offset_kg_m3);
+            h.update_f64(ext.heat_flux_w_m2);
+            h.update_f64(ext.erodibility_mult);
+            h.update_f64(ext.albedo_offset);
+        }
+        h.update_f64(self.body_params.sim_time_s);
+        h.update_f64(self.body_params.radius_m);
+        h.update_f64(self.body_params.gravity_m_s2);
+        h.update_f64(self.body_params.rotation_period_s);
+        h.update_f64(self.body_params.orbital_period_s);
+        h.update_f64(self.body_params.obliquity_rad);
+        h.update_f64(self.body_params.eccentricity);
+        h.update_f64(self.body_params.solar_constant_w_m2);
+        h.update_f64(self.body_params.lunar_tidal_heat_w);
+        h.update_f64(self.body_params.volatile_water_mass_kg);
+
         h.update_hash(self.catalog_digest().0);
         h.update_u64(self.fields.len() as u64);
         for (fid, plane) in &self.fields {
@@ -395,7 +434,27 @@ impl ReadModel {
                 h.update_f32(u.deposited_thickness_m);
                 h.update_f32(u.remaining_thickness_m);
                 h.update_f64(u.birth_time_s);
+                match u.attained_pt {
+                    Some((p, t)) => {
+                        h.update_u32(1);
+                        h.update_f32(p);
+                        h.update_f32(t);
+                    }
+                    None => h.update_u32(0),
+                }
+                h.update_f32(u.thermal_maturity);
             }
+        }
+        h.update_u64(self.interior.len() as u64);
+        for ip in &self.interior {
+            h.update_f32(ip.moho_depth_m);
+            h.update_f32(ip.lab_depth_m);
+            h.update_f32(ip.cmb_depth_m);
+            h.update_f32(ip.icb_depth_m);
+            h.update_f32(ip.surface_heat_flow_w_m2);
+            h.update_f32(ip.surface_gravity_m_s2);
+            h.update_f32(ip.surface_temp_k);
+            h.update_f32(ip.mantle_temp_k);
         }
         h.update_u64(self.anchored_headers.len() as u64);
         for a in &self.anchored_headers {
@@ -404,14 +463,81 @@ impl ReadModel {
             for c in a.pos_unit {
                 h.update_f64(c);
             }
+            for c in a.tangent_east {
+                h.update_f64(c);
+            }
             h.update_f64(a.birth_time_s);
-            h.update_f64(a.death_time_s.unwrap_or(-1.0));
+            match a.death_time_s {
+                Some(dt) => {
+                    h.update_u32(1);
+                    h.update_f64(dt);
+                }
+                None => h.update_u32(0),
+            }
+            h.update_f64(a.footprint_radius_m);
+            h.update_u64(a.host_carrier_id.0);
+            h.update_str(a.era.slug());
+        }
+        h.update_u64(self.anchored_payloads.len() as u64);
+        for (id, payload) in &self.anchored_payloads {
+            h.update_u64(id.0);
+            let bytes = serde_json::to_vec(payload).unwrap_or_default();
+            h.update_u64(bytes.len() as u64);
+            h.update(&bytes);
         }
         h.update_u64(self.events.len() as u64);
         for ev in &self.events {
             h.update_u64(ev.stable_id.0);
             h.update_str(&ev.kind);
+            h.update_str(ev.era.slug());
             h.update_u64(ev.epoch);
+            h.update_f64(ev.sim_time_s);
+            match ev.pos_unit {
+                Some(p) => {
+                    h.update_u32(1);
+                    for c in p {
+                        h.update_f64(c);
+                    }
+                }
+                None => h.update_u32(0),
+            }
+            h.update_u64(ev.causes.len() as u64);
+            for cause in &ev.causes {
+                h.update_u64(cause.0);
+            }
+            let bytes = serde_json::to_vec(&ev.payload).unwrap_or_default();
+            h.update_u64(bytes.len() as u64);
+            h.update(&bytes);
+        }
+        h.update_u64(self.provinces.nodes.len() as u64);
+        for node in &self.provinces.nodes {
+            h.update_u64(node.stable_id.0);
+            for c in node.centroid_unit {
+                h.update_f64(c);
+            }
+            h.update_f64(node.area_m2);
+            h.update_f32(node.mean_elevation_m);
+            h.update_f32(node.arable_fraction);
+            h.update_u32(u32::from(node.is_ocean));
+            h.update_u32(u32::from(node.has_natural_harbor));
+            h.update_u64(node.mineral_sites.len() as u64);
+            for site in &node.mineral_sites {
+                h.update_u64(site.0);
+            }
+        }
+        h.update_u64(self.provinces.edges.len() as u64);
+        for edge in &self.provinces.edges {
+            h.update_u64(edge.from.0);
+            h.update_u64(edge.to.0);
+            h.update_u32(match edge.kind {
+                CorridorKind::RiverNavigable => 1,
+                CorridorKind::MountainPass => 2,
+                CorridorKind::CoastalSeaLane => 3,
+                CorridorKind::OpenOceanLane => 4,
+                CorridorKind::LandBorder => 5,
+            });
+            h.update_f64(edge.length_m);
+            h.update_f32(edge.traversal_cost);
         }
         PlanetId(ContentHash(h.finalize().0))
     }

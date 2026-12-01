@@ -85,7 +85,7 @@ pub use events::{
 pub use history::{Chain, History, Restored, Rock, Stratigraphy};
 pub use profile::Profile;
 pub use taste::{Code, Sequence};
-pub use windowed::{Window, Windowed};
+pub use windowed::{DetachmentRamp, IntervalValidity, Window, Windowed};
 
 /// A point or vector: `[x, y, z]`, x east, y north, z up.
 pub type V3 = [f64; 3];

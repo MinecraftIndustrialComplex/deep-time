@@ -4,6 +4,7 @@
 
 pub mod render;
 pub mod server;
+pub mod v3;
 
 pub use server::StudioServer;
 

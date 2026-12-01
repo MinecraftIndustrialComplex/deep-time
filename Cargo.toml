@@ -44,13 +44,13 @@ deeptime-synth = { path = "crates/deeptime-synth" }
 deeptime-studio = { path = "crates/deeptime-studio" }
 
 # Tier 3 only (never imported by Tier 1 or Tier 2), pinned by commit for standalone & worktree builds
-mic-native-abi = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "fecb894ad12fa10ad22f2c099a2a6d7c59a654a9" }
-mic-native-rt = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "fecb894ad12fa10ad22f2c099a2a6d7c59a654a9" }
-mic-native-bridge = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "fecb894ad12fa10ad22f2c099a2a6d7c59a654a9" }
+mic-native-abi = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "559e952d34bbd0611c24bf921f13c688fe379631" }
+mic-native-rt = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "559e952d34bbd0611c24bf921f13c688fe379631" }
+mic-native-bridge = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "559e952d34bbd0611c24bf921f13c688fe379631" }
 
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 png = "0.17"
 jni = "=0.22.4"

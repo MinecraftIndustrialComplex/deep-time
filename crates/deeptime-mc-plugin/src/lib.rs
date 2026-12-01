@@ -5,6 +5,7 @@
 
 pub mod chunk_fill;
 pub mod services;
+pub mod v3;
 
 use chunk_fill::{DhLodColumn, RuntimePalette, fill_chunk_column_mnc1, fill_dh_lod_grid};
 use deeptime_core::{Executor, PlanetSpec, PlanetWorld, SimSession};
@@ -155,6 +156,7 @@ impl McWorldBridge {
 }
 
 fn plugin_init(host: &'static rt::Host) -> rt::Result<()> {
+    v3::services::publish()?;
     rt::services::publish(
         SERVICE_PLANET,
         rt::services::version(1, 0),

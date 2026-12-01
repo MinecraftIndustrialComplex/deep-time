@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 deeptime-model.workspace = true
+deeptime-runtime.workspace = true
 deeptime-kernel.workspace = true
 deeptime-live.workspace = true
 deeptime-core.workspace = true

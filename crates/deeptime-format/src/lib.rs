@@ -4,6 +4,7 @@
 
 pub mod export;
 pub mod layer;
+pub mod v3;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
