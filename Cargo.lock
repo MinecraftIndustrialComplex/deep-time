@@ -95,6 +95,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deeptime-climate"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deeptime-core"
 version = "2.0.0-alpha.1"
 dependencies = [
@@ -129,6 +140,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deeptime-hydrology"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deeptime-kernel"
 version = "2.0.0-alpha.1"
 dependencies = [
@@ -139,10 +161,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "deeptime-landforms"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deeptime-live"
 version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deeptime-mantle"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-runtime",
  "serde",
  "serde_json",
 ]
@@ -167,6 +211,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "deeptime-minerals"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-noddy",
+ "deeptime-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deeptime-model"
 version = "2.0.0-alpha.1"
 dependencies = [
@@ -183,11 +239,13 @@ version = "2.0.0-alpha.1"
 name = "deeptime-physics"
 version = "2.0.0-alpha.1"
 dependencies = [
- "deeptime-kernel",
- "deeptime-model",
- "deeptime-noddy",
- "serde",
- "serde_json",
+ "deeptime-climate",
+ "deeptime-hydrology",
+ "deeptime-landforms",
+ "deeptime-mantle",
+ "deeptime-minerals",
+ "deeptime-structure",
+ "deeptime-tectonics",
 ]
 
 [[package]]
@@ -196,6 +254,18 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "deeptime-model",
  "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deeptime-structure"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-noddy",
+ "deeptime-runtime",
  "serde",
  "serde_json",
 ]
@@ -223,6 +293,17 @@ dependencies = [
  "deeptime-live",
  "deeptime-model",
  "deeptime-noddy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deeptime-tectonics"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "deeptime-kernel",
+ "deeptime-model",
+ "deeptime-runtime",
  "serde",
  "serde_json",
 ]

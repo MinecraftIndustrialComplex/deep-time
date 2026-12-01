@@ -8,6 +8,13 @@ members = [
     "crates/deeptime-format",
     "crates/deeptime-runtime",
     "crates/deeptime-kernel",
+    "crates/deeptime-mantle",
+    "crates/deeptime-tectonics",
+    "crates/deeptime-hydrology",
+    "crates/deeptime-landforms",
+    "crates/deeptime-climate",
+    "crates/deeptime-structure",
+    "crates/deeptime-minerals",
     "crates/deeptime-physics",
     "crates/deeptime-core",
     "crates/deeptime-live",
@@ -37,6 +44,13 @@ deeptime-model = { path = "crates/deeptime-model" }
 deeptime-format = { path = "crates/deeptime-format" }
 deeptime-runtime = { path = "crates/deeptime-runtime" }
 deeptime-kernel = { path = "crates/deeptime-kernel" }
+deeptime-mantle = { path = "crates/deeptime-mantle" }
+deeptime-tectonics = { path = "crates/deeptime-tectonics" }
+deeptime-hydrology = { path = "crates/deeptime-hydrology" }
+deeptime-landforms = { path = "crates/deeptime-landforms" }
+deeptime-climate = { path = "crates/deeptime-climate" }
+deeptime-structure = { path = "crates/deeptime-structure" }
+deeptime-minerals = { path = "crates/deeptime-minerals" }
 deeptime-physics = { path = "crates/deeptime-physics" }
 deeptime-core = { path = "crates/deeptime-core" }
 deeptime-live = { path = "crates/deeptime-live" }

@@ -1,6 +1,6 @@
 [package]
 name = "deeptime-physics"
-description = "Feature-isolated Deep Time V2 physics stages (tectonics, mantle, hydrology, landforms, climate, structure, minerals) enforcing the stage DAG"
+description = "Facade re-exporting Deep Time V2 feature-isolated physics stage crates"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,10 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
-deeptime-model.workspace = true
-deeptime-kernel.workspace = true
-deeptime-noddy.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+deeptime-mantle.workspace = true
+deeptime-tectonics.workspace = true
+deeptime-hydrology.workspace = true
+deeptime-landforms.workspace = true
+deeptime-climate.workspace = true
+deeptime-structure.workspace = true
+deeptime-minerals.workspace = true
