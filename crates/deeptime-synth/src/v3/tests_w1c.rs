@@ -418,3 +418,43 @@ fn dense_chunk_sweep_stays_bit_exact_with_and_without_overlay() {
         "EmptyAir, SingleValue and Mixed all exercised"
     );
 }
+
+#[test]
+fn overlapping_volcanoes_combine_by_envelope_not_sum() {
+    let mut model = (*specimen()).clone();
+    // Duplicate the existing volcano record at the same centre so two 2,400 m cones overlap 100%.
+    let mut dup = model
+        .anchored_headers
+        .iter()
+        .find(|r| r.kind_id == deeptime_model::AnchoredKindId(0x0002_0001))
+        .expect("specimen contains a volcano")
+        .clone();
+    let payload = model
+        .anchored_payloads
+        .get(&dup.stable_id)
+        .expect("volcano payload")
+        .clone();
+    dup.stable_id = deeptime_model::StableId(dup.stable_id.0 ^ 0xBEEF);
+    model.anchored_payloads.insert(dup.stable_id, payload);
+    model.anchored_headers.push(dup);
+
+    let p = projection(2_097_152, VerticalBudget::orbis_radial_191());
+    let single = MaterialEvaluator::new(specimen(), p.clone()).unwrap();
+    let doubled = MaterialEvaluator::new(std::sync::Arc::new(model), p.clone()).unwrap();
+    let (bx, bz) = p.dir_to_block(super::math::unit3(PROCESS_VOLCANO_DIR));
+    let s_col = single.evaluate_base_column(bx, bz).unwrap();
+    let d_col = doubled.evaluate_base_column(bx, bz).unwrap();
+    assert!(
+        (d_col.elevation_m - s_col.elevation_m).abs() < 1e-6,
+        "overlapping identical volcanoes must merge by envelope, not stack: single={}, doubled={}",
+        s_col.elevation_m,
+        d_col.elevation_m
+    );
+    let (lo, hi) = doubled.query_surface_bounds(4, 0.0, 1.0, 0.0, 1.0).unwrap();
+    assert!(
+        (d_col.surface_y as f32) >= lo && (d_col.surface_y as f32) <= hi,
+        "surface {} outside envelope ({lo}, {hi})",
+        d_col.surface_y
+    );
+    parity(&doubled, bx.div_euclid(16), bz.div_euclid(16), None);
+}

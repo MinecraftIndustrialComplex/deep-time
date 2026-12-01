@@ -138,8 +138,16 @@ pub(super) struct LandformSpec {
 }
 
 /// Effect of all landforms on one column.
+///
+/// Positive constructional raises (volcanoes, domes, reefs, dunes) combine by envelope (`max`),
+/// and negative erosional cuts (craters, canyons, fjords) combine by deepest cut (`min`), with
+/// `offset_m = raise_m + cut_m`. That prevents overlapping hotspot volcanoes from stacking
+/// linearly into unphysical 30+ km towers and keeps the combined offset strictly inside the
+/// `[-max(cut_m), +max(raise_m)]` conservative surface envelope used by `MaterialEvaluator`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct LandformEffect {
+    pub raise_m: f64,
+    pub cut_m: f64,
     pub offset_m: f64,
     /// Fraction of the amplification relief removed (smooth cones, flat floors).
     pub suppress: f64,
@@ -644,7 +652,12 @@ impl LandformSpec {
                 suppress = smoothstep(0.75, 0.6, rho);
             }
         }
-        acc.offset_m += offset;
+        if offset > 0.0 {
+            acc.raise_m = acc.raise_m.max(offset);
+        } else if offset < 0.0 {
+            acc.cut_m = acc.cut_m.min(offset);
+        }
+        acc.offset_m = acc.raise_m + acc.cut_m;
         acc.suppress = acc.suppress.max(suppress);
         acc.cave_bias = acc.cave_bias.max(cave);
         if let Some(m) = self.cap
