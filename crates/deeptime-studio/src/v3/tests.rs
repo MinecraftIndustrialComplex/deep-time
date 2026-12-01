@@ -3978,8 +3978,17 @@ fn js_merged_v1_features_drive_the_new_endpoints_and_panels() {
 /// A real coupled run store (earthlike, N = 8, 2 deep-time epochs + 3 finisher steps) stopped
 /// after epoch 2, so it holds checkpoints 0, 1 and 2 and no completed-run report.
 fn coupled_store(dir: &std::path::Path) {
+    coupled_store_with(dir, None);
+}
+
+/// [`coupled_store`] of a planet with spec and body overrides carried by its recipe.
+fn coupled_store_with(
+    dir: &std::path::Path,
+    spec_overrides: Option<std::collections::BTreeMap<String, f64>>,
+) {
     use deeptime_core::v3::{CoupledEngine, PresetKind, RayonExecutor, RunRecipe, RunStore};
-    let recipe = RunRecipe::new(PresetKind::Earthlike, 42, 8, 10.0);
+    let mut recipe = RunRecipe::new(PresetKind::Earthlike, 42, 8, 10.0);
+    recipe.spec_overrides = spec_overrides;
     let mut engine = CoupledEngine::new(
         recipe,
         RayonExecutor::new(2).unwrap(),
@@ -4123,15 +4132,27 @@ fn editor_catalog_estimate_and_dt2_share_codes_round_trip() {
     );
     // The coupled-run calibration reproduces the measured 13-epoch N=16 peak.
     assert!(
-        (e.peak_rss_bytes as f64 - 108_670_976.0).abs() < 2.0,
+        (e.peak_rss_bytes as f64 - 94_949_376.0).abs() < 2.0,
         "{}",
         e.peak_rss_bytes
     );
     assert!(e.calibration.contains("BENCHMARKS.md"));
+    // N = 64 is a measured point (13 epochs: 797.78 MB, 68 s per deep-time epoch), not an
+    // extrapolation; N = 128 extends it with the grounded N = 32 to 64 slopes.
+    let n64: EstimateResponse =
+        serde_json::from_slice(&env.post("/api/v3/estimate", &est_body(64)).body).unwrap();
+    assert!(
+        (n64.peak_rss_bytes as f64 - 797_782_016.0).abs() < 2.0,
+        "{}",
+        n64.peak_rss_bytes
+    );
+    assert!((n64.sec_per_epoch - 68.0).abs() < 1e-9);
+    assert!(n64.calibration.contains("N=8, 16, 32, 64"));
     let big: EstimateResponse =
         serde_json::from_slice(&env.post("/api/v3/estimate", &est_body(128)).body).unwrap();
     assert_eq!(big.bench_rss_bytes, 190_500_000);
-    assert!(big.peak_rss_bytes > e.peak_rss_bytes);
+    assert!(big.peak_rss_bytes > n64.peak_rss_bytes);
+    assert!((big.sec_per_epoch / n64.sec_per_epoch - 68.0 / 10.5).abs() < 1e-9);
     let mut small = est_body(16);
     small["spec_overrides"] = json!({ "radius_m": 3_185_500.0 });
     let half: EstimateResponse =
@@ -4500,7 +4521,8 @@ fn jobs_resume_continue_and_fork_spawn_the_cli_contracts_and_report_live_progres
         env.refused("/api/v3/jobs/fork", &body, 400, needle);
     }
 
-    // A completed run continues only as a branch; spec/body overrides block resume and fork.
+    // A completed run continues only as a branch; a legacy store (spec/body overrides recorded
+    // in the sidecar, a checkpointed recipe without them) is refused for resume and fork.
     env.cancel_all();
     fs::create_dir_all(src.join("cli_reports")).unwrap();
     fs::write(src.join("cli_reports/final.json"), b"{}").unwrap();
@@ -4530,6 +4552,69 @@ fn jobs_resume_continue_and_fork_spawn_the_cli_contracts_and_report_live_progres
         400,
         "spec/body overrides",
     );
+
+    // A store whose recipe carries its spec and body overrides resumes, continues and forks: the
+    // jobs report the carried values and the CLI rebuilds the same planet from the recipe.
+    let tuned_src = env.runs_root.join("overridden");
+    coupled_store_with(
+        &tuned_src,
+        Some(std::collections::BTreeMap::from([
+            ("radius_m".to_string(), 6.5e6),
+            ("rotation_period_s".to_string(), 90_000.0),
+        ])),
+    );
+    fs::create_dir_all(tuned_src.join("cli_reports")).unwrap();
+    fs::write(
+        tuned_src.join("cli_reports/spec_overrides.json"),
+        serde_json::to_vec(
+            &json!({ "overrides": { "radius_m": 6.5e6, "rotation_period_s": 90000.0 }, "physical": true, "resumable": true }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let carried = |j: &JobDto| {
+        let o = j
+            .spec_overrides
+            .clone()
+            .expect("carried overrides reported");
+        (o.radius_m, o.rotation_period_s, o.gravity_m_s2)
+    };
+    let want_ov = (Some(6.5e6), Some(90_000.0), None);
+    let resumed = env.accepted(
+        "/api/v3/jobs/resume",
+        &json!({ "run_id": "overridden", "threads": 2 }),
+    );
+    assert_eq!(
+        (
+            resumed.kind.as_str(),
+            resumed.expected_epochs,
+            carried(&resumed)
+        ),
+        ("resume", 5, want_ov)
+    );
+    let cont = env.accepted(
+        "/api/v3/jobs/resume",
+        &json!({ "run_id": "overridden", "threads": 2, "extend_myr": 5.0, "new_run_id": "overridden-cont" }),
+    );
+    assert_eq!((cont.kind.as_str(), carried(&cont)), ("continue", want_ov));
+    let forked = env.accepted(
+        "/api/v3/jobs/fork",
+        &json!({ "source_run_id": "overridden", "run_id": "overridden-fork", "epoch": 1, "threads": 2, "seed": 9 }),
+    );
+    assert_eq!(
+        (forked.kind.as_str(), forked.seed, carried(&forked)),
+        ("fork", 9, want_ov)
+    );
+    assert_eq!(
+        env.args_of("overridden-fork")[..4],
+        strings(&[
+            "v3",
+            "fork",
+            "--from-store",
+            tuned_src.display().to_string().as_str()
+        ])[..]
+    );
+    env.cancel_all();
 
     // Launch with overrides: validated by building the exact tuple, passed as --spec-json.
     let mut launch = launch_body("tuned");

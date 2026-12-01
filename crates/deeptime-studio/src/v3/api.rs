@@ -481,7 +481,8 @@ api_struct! {
         pub source_run_id: Option<String>,
         /// The source checkpoint epoch of a `continue` or `fork` job.
         pub fork_epoch: Option<u64>,
-        /// Overrides of a `launch` job (`null` when none were given).
+        /// Overrides of a `launch` job; for `resume`, `continue` and `fork` jobs the spec and body
+        /// overrides the source recipe carries into the new run (`null` when none).
         pub spec_overrides: Option<SpecOverrides>,
         /// Live record the child writes to `<run>/progress.json` (`null` before its first
         /// write): `init`, `deep_time`, `recent_finisher`, `live_handoff`, `completed`,
