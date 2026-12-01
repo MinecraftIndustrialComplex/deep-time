@@ -14,6 +14,7 @@
 //! * `serve`: starts the loopback-first Studio v3 HTTP server over a `runs_root` directory (D-10).
 //! * `experiment`: deterministic multi-run experiment manifest schema, runner, and A/B diff report.
 //! * `select-seed`: external offline D-02 Natural Wonders seed-selection wrapper.
+//! * `audit`: cold gameplay audit of one snapshot (deposits, erosion, strata, water, biomes).
 //!
 //! Every subcommand prints one JSON document to stdout and exits 0. A failure prints
 //! `{"error": "..."}` (with optional `"details"`) to stderr and exits 2. Nothing is retried or
@@ -21,6 +22,7 @@
 
 pub mod alloc;
 mod args;
+mod audit;
 mod bench;
 mod bisect;
 mod coupled;
@@ -29,10 +31,14 @@ mod fixture;
 mod fork;
 mod inspect;
 mod pack;
+mod progress;
 mod run;
 mod scorecard;
 mod select_seed;
 mod serve;
+mod spec_json;
+#[cfg(test)]
+mod tests;
 
 use deeptime_format::v3::ContainerProfile;
 use deeptime_model::{DeepTimeError, PlanetId};
@@ -63,6 +69,22 @@ impl CliError {
             message: msg.into(),
             details: Some(details),
         }
+    }
+
+    /// Adds `key` to the details object (creating it).
+    pub fn with_extra(mut self, key: &str, value: Value) -> Self {
+        let mut details = match self.details.take() {
+            Some(Value::Object(m)) => m,
+            Some(other) => {
+                let mut m = serde_json::Map::new();
+                m.insert("details".to_string(), other);
+                m
+            }
+            None => serde_json::Map::new(),
+        };
+        details.insert(key.to_string(), value);
+        self.details = Some(Value::Object(details));
+        self
     }
 
     fn to_json(&self) -> Value {
@@ -109,9 +131,10 @@ Deep Time v3 subcommands:
   deeptime-cli v3 pack-client --store <dir> --out <dir>
   deeptime-cli v3 bisect      --ledger-a <path.json> --ledger-b <path.json>
   deeptime-cli v3 bench       [--face-res 16] [--json] [--compute cpu|gpu] [--gpu-adapter high-performance|low-power|software]
-  deeptime-cli v3 run         --preset <earthlike|marslike|venuslike|europa_ice|aether_fantasy> --store <dir> [--seed 42] [--face-res 16] [--duration-myr 50] [--dt-myr 5] [--finisher-steps 3] [--threads <n>] [--stop-after <epoch>]
+  deeptime-cli v3 run         --preset <earthlike|marslike|venuslike|europa_ice|aether_fantasy> --store <dir> [--seed 42] [--face-res 16] [--duration-myr 50] [--dt-myr 5] [--finisher-steps 3] [--threads <n>] [--stop-after <epoch>] [--spec-json <file|{json}>]
   deeptime-cli v3 run         --store <dir> --resume [--stop-after <epoch>] [--threads <n>]
-  deeptime-cli v3 fork        --from-store <dir> --epoch <u64> --out-store <dir> [--seed <u64>] [--co2-ppm <f64>] [--duration-myr <f64>] [--threads <n>]
+  deeptime-cli v3 fork        --from-store <dir> --epoch <u64> --out-store|--store <dir> [--seed <u64>] [--co2-ppm <f64>] [--duration-myr <f64>] [--solar-constant-scale <f64>] [--threads <n>]
+  deeptime-cli v3 audit       --store <dir> [--epoch <u64>] [--section deposits|erosion|strata|water|biomes[,...]] [--circ 65536] [--json]
   deeptime-cli v3 scorecard   --store <dir> [--epoch <u64>]
   deeptime-cli v3 serve       --runs-root <dir> [--bind 127.0.0.1] [--port 8643] [--max-cache-mb 512] [--log-dir <dir>] [--read-only] [--allow-non-loopback] [--once-check]
   deeptime-cli v3 experiment  --manifest <file.json> [--out-dir <dir>]
@@ -135,6 +158,7 @@ pub fn run(args: &[String]) -> i32 {
         "serve" => serve::run(rest),
         "experiment" => experiment::run(rest).map(Output::Json),
         "select-seed" => select_seed::run(rest).map(Output::Json),
+        "audit" => audit::run(rest),
         other => Err(CliError::new(format!(
             "unknown v3 subcommand '{other}'\n{USAGE}"
         ))),

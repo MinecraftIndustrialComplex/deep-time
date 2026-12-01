@@ -18,7 +18,7 @@ import {
 } from "./events.js";
 import { categoryRows, materialName, paletteFor, rockPalette } from "./legends.js";
 import { planetLook, resolvePlanet } from "./planets.js";
-import { formatElapsed, jobPhrase, NewRunDialog } from "./run_launcher.js";
+import { formatElapsed, jobPhrase, jobProgress, NewRunDialog, runActionsPanel } from "./run_launcher.js";
 import { SectionView } from "./section_view.js";
 import { hoverText, renderSitesLegend, siteCard, SitesOverlay } from "./sites.js";
 import { SlicerView } from "./slicer_view.js";
@@ -89,6 +89,7 @@ class Workbench {
     this.seq = 0;
     this.jobs = [];
     this.jobsEnabled = false;
+    this.runActions = null;
     this.pillJobId = null;
     this.followRunId = null;
     this.notifiedJobs = new Set();
@@ -274,6 +275,8 @@ class Workbench {
   wireControls() {
     $("banner-close").addEventListener("click", () => { $("banner").hidden = true; });
     $("new-run").addEventListener("click", () => this.newRun.open());
+    $("run-continue").addEventListener("click", () => this.openRunAction("run-continue"));
+    $("run-fork").addEventListener("click", () => this.openRunAction("run-fork"));
     $("job-cancel").addEventListener("click", () => this.cancelJobById(this.pillJobId, $("job-cancel")));
     $("live-cancel").addEventListener("click", () => this.cancelJobById(this.liveBarJobId ?? this.pillJobId, $("live-cancel")));
     $("live-view").addEventListener("click", () => {
@@ -457,6 +460,17 @@ class Workbench {
     if (!["globe", "net", "equirect"].includes(mode)) return;
     for (const b of document.querySelectorAll("#view-mode button")) b.classList.toggle("on", b.dataset.mode === mode);
     if (this.viewport) this.viewport.setMode(mode);
+  }
+
+  /** Opens the Run tab on its Continue or Fork form for the viewed run. */
+  openRunAction(id) {
+    this.tab("run");
+    const node = document.getElementById(id);
+    if (!node) return;
+    node.open = true;
+    node.scrollIntoView({ block: "nearest" });
+    const field = node.querySelector("input");
+    if (field) field.focus();
   }
 
   tab(name) {
@@ -892,6 +906,8 @@ class Workbench {
     btn.title = resp.enabled
       ? "launch a new simulation run in an isolated deeptime-cli child process"
       : "read-only server: start `deeptime-cli v3 serve` without --read-only to launch runs";
+    $("run-continue").disabled = !(resp.enabled && this.api.has("/api/v3/jobs/resume", "POST"));
+    $("run-fork").disabled = !(resp.enabled && this.api.has("/api/v3/jobs/fork", "POST"));
     this.applyJobs(resp.jobs);
   }
 
@@ -939,19 +955,20 @@ class Workbench {
         const elap = formatElapsed(liveJob.started_unix_s);
         const fill = $("live-fill");
         const viewBtn = $("live-view");
-        if (liveJob.committed_epochs === 0) {
+        const prog = jobProgress(liveJob);
+        const detail = prog.detail ? `; ${prog.detail}` : "";
+        if (liveJob.committed_epochs === 0 && !(prog.pct > 0)) {
           $("live-text").textContent =
-            `Initializing ${liveJob.run_id} (N=${liveJob.face_res}, ${elap} elapsed): computing epoch 1 of ${liveJob.expected_epochs}; view switches automatically once epoch 1 commits`;
+            `Initializing ${liveJob.run_id} (N=${liveJob.face_res}, ${elap} elapsed): computing epoch 1 of ${liveJob.expected_epochs}${detail}; view switches automatically once epoch 1 commits`;
           fill.classList.add("indet");
           fill.style.width = "";
           viewBtn.hidden = true;
         } else {
-          const pct = Math.min(100, Math.round((100 * liveJob.committed_epochs) / Math.max(1, liveJob.expected_epochs)));
           $("live-text").textContent =
-            `Live ${liveJob.run_id} (N=${liveJob.face_res}, ${elap} elapsed): epoch ${liveJob.committed_epochs} / ${liveJob.expected_epochs} (${pct}%)`;
+            `Live ${liveJob.run_id} (N=${liveJob.face_res}, ${elap} elapsed): epoch ${liveJob.committed_epochs} / ${liveJob.expected_epochs} (${prog.pct}%)${detail}`;
           fill.classList.remove("indet");
-          fill.style.width = `${pct}%`;
-          viewBtn.hidden = this.runId === liveJob.run_id;
+          fill.style.width = `${prog.pct}%`;
+          viewBtn.hidden = this.runId === liveJob.run_id || liveJob.committed_epochs === 0;
         }
       }
     }
@@ -1348,11 +1365,16 @@ class Workbench {
           ["run identity", s.run_identity],
           ["catalog digest", s.catalog_digest],
           ...(job ? [
-            ["job", `${job.status}  pid ${job.pid}`],
+            ["job", `${job.kind} ${job.status}  pid ${job.pid}`],
             ["preset", `${job.preset}  seed ${job.seed}`],
             ["plan", `${job.duration_myr} Myr at ${job.dt_myr} Myr + ${job.finisher_steps} finisher steps  ${job.threads} threads`],
+            ...(job.source_run_id ? [["branched from", `${job.source_run_id} at epoch ${job.fork_epoch}`]] : []),
+            ...(job.stage ? [["progress", `${jobProgress(job).pct}%  ${jobProgress(job).detail}`]] : []),
+            ...(job.spec_overrides ? [["overrides", Object.entries(job.spec_overrides)
+              .filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}`).join("  ")]] : []),
           ] : []),
         ])),
+      this.jobsEnabled ? this.runActionsFor(s.run_id, s.epoch, job) : null,
       el("div", { class: "panel-section" },
         el("h4", {}, "Anchored records at this epoch"),
         s.anchored_counts.length ? el("table", { class: "grid" },
@@ -1372,6 +1394,23 @@ class Workbench {
       el("div", { class: "panel-section" },
         el("h4", {}, "Materials"),
         el("div", { class: "dim mono" }, s.materials.map((m) => materialName(m.key)).join(", "))));
+  }
+
+  /**
+   * The Continue / Fork panel of a run, kept across Run tab re-renders of the same run so a
+   * live epoch commit never wipes what the user is typing.
+   */
+  runActionsFor(runId, epoch, job) {
+    if (!this.runActions || this.runActions.runId !== runId) {
+      this.runActions = {
+        runId,
+        node: runActionsPanel(this.api, { runId, epoch, durationMyr: job ? job.duration_myr : null }, {
+          onLaunched: (j) => this.launched(j),
+          onError: (e) => this.error(e, "run action"),
+        }),
+      };
+    }
+    return this.runActions.node;
   }
 
   markFailures(cells) {

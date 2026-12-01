@@ -1,18 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Interactive run launching for Studio (Decision D-10, Round 2 P1-10 item 1).
+//! Interactive run launching for Studio (Decision D-10, Round 2 P1-10 item 1; gaps 2.13 to
+//! 2.15).
 //!
-//! [`JobService`] validates a [`LaunchJobRequest`] strictly, turns it into the exact
-//! `deeptime-cli v3 run` argument list and hands it to [`ChildRunLauncher`], which runs the
-//! simulation in an isolated child process writing into `<runs_root>/<run_id>`. Studio itself
-//! never simulates: progress is observed only by reading the run store, so a job's
-//! `committed_epochs` is the latest epoch the child has published.
+//! [`JobService`] validates a request strictly, turns it into the exact `deeptime-cli` argument
+//! list and hands it to [`ChildRunLauncher`], which runs the simulation in an isolated child
+//! process writing into `<runs_root>/<run_id>`. Studio itself never simulates: progress is
+//! observed only by reading the run store. A job's `committed_epochs` is the latest epoch the
+//! child has published, and its `stage`, `permille`, `eta_s` and `peak_rss_bytes` come from the
+//! `progress.json` record the child rewrites atomically (see [`crate::v3::spec::ProgressRecord`]).
+//!
+//! Four kinds of job:
+//! * `launch` (`POST /api/v3/jobs`): `v3 run --preset ...` into a fresh store, optionally with
+//!   `--spec-json` overrides.
+//! * `resume` (`POST /api/v3/jobs/resume` without an extension): `v3 run --resume` continues a
+//!   stopped, cancelled or failed run in place.
+//! * `continue` (`POST /api/v3/jobs/resume` with `extend_myr` or `target_duration_myr`):
+//!   `v3 fork` from the source's last deep-time checkpoint with the longer duration into a new
+//!   store (a stored recipe never changes in place).
+//! * `fork` (`POST /api/v3/jobs/fork`): `v3 fork` from any checkpoint with explicit overrides.
 
-use super::api::{ApiError, ApiResult, ApiType, JobDto, JobsResponse, LaunchJobRequest};
+use super::api::{
+    ApiError, ApiResult, ForkJobRequest, JobDto, JobsResponse, LaunchJobRequest, ResumeJobRequest,
+    SpecOverrides, parse_body,
+};
 use super::launcher::{ChildJobId, ChildJobInfo, ChildRunLauncher, ChildRunStatus};
+use super::spec;
 use super::store::{StudioStoreService, validate_run_id};
-use deeptime_model::DeepTimeError;
-use serde_json::Value;
+use deeptime_core::v3::{PresetKind, RunRecipe, RunStore};
+use deeptime_model::{DeepTimeError, SimEra};
+use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -32,20 +50,62 @@ pub const MAX_FINISHER_STEPS: u32 = 200;
 pub const MAX_THREADS: u32 = 16;
 /// Bytes of child log shown for a failed job.
 const ERROR_TAIL_BYTES: u64 = super::launcher::DEFAULT_LOG_TAIL_BYTES;
-/// Tolerance on `duration_myr / dt_myr` being an integer (same as `RunRecipe::validate`).
-const EPOCH_RATIO_TOLERANCE: f64 = 1e-9;
+/// Marker of a completed coupled run (`deeptime-cli` writes it after the live handoff).
+const FINAL_REPORT: &str = "cli_reports/final.json";
 
-/// A validated launch: the request, its epoch count and the child argument list.
+/// A validated job: what the DTO reports and the child argument list.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ValidatedLaunch {
-    pub request: LaunchJobRequest,
+pub struct JobPlan {
+    /// `launch`, `resume`, `continue` or `fork`.
+    pub kind: &'static str,
+    /// Store the child writes (the launcher appends `--store <runs_root>/<run_id>`).
+    pub run_id: String,
+    pub preset: String,
+    pub seed: u64,
+    pub face_res: u32,
+    pub duration_myr: f64,
+    pub dt_myr: f64,
+    pub finisher_steps: u32,
+    pub threads: u32,
     pub expected_epochs: u64,
     /// Arguments before the launcher's `--store <dir>`.
     pub args: Vec<String>,
+    pub source_run_id: Option<String>,
+    pub fork_epoch: Option<u64>,
+    pub spec_overrides: Option<SpecOverrides>,
+    /// Whether the target store must not exist yet (everything but an in-place resume).
+    pub fresh_store: bool,
+}
+
+fn check_threads(threads: u32) -> ApiResult<()> {
+    if !(1..=MAX_THREADS).contains(&threads) {
+        return Err(ApiError::bad_request(format!(
+            "threads {threads} must lie in 1..={MAX_THREADS}"
+        )));
+    }
+    Ok(())
+}
+
+fn s(x: impl ToString) -> String {
+    x.to_string()
+}
+
+/// Effective finisher steps of a recipe (0 when the era is dropped).
+fn finisher_of(r: &RunRecipe) -> u32 {
+    if r.eras.contains(&SimEra::RecentFinisher) {
+        r.finisher_steps
+    } else {
+        0
+    }
+}
+
+/// Final epoch of a recipe (deep-time epochs, then finisher steps).
+fn final_epoch(r: &RunRecipe) -> u64 {
+    r.deep_time_epochs() + u64::from(finisher_of(r))
 }
 
 /// Validates every field of `req` (but not the target store, which needs the file system).
-pub fn validate_launch(req: &LaunchJobRequest) -> ApiResult<ValidatedLaunch> {
+pub fn validate_launch(req: &LaunchJobRequest) -> ApiResult<JobPlan> {
     validate_run_id(&req.run_id)?;
     if !PRESETS.contains(&req.preset.as_str()) {
         return Err(ApiError::bad_request(format!(
@@ -60,95 +120,354 @@ pub fn validate_launch(req: &LaunchJobRequest) -> ApiResult<ValidatedLaunch> {
             req.face_res
         )));
     }
-    if !(req.duration_myr.is_finite() && req.duration_myr > 0.0) {
-        return Err(ApiError::bad_request("duration_myr must be finite and > 0"));
-    }
-    if !(req.dt_myr.is_finite() && req.dt_myr > 0.0) {
-        return Err(ApiError::bad_request("dt_myr must be finite and > 0"));
-    }
-    let ratio = req.duration_myr / req.dt_myr;
-    if !ratio.is_finite()
-        || ratio.round() < 1.0
-        || (ratio - ratio.round()).abs() > EPOCH_RATIO_TOLERANCE
-        || ratio.round() >= u64::MAX as f64
-    {
-        return Err(ApiError::bad_request(format!(
-            "duration_myr / dt_myr = {} / {} must be a positive integer number of epochs",
-            req.duration_myr, req.dt_myr
-        )));
-    }
+    let deep_epochs = spec::deep_epochs(req.duration_myr, req.dt_myr)?;
     if req.finisher_steps > MAX_FINISHER_STEPS {
         return Err(ApiError::bad_request(format!(
             "finisher_steps {} exceeds {MAX_FINISHER_STEPS}",
             req.finisher_steps
         )));
     }
-    if !(1..=MAX_THREADS).contains(&req.threads) {
-        return Err(ApiError::bad_request(format!(
-            "threads {} must lie in 1..={MAX_THREADS}",
-            req.threads
-        )));
-    }
-    let deep_epochs = ratio.round() as u64;
-    let expected_epochs = deep_epochs.saturating_add(u64::from(req.finisher_steps));
-    let args = [
-        "v3".to_string(),
-        "run".to_string(),
-        "--preset".to_string(),
+    check_threads(req.threads)?;
+    let mut args = vec![
+        s("v3"),
+        s("run"),
+        s("--preset"),
         req.preset.clone(),
-        "--seed".to_string(),
+        s("--seed"),
         req.seed.to_string(),
-        "--face-res".to_string(),
+        s("--face-res"),
         req.face_res.to_string(),
-        "--duration-myr".to_string(),
+        s("--duration-myr"),
         req.duration_myr.to_string(),
-        "--dt-myr".to_string(),
+        s("--dt-myr"),
         req.dt_myr.to_string(),
-        "--finisher-steps".to_string(),
+        s("--finisher-steps"),
         req.finisher_steps.to_string(),
-        "--threads".to_string(),
+        s("--threads"),
         req.threads.to_string(),
-    ]
-    .to_vec();
-    Ok(ValidatedLaunch {
-        request: req.clone(),
-        expected_epochs,
+    ];
+    // Overrides are validated by building the exact recipe and tuple the child will build, so a
+    // bad value is a 400 here instead of a failed job.
+    let overrides = match &req.spec_overrides {
+        Some(o) if !spec::entries(o)?.is_empty() => {
+            let preset = PresetKind::from_name(&req.preset)?;
+            let mut recipe = RunRecipe::new(preset, req.seed, req.face_res, req.duration_myr);
+            recipe.dt_myr = req.dt_myr;
+            recipe.finisher_steps = req.finisher_steps;
+            if req.finisher_steps == 0 {
+                recipe.eras.retain(|e| *e != SimEra::RecentFinisher);
+            }
+            spec::build_run(recipe, o)?;
+            args.push(s("--spec-json"));
+            args.push(serde_json::to_string(o).map_err(DeepTimeError::from)?);
+            Some(o.clone())
+        }
+        _ => None,
+    };
+    Ok(JobPlan {
+        kind: "launch",
+        run_id: req.run_id.clone(),
+        preset: req.preset.clone(),
+        seed: req.seed,
+        face_res: req.face_res,
+        duration_myr: req.duration_myr,
+        dt_myr: req.dt_myr,
+        finisher_steps: req.finisher_steps,
+        threads: req.threads,
+        expected_epochs: deep_epochs.saturating_add(u64::from(req.finisher_steps)),
         args,
+        source_run_id: None,
+        fork_epoch: None,
+        spec_overrides: overrides,
+        fresh_store: true,
     })
 }
 
-/// Parses a `POST /api/v3/jobs` body: a JSON object with exactly the [`LaunchJobRequest`]
-/// fields (a typo must never fall back to a default).
+/// Parses a `POST /api/v3/jobs` body: a JSON object with the [`LaunchJobRequest`] fields
+/// (every non-`Option` field required, unknown fields refused).
 pub fn parse_launch_body(body: &[u8]) -> ApiResult<LaunchJobRequest> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|e| ApiError::bad_request(format!("request body is not valid JSON: {e}")))?;
-    let obj = v
-        .as_object()
-        .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
-    let allowed: Vec<&str> = LaunchJobRequest::FIELDS.iter().map(|(k, _)| *k).collect();
-    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(ApiError::bad_request(format!(
-            "unknown field '{k}' (allowed: {})",
-            allowed.join(", ")
-        )));
-    }
-    if let Some(k) = allowed.iter().find(|k| !obj.contains_key(**k)) {
-        return Err(ApiError::bad_request(format!(
-            "missing required field '{k}'"
-        )));
-    }
-    serde_json::from_value(v).map_err(|e| ApiError::bad_request(format!("invalid field: {e}")))
+    parse_body::<LaunchJobRequest>(body)
 }
 
-/// One job's launch request and the highest epoch Studio has seen it publish.
+/// The fields of a checkpoint envelope the job planner needs (serde skips the state body).
+#[derive(Deserialize)]
+struct EnvelopePeek {
+    recipe: RunRecipe,
+    state: StatePeek,
+}
+
+#[derive(Deserialize)]
+struct StatePeek {
+    epoch: u64,
+    deep_epoch: u64,
+}
+
+/// An existing coupled run store under `runs_root`.
+struct SourceRun {
+    dir: PathBuf,
+    store: RunStore,
+    checkpoints: Vec<u64>,
+    complete: bool,
+}
+
+impl SourceRun {
+    fn open(runs_root: &Path, run_id: &str) -> ApiResult<Self> {
+        validate_run_id(run_id)?;
+        let dir = runs_root.join(run_id);
+        if !dir.join("checkpoints").is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "run '{run_id}' is not a coupled run store with checkpoints (only runs written \
+                 by deeptime-cli v3 run or v3 fork can be resumed or forked)"
+            )));
+        }
+        let keys = spec::stored_physical_overrides(&dir)?;
+        if !keys.is_empty() {
+            return Err(spec::physical_resume_error(&dir, &keys, "resume or fork").into());
+        }
+        let store = RunStore::create(&dir)?;
+        let checkpoints = store.checkpoint_epochs()?;
+        if checkpoints.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "run '{run_id}' has no checkpoint yet"
+            )));
+        }
+        let complete = dir
+            .join(FINAL_REPORT)
+            .try_exists()
+            .map_err(|e| ApiError::from(DeepTimeError::from(e)))?;
+        Ok(Self {
+            dir,
+            store,
+            checkpoints,
+            complete,
+        })
+    }
+
+    fn peek(&self, epoch: u64) -> ApiResult<EnvelopePeek> {
+        let raw = self
+            .store
+            .container()
+            .load_checkpoint(self.store.checkpoint_hash(epoch)?)?;
+        let env: EnvelopePeek = serde_json::from_slice(&raw).map_err(DeepTimeError::from)?;
+        if env.state.epoch != epoch {
+            return Err(DeepTimeError::corrupt_archive(format!(
+                "checkpoint {epoch} holds epoch {}",
+                env.state.epoch
+            ))
+            .into());
+        }
+        Ok(env)
+    }
+
+    fn latest(&self) -> u64 {
+        *self.checkpoints.last().unwrap_or(&0)
+    }
+
+    fn path_arg(&self) -> String {
+        self.dir.display().to_string()
+    }
+}
+
+fn plan_from_recipe(
+    kind: &'static str,
+    run_id: &str,
+    r: &RunRecipe,
+    threads: u32,
+    args: Vec<String>,
+) -> JobPlan {
+    JobPlan {
+        kind,
+        run_id: run_id.to_string(),
+        preset: r.preset.name().to_string(),
+        seed: r.seed,
+        face_res: r.face_res,
+        duration_myr: r.duration_myr,
+        dt_myr: r.dt_myr,
+        finisher_steps: finisher_of(r),
+        threads,
+        expected_epochs: final_epoch(r),
+        args,
+        source_run_id: None,
+        fork_epoch: None,
+        spec_overrides: None,
+        fresh_store: true,
+    }
+}
+
+/// Plans a `POST /api/v3/jobs/resume` (in-place resume or a longer `continue` branch).
+fn plan_resume(runs_root: &Path, req: &ResumeJobRequest) -> ApiResult<JobPlan> {
+    check_threads(req.threads)?;
+    let src = SourceRun::open(runs_root, &req.run_id)?;
+    let latest = src.peek(src.latest())?;
+    let recipe = latest.recipe;
+    let threads = req.threads.to_string();
+    let target = match (req.extend_myr, req.target_duration_myr) {
+        (None, None) => None,
+        (Some(e), None) => {
+            if !(e.is_finite() && e > 0.0) {
+                return Err(ApiError::bad_request("extend_myr must be finite and > 0"));
+            }
+            Some(recipe.duration_myr + e)
+        }
+        (None, Some(t)) => Some(t),
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "give extend_myr or target_duration_myr, not both",
+            ));
+        }
+    };
+    let Some(target) = target else {
+        if let Some(n) = &req.new_run_id {
+            return Err(ApiError::bad_request(format!(
+                "new_run_id '{n}' is only used with extend_myr or target_duration_myr (an \
+                 in-place resume writes into '{}')",
+                req.run_id
+            )));
+        }
+        if src.complete {
+            return Err(ApiError::bad_request(format!(
+                "run '{}' already completed; pass extend_myr or target_duration_myr with \
+                 new_run_id to continue it as a longer lineage branch",
+                req.run_id
+            )));
+        }
+        let args = vec![s("v3"), s("run"), s("--resume"), s("--threads"), threads];
+        return Ok(JobPlan {
+            fresh_store: false,
+            ..plan_from_recipe("resume", &req.run_id, &recipe, req.threads, args)
+        });
+    };
+    if !(target.is_finite() && target > recipe.duration_myr) {
+        return Err(ApiError::bad_request(format!(
+            "target duration {target} Myr must exceed the run's {} Myr",
+            recipe.duration_myr
+        )));
+    }
+    spec::deep_epochs(target, recipe.dt_myr)?;
+    let new_run_id = req.new_run_id.as_deref().ok_or_else(|| {
+        ApiError::bad_request(
+            "continuing with a longer duration writes a new lineage branch: give new_run_id",
+        )
+    })?;
+    validate_run_id(new_run_id)?;
+    if new_run_id == req.run_id {
+        return Err(ApiError::bad_request("new_run_id must differ from run_id"));
+    }
+    // The last checkpoint before the recent finisher: deep time continues from there and the
+    // finisher runs once, at the new present.
+    let deep_end = recipe.deep_time_epochs();
+    let epoch = *src
+        .checkpoints
+        .iter()
+        .rev()
+        .find(|e| **e <= deep_end)
+        .ok_or_else(|| ApiError::bad_request("no checkpoint at or before the deep-time end"))?;
+    let mut longer = recipe.clone();
+    longer.duration_myr = target;
+    let args = vec![
+        s("v3"),
+        s("fork"),
+        s("--from-store"),
+        src.path_arg(),
+        s("--epoch"),
+        epoch.to_string(),
+        s("--duration-myr"),
+        target.to_string(),
+        s("--threads"),
+        threads,
+    ];
+    Ok(JobPlan {
+        source_run_id: Some(req.run_id.clone()),
+        fork_epoch: Some(epoch),
+        ..plan_from_recipe("continue", new_run_id, &longer, req.threads, args)
+    })
+}
+
+/// Plans a `POST /api/v3/jobs/fork`.
+fn plan_fork(runs_root: &Path, req: &ForkJobRequest) -> ApiResult<JobPlan> {
+    check_threads(req.threads)?;
+    validate_run_id(&req.run_id)?;
+    if req.run_id == req.source_run_id {
+        return Err(ApiError::bad_request(
+            "run_id must differ from source_run_id",
+        ));
+    }
+    let src = SourceRun::open(runs_root, &req.source_run_id)?;
+    if !src.checkpoints.contains(&req.epoch) {
+        return Err(ApiError::bad_request(format!(
+            "run '{}' has no checkpoint at epoch {} ({} checkpoints, epochs {}..={})",
+            req.source_run_id,
+            req.epoch,
+            src.checkpoints.len(),
+            src.checkpoints[0],
+            src.latest()
+        )));
+    }
+    let env = src.peek(req.epoch)?;
+    let mut recipe = env.recipe;
+    let mut args = vec![
+        s("v3"),
+        s("fork"),
+        s("--from-store"),
+        src.path_arg(),
+        s("--epoch"),
+        req.epoch.to_string(),
+    ];
+    if let Some(seed) = req.seed {
+        recipe.seed = seed;
+        args.extend([s("--seed"), seed.to_string()]);
+    }
+    if let Some(d) = req.duration_myr {
+        spec::deep_epochs(d, recipe.dt_myr)?;
+        recipe.duration_myr = d;
+        args.extend([s("--duration-myr"), d.to_string()]);
+    }
+    if recipe.deep_time_epochs() < env.state.deep_epoch {
+        return Err(ApiError::bad_request(format!(
+            "fork duration {} Myr ends before the checkpoint's deep-time epoch {}",
+            recipe.duration_myr, env.state.deep_epoch
+        )));
+    }
+    if let Some(k) = req.solar_constant_scale {
+        if !(k.is_finite() && k > 0.0) {
+            return Err(ApiError::bad_request(
+                "solar_constant_scale must be finite and > 0",
+            ));
+        }
+        recipe.solar_constant_scale = k;
+        args.extend([s("--solar-constant-scale"), k.to_string()]);
+    }
+    recipe.co2_override_ppm = req.co2_ppm;
+    if let Some(c) = req.co2_ppm {
+        if !(c.is_finite() && c > 0.0) {
+            return Err(ApiError::bad_request("co2_ppm must be finite and > 0"));
+        }
+        args.extend([s("--co2-ppm"), c.to_string()]);
+    }
+    let tuple = recipe.build()?;
+    if req.co2_ppm.is_some() && tuple.4.carbon.is_none() {
+        return Err(ApiError::bad_request(format!(
+            "co2_ppm needs a preset with an active carbon cycle; {} has none",
+            recipe.preset.name()
+        )));
+    }
+    args.extend([s("--threads"), req.threads.to_string()]);
+    Ok(JobPlan {
+        source_run_id: Some(req.source_run_id.clone()),
+        fork_epoch: Some(req.epoch),
+        ..plan_from_recipe("fork", &req.run_id, &recipe, req.threads, args)
+    })
+}
+
+/// One job's plan and the highest epoch Studio has seen it publish.
 struct JobEntry {
-    launch: ValidatedLaunch,
+    plan: JobPlan,
     /// Watermark so a manifest read that races the child's atomic publish never makes the
     /// reported progress step backwards.
     committed: AtomicU64,
 }
 
-/// Job table of an interactive Studio session: the launcher plus each job's launch request.
+/// Job table of an interactive Studio session: the launcher plus each job's plan.
 pub struct JobService {
     launcher: Arc<ChildRunLauncher>,
     launches: Mutex<BTreeMap<ChildJobId, Arc<JobEntry>>>,
@@ -173,7 +492,7 @@ impl JobService {
     }
 
     fn dto(&self, svc: &StudioStoreService, info: &ChildJobInfo, entry: &JobEntry) -> JobDto {
-        let l = &entry.launch;
+        let l = &entry.plan;
         let (status, exit_code, signal) = match info.status {
             ChildRunStatus::Running { .. } => ("running", None, None),
             ChildRunStatus::Exited { code: 0 } => ("completed", Some(0), None),
@@ -190,7 +509,13 @@ impl JobService {
         // be mid-publish; either way nothing is committed that Studio can read.
         let seen = svc.describe_run(&info.run_id).map_or(0, |r| r.latest_epoch);
         let committed_epochs = entry.committed.fetch_max(seen, Ordering::AcqRel).max(seen);
-        let r = &l.request;
+        // A record from another process (an earlier child of the same store) is not this job's.
+        let (progress, progress_error) = match spec::read_progress(&info.store_dir) {
+            Ok(Some(p)) if p.pid == info.pid => (Some(p), None),
+            Ok(_) => (None, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let p = progress.as_ref();
         JobDto {
             job_id: info.id.0,
             run_id: info.run_id.clone(),
@@ -198,17 +523,27 @@ impl JobService {
             exit_code,
             signal,
             pid: info.pid,
-            preset: r.preset.clone(),
-            seed: r.seed,
-            face_res: r.face_res,
-            duration_myr: r.duration_myr,
-            dt_myr: r.dt_myr,
-            finisher_steps: r.finisher_steps,
-            threads: r.threads,
+            preset: l.preset.clone(),
+            seed: l.seed,
+            face_res: l.face_res,
+            duration_myr: l.duration_myr,
+            dt_myr: l.dt_myr,
+            finisher_steps: l.finisher_steps,
+            threads: l.threads,
             expected_epochs: l.expected_epochs,
             committed_epochs,
             started_unix_s: info.started_unix_s,
             error_tail,
+            kind: l.kind.to_string(),
+            source_run_id: l.source_run_id.clone(),
+            fork_epoch: l.fork_epoch,
+            spec_overrides: l.spec_overrides.clone(),
+            stage: p.map(|p| p.stage.clone()),
+            permille: p.map(|p| p.permille),
+            elapsed_s: p.map(|p| p.elapsed_s),
+            eta_s: p.and_then(|p| p.eta_s),
+            peak_rss_bytes: p.and_then(|p| p.peak_rss_bytes),
+            progress_error,
         }
     }
 
@@ -226,55 +561,7 @@ impl JobService {
         })
     }
 
-    /// Validates `req`, checks the target store is fresh and spawns the child.
-    pub fn launch(&self, svc: &StudioStoreService, req: &LaunchJobRequest) -> ApiResult<JobDto> {
-        let v = validate_launch(req)?;
-        // Held across the check and the spawn so two identical requests cannot both pass the
-        // freshness check and race two children into one store.
-        let mut launches = self.launches()?;
-        let infos = self.launcher.list()?;
-        if infos
-            .iter()
-            .any(|i| i.run_id == req.run_id && !i.status.is_finished())
-        {
-            return Err(ApiError::bad_request(format!(
-                "run '{}' already has a running job",
-                req.run_id
-            )));
-        }
-        let dir = self.launcher.runs_root().join(&req.run_id);
-        for marker in ["manifest.json", "checkpoints"] {
-            if dir
-                .join(marker)
-                .try_exists()
-                .map_err(|e| ApiError::from(DeepTimeError::from(e)))?
-            {
-                return Err(ApiError::bad_request(format!(
-                    "run '{}' already exists under runs_root ({marker} present); choose a new \
-                     run id",
-                    req.run_id
-                )));
-            }
-        }
-        let id = self.launcher.launch(&req.run_id, &v.args)?;
-        let entry = Arc::new(JobEntry {
-            launch: v,
-            committed: AtomicU64::new(0),
-        });
-        launches.insert(id, entry.clone());
-        drop(launches);
-        let info = self.launcher.info(id)?;
-        Ok(self.dto(svc, &info, &entry))
-    }
-
-    /// `POST /api/v3/jobs` with a raw JSON body.
-    pub fn launch_json(&self, svc: &StudioStoreService, body: &[u8]) -> ApiResult<JobDto> {
-        let req = parse_launch_body(body)?;
-        self.launch(svc, &req)
-    }
-
-    /// `POST /api/v3/jobs/{job_id}/cancel`.
-    pub fn cancel(&self, svc: &StudioStoreService, raw_id: &str) -> ApiResult<JobDto> {
+    fn entry(&self, raw_id: &str) -> ApiResult<(ChildJobId, Arc<JobEntry>)> {
         let id = raw_id
             .parse::<u64>()
             .map(ChildJobId)
@@ -284,6 +571,84 @@ impl JobService {
             .get(&id)
             .cloned()
             .ok_or_else(|| ApiError::with_status(404, format!("no job {raw_id}")))?;
+        Ok((id, entry))
+    }
+
+    /// `GET /api/v3/jobs/{job_id}`.
+    pub fn get(&self, svc: &StudioStoreService, raw_id: &str) -> ApiResult<JobDto> {
+        let (id, entry) = self.entry(raw_id)?;
+        let info = self.launcher.info(id)?;
+        Ok(self.dto(svc, &info, &entry))
+    }
+
+    /// Checks the target store (and, for resume, that nothing else writes it) and spawns the
+    /// child. The job table lock is held across the check and the spawn so two identical
+    /// requests cannot both pass the check and race two children into one store.
+    fn spawn(&self, svc: &StudioStoreService, plan: JobPlan) -> ApiResult<JobDto> {
+        let mut launches = self.launches()?;
+        let infos = self.launcher.list()?;
+        if infos
+            .iter()
+            .any(|i| i.run_id == plan.run_id && !i.status.is_finished())
+        {
+            return Err(ApiError::bad_request(format!(
+                "run '{}' already has a running job",
+                plan.run_id
+            )));
+        }
+        if plan.fresh_store {
+            let dir = self.launcher.runs_root().join(&plan.run_id);
+            for marker in ["manifest.json", "checkpoints"] {
+                if dir
+                    .join(marker)
+                    .try_exists()
+                    .map_err(|e| ApiError::from(DeepTimeError::from(e)))?
+                {
+                    return Err(ApiError::bad_request(format!(
+                        "run '{}' already exists under runs_root ({marker} present); choose a \
+                         new run id",
+                        plan.run_id
+                    )));
+                }
+            }
+        }
+        let id = self.launcher.launch(&plan.run_id, &plan.args)?;
+        let entry = Arc::new(JobEntry {
+            plan,
+            committed: AtomicU64::new(0),
+        });
+        launches.insert(id, entry.clone());
+        drop(launches);
+        let info = self.launcher.info(id)?;
+        Ok(self.dto(svc, &info, &entry))
+    }
+
+    /// Validates `req`, checks the target store is fresh and spawns the child.
+    pub fn launch(&self, svc: &StudioStoreService, req: &LaunchJobRequest) -> ApiResult<JobDto> {
+        self.spawn(svc, validate_launch(req)?)
+    }
+
+    /// `POST /api/v3/jobs` with a raw JSON body.
+    pub fn launch_json(&self, svc: &StudioStoreService, body: &[u8]) -> ApiResult<JobDto> {
+        let req = parse_launch_body(body)?;
+        self.launch(svc, &req)
+    }
+
+    /// `POST /api/v3/jobs/resume`.
+    pub fn resume(&self, svc: &StudioStoreService, req: &ResumeJobRequest) -> ApiResult<JobDto> {
+        let plan = plan_resume(self.launcher.runs_root(), req)?;
+        self.spawn(svc, plan)
+    }
+
+    /// `POST /api/v3/jobs/fork`.
+    pub fn fork(&self, svc: &StudioStoreService, req: &ForkJobRequest) -> ApiResult<JobDto> {
+        let plan = plan_fork(self.launcher.runs_root(), req)?;
+        self.spawn(svc, plan)
+    }
+
+    /// `POST /api/v3/jobs/{job_id}/cancel`.
+    pub fn cancel(&self, svc: &StudioStoreService, raw_id: &str) -> ApiResult<JobDto> {
+        let (id, entry) = self.entry(raw_id)?;
         self.launcher.cancel(id)?;
         let info = self.launcher.info(id)?;
         Ok(self.dto(svc, &info, &entry))
