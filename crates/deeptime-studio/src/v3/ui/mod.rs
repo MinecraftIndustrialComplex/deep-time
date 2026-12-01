@@ -84,6 +84,16 @@ pub const ASSETS: &[Asset] = &[
         body: include_str!("raster.js"),
     },
     Asset {
+        name: "planets.js",
+        content_type: JS,
+        body: include_str!("planets.js"),
+    },
+    Asset {
+        name: "plates.js",
+        content_type: JS,
+        body: include_str!("plates.js"),
+    },
+    Asset {
         name: "viewport.js",
         content_type: JS,
         body: include_str!("viewport.js"),

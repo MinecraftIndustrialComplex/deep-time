@@ -6,17 +6,25 @@
 //   net       4s x 3s cube cross-net (row 0 +Y cap, row 1 +Z +X -Z -X belt, row 2 -Y cap)
 //   equirect  equirectangular longitude/latitude map
 // Sampling: with Smooth off every pixel reads exactly one stored cell (nearest cell), so the true
-// cell structure shows. With Smooth on, continuous scalars and true-colour planes are bilinear
-// between cell centres across face edges (raster.js). Categorical, mask and cyclic-angle planes
-// always read the nearest cell, whatever the toggle, so discrete codes are never blended.
+// cell structure shows. With Smooth on, continuous scalars and true-colour planes are clamped
+// bicubic (Catmull-Rom) between cell centres across face edges (raster.js), and true colour with
+// a shoreline guide (the epoch's surface.elevation_m) keeps land and sea colours on their own
+// side of the smooth z = 0 contour. Categorical, mask and cyclic-angle planes always read the
+// nearest cell, whatever the toggle, so discrete codes are never blended. Probe readouts always
+// report the stored cell value.
 //
 // Relief: an optional per-cell hillshade from the epoch's surface.elevation_m multiplies the
-// colour, and the globe gets a soft Rayleigh limb and terminator. The inner render loop writes
-// straight into the ImageData buffer and allocates nothing per pixel.
+// colour, and the globe gets a soft limb and terminator tinted per world (planets.js). Plates:
+// an optional vector overlay of tectonics.boundary_class lines (plates.js) drawn on top of the
+// raster, so it never changes a map pixel's sampled value. The inner render loop writes straight
+// into the ImageData buffer and allocates nothing per pixel.
 
 import { colorInto, colorOf, displayRange, drawColorbar, fmt, NO_DATA, styleFor } from "./colormaps.js";
+import { planetLook } from "./planets.js";
+import { PLATE_CLASSES, plateGraph, SPEED_GRADES } from "./plates.js";
 import {
-  bilinear, bilinearRgbInto, faceXiEtaInto, nearestCell, padPlane, RELIEF_PRESETS, reliefShade,
+  bicubic, bicubicRgbInto, bilinear, CUBIC_RING, faceXiEtaInto, nearestCell, padPlane, RELIEF_PRESETS,
+  padRgbBySide, reliefShade, shorelineGuide, shorelineRgbInto,
 } from "./raster.js";
 import {
   cellCenterDir, dirToFaceXiEta, dirToLatLon, FACES, faceUvToDir, latLonToDir, netTileFace, planeCell,
@@ -25,10 +33,15 @@ import {
 
 const BG = [12, 15, 20];
 const VOID = [20, 24, 31];
-/** Rayleigh limb tint of the globe (sRGB). */
-const ATMO = [118, 182, 255];
 /** Hillshade per elevation plane and preset, so scrubbing back through epochs is instant. */
 const SHADE_CACHE = new WeakMap();
+/** Shoreline guide per elevation plane. */
+const COAST_CACHE = new WeakMap();
+/** Plate line widths (CSS px) per speed grade: outer glow and bright core. */
+const PLATE_GLOW_W = [4, 5.5, 7.5];
+const PLATE_CORE_W = [1.2, 1.6, 2.2];
+const PLATE_GLOW_A = [0.16, 0.24, 0.34];
+const PLATE_CORE_A = [0.7, 0.88, 1];
 /** View-space light of the globe terminator (towards upper left, in front). */
 const VIEW_LIGHT = [-0.35, 0.45, 0.82];
 
@@ -48,6 +61,9 @@ export class Viewport {
     this.source = null;
     this.cellRgb = null;
     this.padded = null;
+    this.coast = null;
+    this.look = planetLook("earth");
+    this.plates = null;
     this.markers = [];
     this.highlight = null;
     this.drag = null;
@@ -67,11 +83,13 @@ export class Viewport {
   /**
    * Sets the plane to draw. src = { values: Float64Array (NaN = no data), faceRes, key, unit,
    * label, kind: continuous | categorical | angle | mask | rgb | relief, isDiff, min, max, note,
-   * relief: optional { values: elevation Float64Array, faceRes, preset } for hillshade }.
+   * relief: optional { values: elevation Float64Array, faceRes, preset } for hillshade,
+   * shoreline: optional { values: elevation Float64Array, faceRes } guiding true colour }.
    */
   setSource(src) {
     this.source = src;
     this.updateShade();
+    this.coast = null;
     if (!src) {
       this.cellRgb = null;
       this.padded = null;
@@ -106,9 +124,19 @@ export class Viewport {
       rgb[i * 3 + 2] = c[2];
     }
     this.cellRgb = rgb;
-    // Padded planes for smooth sampling: values for continuous scalars, colours for true colour.
-    this.padded = style.kind === "continuous" ? padPlane(src.values, src.faceRes)
-      : style.kind === "rgb" ? padPlane(rgb, src.faceRes, 3) : null;
+    // Padded planes for bicubic sampling: values for continuous scalars, colours for true colour.
+    this.padded = style.kind === "continuous" ? padPlane(src.values, src.faceRes, 1, CUBIC_RING)
+      : style.kind === "rgb" ? padPlane(rgb, src.faceRes, 3, CUBIC_RING) : null;
+    const sl = src.shoreline;
+    if (style.kind === "rgb" && sl && sl.values && sl.faceRes === src.faceRes && sl.values.length === n) {
+      let guide = COAST_CACHE.get(sl.values);
+      if (!guide) {
+        guide = shorelineGuide(sl.values, sl.faceRes);
+        COAST_CACHE.set(sl.values, guide);
+      }
+      this.coast = guide;
+      this.padded = padRgbBySide(rgb, src.faceRes, guide, sl.values);
+    }
     drawColorbar(this.colorbar, style, lo, hi);
     this.requestRender();
   }
@@ -138,15 +166,34 @@ export class Viewport {
     this.shadeKey = { values: r.values, preset };
   }
 
-  /** Smooth: bilinear sampling of continuous and true-colour planes (discrete planes never). */
+  /** Smooth: bicubic sampling of continuous and true-colour planes (discrete planes never). */
   setSmooth(on) {
     this.smooth = !!on;
     this.requestRender();
   }
 
-  /** Atmosphere: Rayleigh limb glow and soft terminator on the globe. */
+  /** Atmosphere: limb glow and soft terminator on the globe. */
   setAtmosphere(on) {
     this.atmosphere = !!on;
+    this.requestRender();
+  }
+
+  /** World whose atmosphere tints the globe limb: a planets.js PLANET_LOOKS key. */
+  setPlanet(key) {
+    const look = planetLook(key);
+    if (look === this.look) return;
+    this.look = look;
+    this.requestRender();
+  }
+
+  /**
+   * Plate boundary overlay: { boundary: tectonics.boundary_class values, speed: optional
+   * tectonics.speed_m_s values, faceRes }, or null to hide it.
+   */
+  setPlates(p) {
+    const ok = p && p.boundary && p.faceRes && p.boundary.length === 6 * p.faceRes * p.faceRes;
+    const speed = ok && p.speed && p.speed.length === p.boundary.length ? p.speed : null;
+    this.plates = ok ? plateGraph(p.boundary, p.faceRes, speed) : null;
     this.requestRender();
   }
 
@@ -311,6 +358,10 @@ export class Viewport {
     const padded = this.padded;
     const blend = this.smooth && padded !== null && (kind === "rgb" || kind === "continuous");
     const blendValues = blend && kind === "continuous";
+    const coast = blend && !blendValues ? this.coast : null;
+    const look = this.look;
+    const ATMO = look.limb;
+    const limbA = look.limbStrength;
     const lo = this.range ? this.range[0] : 0;
     const hi = this.range ? this.range[1] : 0;
     const sh = this.shade;
@@ -342,9 +393,11 @@ export class Viewport {
           col[1] = NO_DATA[1];
           col[2] = NO_DATA[2];
         } else if (blendValues) {
-          colorInto(style, bilinear(padded, n, face, xi, eta), lo, hi, col, 0);
+          colorInto(style, bicubic(padded, n, face, xi, eta), lo, hi, col, 0);
+        } else if (coast) {
+          shorelineRgbInto(padded, coast, n, face, xi, eta, col, 0);
         } else if (blend) {
-          bilinearRgbInto(padded, n, face, xi, eta, col, 0);
+          bicubicRgbInto(padded, n, face, xi, eta, col, 0);
         } else {
           const c3 = nearestCell(n, face, xi, eta) * 3;
           col[0] = rgb[c3];
@@ -372,7 +425,7 @@ export class Viewport {
             g *= kk;
             b *= kk;
             const rim = 1 - pz;
-            const a = 0.6 * rim * rim * rim * (0.35 + 0.65 * lit);
+            const a = limbA * rim * rim * rim * (0.35 + 0.65 * lit);
             r += (ATMO[0] - r) * a;
             g += (ATMO[1] - g) * a;
             b += (ATMO[2] - b) * a;
@@ -431,15 +484,12 @@ export class Viewport {
     return 1;
   }
 
-  /** Soft Rayleigh halo just outside the globe limb (drawn in the step-scaled overlay space). */
+  /** Soft atmospheric halo just outside the globe limb, tinted per world (overlay space). */
   drawAtmosphere(ctx, lay) {
     const r = lay.r;
-    const outer = r * 1.09;
+    const outer = r * this.look.haloWidth;
     const g = ctx.createRadialGradient(lay.cx, lay.cy, r * 0.985, lay.cx, lay.cy, outer);
-    g.addColorStop(0, "rgba(150, 205, 255, 0.55)");
-    g.addColorStop(0.18, "rgba(105, 170, 255, 0.30)");
-    g.addColorStop(0.5, "rgba(70, 125, 235, 0.10)");
-    g.addColorStop(1, "rgba(40, 80, 200, 0)");
+    for (const [at, cr, cg, cb, ca] of this.look.halo) g.addColorStop(at, `rgba(${cr}, ${cg}, ${cb}, ${ca})`);
     ctx.save();
     ctx.beginPath();
     ctx.arc(lay.cx, lay.cy, outer, 0, 2 * Math.PI);
@@ -498,6 +548,7 @@ export class Viewport {
         }
       }
     }
+    if (this.plates) this.drawPlates(ctx, lay, B, step);
     if (this.mode === "globe" && !this.atmosphere) {
       ctx.strokeStyle = "rgba(160,190,220,0.35)";
       ctx.beginPath();
@@ -528,6 +579,79 @@ export class Viewport {
         ctx.stroke();
       }
     }
+  }
+
+  /**
+   * Plate boundaries as glowing vector lines: per class and speed grade, one additive glow pass
+   * and one crisp core pass. Links that wrap around the map seam, cross a cross-net gap or turn
+   * to the far side of the globe are skipped.
+   */
+  drawPlates(ctx, lay, B, step) {
+    const g = this.plates;
+    const count = g.nodes.length;
+    if (!count) return;
+    const px = new Float64Array(count * 2);
+    const vis = new Uint8Array(count);
+    const d = [0, 0, 0];
+    for (let k = 0; k < count; k++) {
+      d[0] = g.dirs[k * 3];
+      d[1] = g.dirs[k * 3 + 1];
+      d[2] = g.dirs[k * 3 + 2];
+      const p = this.dirToPixel(d, lay, B);
+      if (!p) continue;
+      vis[k] = 1;
+      px[k * 2] = p[0];
+      px[k * 2 + 1] = p[1];
+    }
+    // Two neighbouring cell centres are about pi / (2 n) apart; anything much longer on screen
+    // is a seam or a net gap.
+    const span = this.mode === "globe" ? 2 * lay.r : this.mode === "equirect" ? lay.mw / 2 : lay.mw / 4;
+    const maxLen = Math.max(6, (span * 2.5) / g.n);
+    const buckets = PLATE_CLASSES.length * SPEED_GRADES;
+    const paths = [];
+    for (let b = 0; b < buckets; b++) paths.push([]);
+    for (let s = 0; s < g.links.length; s += 2) {
+      const a = g.links[s];
+      const b = g.links[s + 1];
+      if (!vis[a] || !vis[b]) continue;
+      const x0 = px[a * 2];
+      const y0 = px[a * 2 + 1];
+      const x1 = px[b * 2];
+      const y1 = px[b * 2 + 1];
+      if (Math.abs(x1 - x0) + Math.abs(y1 - y0) > maxLen) continue;
+      paths[g.cls[a] * SPEED_GRADES + Math.max(g.grade[a], g.grade[b])].push(x0, y0, x1, y1);
+    }
+    for (const k of g.isolated) {
+      if (!vis[k]) continue;
+      // A lone boundary cell: a short tick so it still reads as a point on the line.
+      const x = px[k * 2];
+      const y = px[k * 2 + 1];
+      paths[g.cls[k] * SPEED_GRADES + g.grade[k]].push(x - 1.5 / step, y, x + 1.5 / step, y);
+    }
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const pass of ["glow", "core"]) {
+      ctx.globalCompositeOperation = pass === "glow" ? "lighter" : "source-over";
+      for (let b = 0; b < buckets; b++) {
+        const seg = paths[b];
+        if (!seg.length) continue;
+        const cls = PLATE_CLASSES[Math.floor(b / SPEED_GRADES)];
+        const grade = b % SPEED_GRADES;
+        const [r, gg, bb] = cls.rgb;
+        const glow = pass === "glow";
+        ctx.lineWidth = (glow ? PLATE_GLOW_W[grade] : PLATE_CORE_W[grade]) / step;
+        ctx.strokeStyle = `rgba(${r}, ${gg}, ${bb}, ${glow ? PLATE_GLOW_A[grade] : PLATE_CORE_A[grade]})`;
+        ctx.setLineDash(!glow && cls.dash ? cls.dash.map((v) => v / step) : []);
+        ctx.beginPath();
+        for (let s = 0; s < seg.length; s += 4) {
+          ctx.moveTo(seg[s], seg[s + 1]);
+          ctx.lineTo(seg[s + 2], seg[s + 3]);
+        }
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   // -------------------------------------------------------------------------------------------

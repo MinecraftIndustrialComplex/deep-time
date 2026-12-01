@@ -1188,6 +1188,9 @@ fn workbench_shell_and_assets_are_served_offline_without_cors() {
         "viewport.js",
         "slicer_view.js",
         "diff_and_failures.js",
+        "raster.js",
+        "planets.js",
+        "plates.js",
     ] {
         assert!(names.contains(want), "{want} missing from the allowlist");
     }
@@ -2637,5 +2640,566 @@ fn js_map_renderer_unpacks_true_color_smooths_continuous_and_never_blends_discre
     assert_eq!(got["continuous"], serde_json::json!([true, false, true]));
     assert_eq!(got["rgbView"], serde_json::json!([true, false]));
     assert_eq!(got["reliefWired"], true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// JavaScript map rendering: bicubic, shoreline, planet limbs, plate boundary overlay
+// ---------------------------------------------------------------------------------------------
+
+const CUBIC_HARNESS: &str = r#"
+import { colorOf, hypsometric, styleFor } from "./colormaps.js";
+import { resolvePlanet, planetLook, PLANET_LOOKS } from "./planets.js";
+import { neighbourTable, plateClassOf, plateGraph, PLATE_CLASSES } from "./plates.js";
+import {
+  bicubic, bicubicRgbInto, bilinear, cellDirs, CUBIC_RING, faceXiEtaInto, ghostMap, nearestCell, padPlane,
+  padRgbBySide, shorelineGuide, shorelineRgbInto,
+} from "./raster.js";
+import { cellCenterDir, faceXiEtaToDir, planeCell } from "./sphere.js";
+globalThis.ResizeObserver = class { observe() {} };
+globalThis.requestAnimationFrame = () => 0;
+globalThis.window = { devicePixelRatio: 1 };
+const { Viewport } = await import("./viewport.js");
+const out = {};
+
+let seed = 0x2545f491;
+const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+const randDir = () => {
+  const z = 2 * rnd() - 1;
+  const t = 2 * Math.PI * rnd();
+  const r = Math.sqrt(1 - z * z);
+  return [r * Math.cos(t), r * Math.sin(t), z];
+};
+const fxe = new Float64Array(3);
+const n = 16;
+const cells = 6 * n * n;
+const dirs = cellDirs(n);
+const plane = (fn, nn = n) => {
+  const dd = cellDirs(nn);
+  const p = new Float64Array(6 * nn * nn);
+  for (let c = 0; c < p.length; c++) p[c] = fn([dd[c * 3], dd[c * 3 + 1], dd[c * 3 + 2]]);
+  return p;
+};
+
+// Ring-2 ghost map keeps the ring-1 invariants: interior entries are the cell, ghosts are a
+// partition of unity read from one other face.
+const m2 = n + 2 * CUBIC_RING;
+const g2 = ghostMap(n, CUBIC_RING);
+let ringOk = g2.weights.length === 6 * m2 * m2 * 4 && ghostMap(n) !== g2;
+for (let e = 0; e < 6 * m2 * m2; e++) {
+  const w = g2.weights.subarray(e * 4, e * 4 + 4);
+  if (Math.abs(w[0] + w[1] + w[2] + w[3] - 1) > 1e-12 || [...w].some((x) => x < 0)) ringOk = false;
+}
+out.ring2 = ringOk;
+
+// Bicubic is exact on fields linear in cell index and constant everywhere incl. edges/corners.
+const lin = new Float64Array(cells);
+for (let f = 0; f < 6; f++) for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) lin[(f * n + j) * n + i] = 3 * i + 5 * j + 100 * f;
+const lin2 = padPlane(lin, n, 1, CUBIC_RING);
+const at = (fx, fy) => [(fx + 0.5) * 2 / n - 1, (fy + 0.5) * 2 / n - 1];
+out.cubicLinear = [bicubic(lin2, n, 4, ...at(2.25, 3.5)), bicubic(lin2, n, 4, ...at(7, 9)), bicubic(lin2, n, 1, ...at(10.75, 1.5))];
+const flat2 = padPlane(new Float64Array(cells).fill(7), n, 1, CUBIC_RING);
+let flatErr = 0;
+for (let f = 0; f < 6; f++) for (const xi of [-1, -0.99, 0, 0.999, 1]) for (const eta of [-1, -0.97, 0.3, 1]) flatErr = Math.max(flatErr, Math.abs(bicubic(flat2, n, f, xi, eta) - 7));
+out.cubicFlat = flatErr;
+
+// Smooth global field: bicubic beats bilinear, and both stay continuous across face edges.
+const axis = [0.3, 0.5, 0.81];
+const al = Math.hypot(...axis);
+const truth = (d) => (1000 * Math.sin(2.2 * (d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]) / al));
+const field = new Float64Array(cells);
+for (let c = 0; c < cells; c++) field[c] = truth(cellCenterDir(n, c));
+const f1 = padPlane(field, n);
+const f2 = padPlane(field, n, 1, CUBIC_RING);
+let biRms = 0;
+let cuRms = 0;
+const samples = 8000;
+for (let k = 0; k < samples; k++) {
+  const d = randDir();
+  faceXiEtaInto(d[0], d[1], d[2], fxe);
+  const t = truth(d);
+  biRms += (bilinear(f1, n, fxe[0], fxe[1], fxe[2]) - t) ** 2;
+  cuRms += (bicubic(f2, n, fxe[0], fxe[1], fxe[2]) - t) ** 2;
+}
+biRms = Math.sqrt(biRms / samples);
+cuRms = Math.sqrt(cuRms / samples);
+let edgeJump = 0;
+let biJump = 0;
+for (let f = 0; f < 6; f++) {
+  for (let s = 0; s < 40; s++) {
+    const eta = -0.95 + 1.9 * (s / 39);
+    const a = faceXiEtaToDir(f, 1 - 1e-7, eta);
+    const b = faceXiEtaToDir(f, 1 + 1e-5, eta);
+    faceXiEtaInto(a[0], a[1], a[2], fxe);
+    const va = bicubic(f2, n, fxe[0], fxe[1], fxe[2]);
+    faceXiEtaInto(b[0], b[1], b[2], fxe);
+    if (fxe[0] === f) edgeJump = 1e9;
+    edgeJump = Math.max(edgeJump, Math.abs(va - bicubic(f2, n, fxe[0], fxe[1], fxe[2])));
+    faceXiEtaInto(a[0], a[1], a[2], fxe);
+    const la = bilinear(f1, n, fxe[0], fxe[1], fxe[2]);
+    faceXiEtaInto(b[0], b[1], b[2], fxe);
+    biJump = Math.max(biJump, Math.abs(la - bilinear(f1, n, fxe[0], fxe[1], fxe[2])));
+  }
+}
+// Slope continuity along a line on face 4: bilinear has a kink at every cell centre, bicubic
+// is C1, so its largest step-to-step slope change is far smaller.
+const kinks = (pad, fn) => {
+  let prev = null;
+  let worst = 0;
+  const h = 1 / 2000;
+  let last = fn(pad, n, 4, -0.6, 0.137);
+  for (let k = 1; k <= 1200; k++) {
+    const v = fn(pad, n, 4, -0.6 + k * h, 0.137);
+    const slope = (v - last) / h;
+    if (prev !== null) worst = Math.max(worst, Math.abs(slope - prev));
+    prev = slope;
+    last = v;
+  }
+  return worst;
+};
+out.cubicSmooth = [cuRms, biRms, edgeJump, kinks(f2, bicubic), kinks(f1, bilinear), biJump];
+
+// Cliffs: no overshoot, no new extrema, never outside the four nearest cells.
+const step = plane((d) => (d[0] + 0.3 * d[1] > 0.1 ? 2500 : -3800));
+const step2 = padPlane(step, n, 1, CUBIC_RING);
+let overshoot = 0;
+for (let k = 0; k < 20000; k++) {
+  const d = randDir();
+  faceXiEtaInto(d[0], d[1], d[2], fxe);
+  const v = bicubic(step2, n, fxe[0], fxe[1], fxe[2]);
+  overshoot = Math.max(overshoot, v - 2500, -3800 - v);
+}
+out.cubicOvershoot = overshoot;
+// NaN: nearest no-data stays no data; a no-data tap further out falls back to finite bilinear.
+const holes = new Float64Array(lin);
+holes[(4 * n + 3) * n + 2] = NaN;
+const holes2 = padPlane(holes, n, 1, CUBIC_RING);
+out.cubicNan = [bicubic(holes2, n, 4, ...at(2.1, 2.9)), Number.isFinite(bicubic(holes2, n, 4, ...at(1.4, 2.4))), Number.isFinite(bicubic(holes2, n, 4, ...at(0.6, 1.6)))];
+
+// RGB bicubic: exact on flat colour, clamped per channel.
+const rgbFlat = padPlane(new Float64Array(cells * 3).map((_, k) => [40, 120, 200][k % 3]), n, 3, CUBIC_RING);
+const px = new Float64Array(3);
+let rgbFlatErr = 0;
+for (let k = 0; k < 500; k++) {
+  const d = randDir();
+  faceXiEtaInto(d[0], d[1], d[2], fxe);
+  bicubicRgbInto(rgbFlat, n, fxe[0], fxe[1], fxe[2], px, 0);
+  rgbFlatErr = Math.max(rgbFlatErr, Math.abs(px[0] - 40), Math.abs(px[1] - 120), Math.abs(px[2] - 200));
+}
+out.rgbFlat = rgbFlatErr;
+
+// Shoreline: land cells brown, sea cells blue, on a tilted coast. With the guide every pixel is
+// pure land or pure sea, and it is land exactly where the bicubic elevation is >= 0. Without
+// it the coast blends into a muddy halo.
+const LAND = [150, 112, 60];
+const SEA = [18, 62, 140];
+const coastElev = plane((d) => 1800 * (d[0] + 0.35 * d[1] - 0.12 * d[2]));
+const coastRgb = new Float64Array(cells * 3);
+for (let c = 0; c < cells; c++) coastRgb.set(coastElev[c] >= 0 ? LAND : SEA, c * 3);
+const coastPadPlain = padPlane(coastRgb, n, 3, CUBIC_RING);
+const guide = shorelineGuide(coastElev, n);
+const coastPad = padRgbBySide(coastRgb, n, guide, coastElev);
+const elevPad = padPlane(coastElev, n, 1, CUBIC_RING);
+let pure = 0;
+let sideErr = 0;
+let muddyGuided = 0;
+let muddyPlain = 0;
+let coastal = 0;
+const isPure = (p) => [LAND, SEA].some((q) => Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) + Math.abs(p[2] - q[2]) < 1e-9);
+for (let k = 0; k < 30000; k++) {
+  const d = randDir();
+  faceXiEtaInto(d[0], d[1], d[2], fxe);
+  const z = shorelineRgbInto(coastPad, guide, n, fxe[0], fxe[1], fxe[2], px, 0);
+  const zz = bicubic(elevPad, n, fxe[0], fxe[1], fxe[2]);
+  if (Math.abs(z - zz) > 1e-9) sideErr++;
+  if (Math.abs(zz) < 400) coastal++;
+  if (isPure(px)) pure++;
+  else muddyGuided++;
+  const want = zz >= 0 ? LAND : SEA;
+  if (Math.abs(px[0] - want[0]) > 1e-9) sideErr++;
+  bicubicRgbInto(coastPadPlain, n, fxe[0], fxe[1], fxe[2], px, 0);
+  if (!isPure(px)) muddyPlain++;
+}
+out.shoreline = [muddyGuided, sideErr, muddyPlain > 200, coastal > 200];
+
+// The shoreline contour is smooth: along the coast, the land/sea crossing found by bisection on
+// the pixel decision moves continuously (no cell-sized jumps) across a whole face.
+let worstJump = 0;
+let prevCross = null;
+for (let s = 0; s <= 400; s++) {
+  const eta = -0.9 + 1.8 * (s / 400);
+  // Face 0 (+X) is all land; take face 4 (+Z) where x crosses zero.
+  let a = -1;
+  let b = 1;
+  const landAt = (xi) => shorelineRgbInto(coastPad, guide, n, 4, xi, eta, px, 0) >= 0;
+  if (landAt(a) === landAt(b)) continue;
+  for (let it = 0; it < 40; it++) {
+    const c = 0.5 * (a + b);
+    if (landAt(c) === landAt(a)) a = c;
+    else b = c;
+  }
+  if (prevCross !== null) worstJump = Math.max(worstJump, Math.abs(a - prevCross));
+  prevCross = a;
+}
+out.coastJump = worstJump * n; // in cells per step (400 steps over 1.8 face widths)
+
+// Planet looks.
+out.planets = [
+  resolvePlanet({ preset: "marslike", runId: "earth-x" }),
+  resolvePlanet({ runId: "venus-50myr-n8-s1-20261130-142501" }),
+  resolvePlanet({ runId: "my_europa_ice_test" }),
+  resolvePlanet({ runId: "aether-50myr-n8" }),
+  resolvePlanet({ runId: "custom", fields: [{ name: "fantasy.aether_flux", present: true }] }),
+  resolvePlanet({ runId: "custom", fields: [{ name: "interior.ice_shell_m", present: true }] }),
+  resolvePlanet({ runId: "custom", fields: [{ name: "interior.ice_shell_m", present: false }] }),
+  resolvePlanet({ runId: "marsupial" }),
+  planetLook("pluto").label,
+];
+
+// Viewport: limb colour per world on the globe.
+const ctxCalls = [];
+const recCtx = new Proxy({}, {
+  get(t, k) {
+    if (k in t) return t[k];
+    if (k === "createRadialGradient") return () => ({ addColorStop: (o, c) => ctxCalls.push(["stop", o, c]) });
+    if (k === "createImageData") return (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+    return (...args) => ctxCalls.push([k, ...args]);
+  },
+  set(t, k, v) { ctxCalls.push([`=${String(k)}`, v]); return true; },
+});
+const fakeCanvas = {
+  addEventListener() {}, getContext: () => recCtx, width: 64, height: 4, clientWidth: 200, clientHeight: 200,
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }),
+};
+const vp = new Viewport(fakeCanvas, fakeCanvas, {});
+vp.setMode("globe");
+vp.setAtmosphere(true);
+const W = 200;
+const H = 200;
+const limb = {};
+for (const key of Object.keys(PLANET_LOOKS)) {
+  vp.setPlanet(key);
+  vp.setSource({ values: new Float64Array(cells).fill(0.5), faceRes: n, unit: "1", key: "grey", label: "g", kind: "continuous", min: 0, max: 1 });
+  const d = new Uint8ClampedArray(W * H * 4);
+  const lay = vp.layout(W, H);
+  vp.rasterize(d, W, H, lay, vp.basis());
+  // Mean colour of a thin band just inside the rim (upper-left, lit side).
+  let r = 0, g = 0, b = 0, cnt = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const q = Math.hypot((x + 0.5 - lay.cx) / lay.r, (lay.cy - y - 0.5) / lay.r);
+    if (q > 0.97 && q < 0.995) { const o = (y * W + x) * 4; r += d[o]; g += d[o + 1]; b += d[o + 2]; cnt++; }
+  }
+  limb[key] = [r / cnt, g / cnt, b / cnt].map(Math.round);
+  ctxCalls.length = 0;
+  vp.drawAtmosphere(recCtx, lay);
+  limb[`${key}Halo`] = ctxCalls.filter((c) => c[0] === "stop").length === PLANET_LOOKS[key].halo.length
+    && ctxCalls.filter((c) => c[0] === "stop")[0][2].startsWith(`rgba(${PLANET_LOOKS[key].halo[0][1]}, `);
+}
+out.limb = limb;
+
+// Plate graph on synthetic boundaries: a ridge ring around a great circle (crossing four faces),
+// a trench arc, and a lone transform cell. Links only join same-class neighbouring cells.
+const nb = neighbourTable(n);
+let nbOk = true;
+const spacing = Math.PI / 2 / n;
+for (let c = 0; c < cells && nbOk; c++) {
+  for (let s = 0; s < 8; s++) {
+    const o = nb[c * 8 + s];
+    if (o < 0) continue;
+    const dot = dirs[c * 3] * dirs[o * 3] + dirs[c * 3 + 1] * dirs[o * 3 + 1] + dirs[c * 3 + 2] * dirs[o * 3 + 2];
+    if (Math.acos(Math.min(1, dot)) > 2.2 * spacing) nbOk = false;
+  }
+  // Orthogonal neighbours are mutual.
+  for (let s = 0; s < 4; s++) {
+    const o = nb[c * 8 + s];
+    if (o < 0 || ![0, 1, 2, 3].some((t) => nb[o * 8 + t] === c)) nbOk = false;
+  }
+}
+const ringAxis = [0.2, 0.9, 0.38];
+const ra = Math.hypot(...ringAxis);
+const boundary = new Float64Array(cells);
+const speed = new Float64Array(cells);
+for (let c = 0; c < cells; c++) {
+  const d = [dirs[c * 3], dirs[c * 3 + 1], dirs[c * 3 + 2]];
+  const h = (d[0] * ringAxis[0] + d[1] * ringAxis[1] + d[2] * ringAxis[2]) / ra;
+  if (Math.abs(h) < 0.6 * spacing) boundary[c] = 1;
+  else if (Math.abs(h - 0.6) < 0.6 * spacing && d[0] > 0.2) boundary[c] = 2;
+  speed[c] = 1e-9 * (1 + d[0]);
+}
+const lone = planeCell(n, [0.1, -0.95, 0.25].map((v) => v / Math.hypot(0.1, -0.95, 0.25)));
+for (const o of nb.subarray(lone * 8, lone * 8 + 8)) if (o >= 0) boundary[o] = 0;
+boundary[lone] = 3;
+boundary[0] = NaN;
+const graph = plateGraph(boundary, n, speed);
+let linkOk = true;
+let crossFace = 0;
+const parent = new Int32Array(graph.nodes.length).map((_, k) => k);
+const find = (k) => { while (parent[k] !== k) { parent[k] = parent[parent[k]]; k = parent[k]; } return k; };
+for (let s = 0; s < graph.links.length; s += 2) {
+  const a = graph.links[s];
+  const b = graph.links[s + 1];
+  const ca = graph.nodes[a];
+  const cb = graph.nodes[b];
+  if (graph.cls[a] !== graph.cls[b]) linkOk = false;
+  if (![...nb.subarray(ca * 8, ca * 8 + 8)].includes(cb)) linkOk = false;
+  if (Math.floor(ca / (n * n)) !== Math.floor(cb / (n * n))) crossFace++;
+  parent[find(a)] = find(b);
+}
+const ridgeRoots = new Set();
+let ridgeNodes = 0;
+for (let k = 0; k < graph.nodes.length; k++) if (PLATE_CLASSES[graph.cls[k]].key === "ridge") { ridgeRoots.add(find(k)); ridgeNodes++; }
+// Thin lines: a ring of length L cells has roughly L links, not the ~2L of a filled staircase.
+const ridgeLinks = (() => { let c = 0; for (let s = 0; s < graph.links.length; s += 2) if (PLATE_CLASSES[graph.cls[graph.links[s]]].key === "ridge") c++; return c; })();
+const interiorNodes = [...graph.nodes].filter((c) => !(boundary[c] >= 1)).length;
+const loneNode = [...graph.nodes].indexOf(lone);
+out.plates = {
+  nbOk, linkOk, crossFace: crossFace > 4, ridgeComponents: ridgeRoots.size,
+  ridgeLinkRatio: ridgeLinks / ridgeNodes, interiorNodes, loneIsolated: [...graph.isolated].includes(loneNode),
+  classes: [plateClassOf(0), plateClassOf(1), plateClassOf(5), plateClassOf(9), plateClassOf(NaN), plateClassOf(2.0000001)],
+  grades: [...new Set(graph.grade)].sort(), cached: plateGraph(boundary, n, speed) === graph,
+};
+
+// Viewport overlay: Plates on draws class-coloured strokes; the raster beneath is unchanged.
+vp.setMode("equirect");
+vp.setPlanet("earth");
+const elevSrc = { values: coastElev, faceRes: n, unit: "m", key: "elevation_m surface.elevation_m", label: "e", kind: "continuous" };
+vp.setSource(elevSrc);
+const lay2 = vp.layout(W, H);
+const raster = () => { const d = new Uint8ClampedArray(W * H * 4); vp.rasterize(d, W, H, lay2, vp.basis()); return d; };
+const before = raster();
+let lastCalls = [];
+const strokes = () => {
+  ctxCalls.length = 0;
+  vp.drawOverlay(recCtx, lay2, vp.basis(), 1);
+  lastCalls = [...ctxCalls];
+  return ctxCalls.filter((c) => c[0] === "=strokeStyle").map((c) => c[1]);
+};
+const off = strokes();
+vp.setPlates({ boundary, speed, faceRes: n });
+const after = raster();
+const on = strokes();
+const additive = lastCalls.some((c) => c[0] === "=globalCompositeOperation" && c[1] === "lighter");
+const dashed = lastCalls.some((c) => c[0] === "setLineDash" && c[1].length > 0);
+const has = (list, rgb) => list.some((s) => s.startsWith(`rgba(${rgb.join(", ")}, `));
+const byKey = Object.fromEntries(PLATE_CLASSES.map((c) => [c.key, c.rgb]));
+vp.setPlates(null);
+const offAgain = strokes();
+vp.setPlates({ boundary: new Float64Array(10), faceRes: n });
+out.overlay = {
+  rasterSame: before.every((v, k) => v === after[k]),
+  off: has(off, byKey.ridge) || has(off, byKey.trench),
+  on: [has(on, byKey.ridge), has(on, byKey.trench), has(on, byKey.transform)],
+  offAgain: has(offAgain, byKey.ridge),
+  glow: additive,
+  riftDashOnlyWhenPresent: !dashed,
+  badShapeIgnored: vp.plates === null,
+};
+
+// Viewport sampling with the shoreline guide: every pixel is pure land or pure sea.
+vp.setPlates(null);
+vp.setMode("net");
+const packed = new Float64Array(cells).map((_, c) => {
+  const [r, g, b] = coastElev[c] >= 0 ? LAND : SEA;
+  return (r << 16) | (g << 8) | b;
+});
+const colours = (src, smooth) => {
+  vp.setSmooth(smooth);
+  vp.setSource(src);
+  const d = raster();
+  const set = new Set();
+  for (let o = 0; o < d.length; o += 4) set.add(`${d[o]},${d[o + 1]},${d[o + 2]}`);
+  return set;
+};
+const pureSet = new Set([LAND.join(","), SEA.join(","), "12,15,20", "20,24,31"]);
+const satBase = { values: packed, faceRes: n, unit: "rgb8", key: "satellite_rgb climate.satellite_rgb", label: "s", kind: "rgb" };
+const guided = colours({ ...satBase, shoreline: { values: coastElev, faceRes: n } }, true);
+const unguided = colours(satBase, true);
+const wrongRes = colours({ ...satBase, shoreline: { values: plane((d) => d[0], 8), faceRes: 8 } }, true);
+out.viewShoreline = [[...guided].every((c) => pureSet.has(c)), [...unguided].some((c) => !pureSet.has(c)), [...wrongRes].some((c) => !pureSet.has(c))];
+
+// Probe values are the stored cell exactly, whatever Smooth and the shoreline do.
+vp.setMode("globe");
+vp.setSmooth(true);
+const probeVals = plane((d) => 1234.567 * d[0] - 77.25 * d[2]);
+vp.setSource({ ...elevSrc, values: probeVals });
+let probeOk = true;
+for (let k = 0; k < 200; k++) {
+  const x = 20 + rnd() * 160;
+  const y = 20 + rnd() * 160;
+  const info = vp.probeAt(x, y);
+  if (!info) continue;
+  if (info.value !== probeVals[info.cell] || info.cell !== planeCell(n, info.dir)) probeOk = false;
+}
+out.probeExact = probeOk;
+console.log(JSON.stringify(out));
+"#;
+
+#[test]
+fn js_map_renderer_bicubic_shoreline_planet_limbs_and_plate_overlay() {
+    // The toggle, legend and planes are wired into the shell even where node is missing.
+    let html = ui::INDEX.body;
+    assert!(html.contains("id=\"opt-plates\" type=\"checkbox\""));
+    assert!(html.contains("id=\"plates-legend\""));
+    let app = ui::find("app.js").unwrap().body;
+    for want in [
+        "\"tectonics.boundary_class\"",
+        "\"tectonics.speed_m_s\"",
+        "setPlates(",
+        "setPlanet(",
+        "shoreline:",
+        "p.set(\"plates\", \"1\")",
+    ] {
+        assert!(app.contains(want), "app.js lacks {want}");
+    }
+    let css = ui::find("styles.css").unwrap().body;
+    for sw in [
+        "sw-ridge",
+        "sw-rift",
+        "sw-trench",
+        "sw-transform",
+        "sw-collision",
+    ] {
+        assert!(css.contains(&format!(".{sw}")), "styles.css lacks {sw}");
+    }
+
+    let Some(node) = find_node() else {
+        eprintln!("node not on PATH: JS bicubic/shoreline/plates harness skipped");
+        return;
+    };
+    let dir = temp_root("js-cubic");
+    for a in ui::ASSETS {
+        fs::write(dir.join(a.name), a.body).unwrap();
+    }
+    fs::write(dir.join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    fs::write(dir.join("cubic.mjs"), CUBIC_HARNESS).unwrap();
+    let out = std::process::Command::new(&node)
+        .current_dir(&dir)
+        .arg("cubic.mjs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cubic harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+    eprintln!("cubic harness: {got}");
+    let f = |v: &Value| v.as_f64().unwrap();
+
+    // Bicubic: two-cell ghost ring, exact on linear and flat fields, edges and corners included.
+    assert_eq!(got["ring2"], true);
+    let lin = &got["cubicLinear"];
+    assert!((f(&lin[0]) - 424.25).abs() < 1e-9, "{lin}");
+    assert!(
+        (f(&lin[1]) - (3.0 * 7.0 + 5.0 * 9.0 + 400.0)).abs() < 1e-9,
+        "{lin}"
+    );
+    assert!(
+        (f(&lin[2]) - (3.0 * 10.75 + 5.0 * 1.5 + 100.0)).abs() < 1e-9,
+        "{lin}"
+    );
+    assert!(f(&got["cubicFlat"]) < 1e-9);
+
+    // Smooth field: far more accurate than bilinear, continuous across face edges, and C1 (no
+    // slope kinks at cell centres).
+    let sm = &got["cubicSmooth"];
+    let (cu, bi, jump, cu_kink, bi_kink, bi_jump) = (
+        f(&sm[0]),
+        f(&sm[1]),
+        f(&sm[2]),
+        f(&sm[3]),
+        f(&sm[4]),
+        f(&sm[5]),
+    );
+    assert!(cu < 0.3 * bi, "bicubic rms {cu} vs bilinear {bi}");
+    assert!(
+        jump <= bi_jump.max(1.0),
+        "face-edge jump {jump} (bilinear {bi_jump})"
+    );
+    assert!(jump < 10.0, "face-edge jump {jump} on a 1000 m field");
+    assert!(
+        cu_kink < 0.2 * bi_kink,
+        "slope kinks {cu_kink} vs bilinear {bi_kink}"
+    );
+
+    // Cliffs never ring past the data; no-data keeps a crisp edge.
+    assert!(
+        f(&got["cubicOvershoot"]) < 1e-6,
+        "{}",
+        got["cubicOvershoot"]
+    );
+    assert_eq!(got["cubicNan"], serde_json::json!([null, true, true]));
+    assert!(f(&got["rgbFlat"]) < 1e-9);
+
+    // Shoreline: with the elevation guide every sample is pure land or pure sea colour and
+    // matches the sign of the bicubic elevation; without it the coast is a muddy blend. The
+    // z = 0 contour moves smoothly (a small fraction of a cell per step).
+    assert_eq!(got["shoreline"], serde_json::json!([0, 0, true, true]));
+    assert!(
+        f(&got["coastJump"]) < 0.25,
+        "coast contour jumps {}",
+        got["coastJump"]
+    );
+    assert_eq!(got["viewShoreline"], serde_json::json!([true, true, true]));
+
+    // Probe readouts are the stored cell value bit for bit.
+    assert_eq!(got["probeExact"], true);
+
+    // Worlds: preset first, then run id token, then signature fields, else Earth.
+    assert_eq!(
+        got["planets"],
+        serde_json::json!([
+            "mars", "venus", "europa", "aether", "aether", "europa", "earth", "earth", "Earth"
+        ])
+    );
+    let limb = &got["limb"];
+    let c = |k: &str, i: usize| f(&limb[k][i]);
+    for k in ["earth", "mars", "venus", "europa", "aether"] {
+        assert_eq!(limb[format!("{k}Halo")], true, "{k} halo stops");
+    }
+    // Rust-orange Mars, golden-amber Venus, icy-cyan Europa, violet Aether against sapphire Earth.
+    assert!(
+        c("mars", 0) > c("earth", 0) && c("mars", 2) < c("earth", 2),
+        "{limb}"
+    );
+    assert!(
+        c("venus", 0) > c("mars", 0) && c("venus", 1) > c("mars", 1),
+        "{limb}"
+    );
+    assert!(
+        c("europa", 1) / c("europa", 2) > c("earth", 1) / c("earth", 2),
+        "{limb}"
+    );
+    assert!(
+        c("aether", 2) > c("aether", 1)
+            && c("aether", 0) > c("earth", 0)
+            && c("aether", 1) < c("earth", 1),
+        "{limb}"
+    );
+
+    // Plate graph: neighbour table is local and mutual; links join same-class neighbours only,
+    // cross cube edges, keep a ring as one thin connected line, and never include interior cells.
+    let pl = &got["plates"];
+    assert_eq!(pl["nbOk"], true);
+    assert_eq!(pl["linkOk"], true);
+    assert_eq!(pl["crossFace"], true);
+    assert_eq!(pl["ridgeComponents"], 1, "{pl}");
+    assert!(f(&pl["ridgeLinkRatio"]) < 1.3, "staircase links {pl}");
+    assert_eq!(pl["interiorNodes"], 0);
+    assert_eq!(pl["loneIsolated"], true);
+    assert_eq!(pl["classes"], serde_json::json!([-1, 0, 1, -1, -1, 2]));
+    assert_eq!(pl["grades"], serde_json::json!([0, 1, 2]));
+    assert_eq!(pl["cached"], true);
+
+    // Overlay: Plates on strokes class colours with an additive glow; off strokes none; the
+    // raster beneath is identical either way; a malformed plane is ignored.
+    let ov = &got["overlay"];
+    assert_eq!(ov["rasterSame"], true);
+    assert_eq!(ov["off"], false);
+    assert_eq!(ov["on"], serde_json::json!([true, true, true]));
+    assert_eq!(ov["offAgain"], false);
+    assert_eq!(ov["glow"], true);
+    assert_eq!(ov["riftDashOnlyWhenPresent"], true);
+    assert_eq!(ov["badShapeIgnored"], true);
     let _ = fs::remove_dir_all(&dir);
 }

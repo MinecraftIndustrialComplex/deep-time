@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 // Workbench controller: schema bootstrap, run and epoch switching, layer selection, projection
 // switching, map pick -> locate -> probe + slice synchronisation, error banners, the
-// Geological Time Player, and launching / following live simulation jobs.
+// Geological Time Player, the Plates boundary overlay, per-world globe looks, and launching /
+// following live simulation jobs.
 
 import { ApiClient } from "./api_client.js";
 import { fmt, isRgb8 } from "./colormaps.js";
 import { DiffPanel, FailuresPanel } from "./diff_and_failures.js";
 import { el, setChildren } from "./dom.js";
+import { planetLook, resolvePlanet } from "./planets.js";
 import { formatElapsed, jobPhrase, NewRunDialog } from "./run_launcher.js";
 import { SlicerView } from "./slicer_view.js";
 import { cachedLoad, LruCache, TimePlayer } from "./time_player.js";
@@ -24,6 +26,9 @@ const SUMMARY_CACHE = 256;
 const ELEVATION = "surface.elevation_m";
 /** Stored packed sRGB satellite plane. */
 const SATELLITE = "climate.satellite_rgb";
+/** Stored plate boundary codes and plate speed drawn by the Plates overlay. */
+const BOUNDARY = "tectonics.boundary_class";
+const PLATE_SPEED = "tectonics.speed_m_s";
 /** Layers that get terrain and bathymetry hillshade when Relief is on, with their preset. */
 const RELIEF_LAYERS = { elevation_m: "overlay", bathymetry_m: "overlay", shaded_relief: "relief", satellite_rgb: "satellite" };
 /** Stored planes preferred over a layer's catalog dependencies when the snapshot has them. */
@@ -64,6 +69,8 @@ class Workbench {
     this.layerPinned = false;
     this.smooth = true;
     this.relief = true;
+    this.plates = false;
+    this.planet = "earth";
   }
 
   // -------------------------------------------------------------------------------------------
@@ -158,12 +165,14 @@ class Workbench {
     if (this.hashState.view) this.setMode(this.hashState.view);
     this.setSmooth(p.get("smooth") !== "0");
     this.setRelief(p.get("relief") !== "0");
+    this.setPlates(p.get("plates") === "1");
   }
 
   writeHash() {
     const p = new URLSearchParams({ run: this.runId || "", epoch: String(this.epoch ?? ""), layer: this.layerKey, view: this.viewport.mode });
     if (!this.smooth) p.set("smooth", "0");
     if (!this.relief) p.set("relief", "0");
+    if (this.plates) p.set("plates", "1");
     history.replaceState(null, "", `#${p}`);
   }
 
@@ -177,6 +186,13 @@ class Workbench {
     this.relief = on;
     $("opt-relief").checked = on;
     this.viewport.setAtmosphere(on);
+  }
+
+  setPlates(on) {
+    this.plates = on;
+    $("opt-plates").checked = on;
+    $("plates-legend").hidden = !on;
+    if (!on) this.viewport.setPlates(null);
   }
 
   wireControls() {
@@ -216,6 +232,13 @@ class Workbench {
     $("opt-smooth").addEventListener("change", () => {
       this.setSmooth($("opt-smooth").checked);
       this.writeHash();
+      // Smooth true colour follows the elevation shoreline, which may need loading.
+      if (this.summary) this.selectLayer(this.layerKey).catch((e) => this.error(e, "layer"));
+    });
+    $("opt-plates").addEventListener("change", () => {
+      this.setPlates($("opt-plates").checked);
+      this.writeHash();
+      if (this.summary) this.selectLayer(this.layerKey).catch((e) => this.error(e, "layer"));
     });
     $("opt-relief").addEventListener("change", () => {
       this.setRelief($("opt-relief").checked);
@@ -293,8 +316,11 @@ class Workbench {
     this.summary = summary;
     this.player.setSummary(summary);
     this.slicer.setMaterials(summary.materials);
-    $("epoch-info").textContent = `${summary.era}  t ${fmt(summary.sim_time_s, "s")}  N ${summary.face_res}  ` +
-      `${summary.cell_count} cells  ${summary.event_count} events  planet ${summary.planet_id.slice(0, 12)}`;
+    const job = this.jobs.find((j) => j.run_id === runId);
+    this.planet = resolvePlanet({ preset: job ? job.preset : null, runId, fields: summary.fields });
+    this.viewport.setPlanet(this.planet);
+    $("epoch-info").textContent = `${planetLook(this.planet).label}  ${summary.era}  t ${fmt(summary.sim_time_s, "s")}  ` +
+      `N ${summary.face_res}  ${summary.cell_count} cells  ${summary.event_count} events  planet ${summary.planet_id.slice(0, 12)}`;
     if (!light) {
       this.diff.setFields(summary.fields, ELEVATION);
       this.diff.preset(runId, epoch);
@@ -333,7 +359,13 @@ class Workbench {
         const f = backingIn(s, layer);
         const loads = [];
         if (f) loads.push(this.planeOf(runId, epoch, f.name));
-        if (this.wantsRelief(layer) && hasPlane(s, ELEVATION)) loads.push(this.planeOf(runId, epoch, ELEVATION));
+        if ((this.wantsRelief(layer) || this.wantsShoreline(layer)) && hasPlane(s, ELEVATION)) {
+          loads.push(this.planeOf(runId, epoch, ELEVATION));
+        }
+        if (this.plates && hasPlane(s, BOUNDARY)) {
+          loads.push(this.planeOf(runId, epoch, BOUNDARY));
+          if (hasPlane(s, PLATE_SPEED)) loads.push(this.planeOf(runId, epoch, PLATE_SPEED));
+        }
         return Promise.all(loads);
       })
       .catch(() => {});
@@ -342,6 +374,32 @@ class Workbench {
   /** Whether `layer` is drawn with hillshade (shaded relief always is). */
   wantsRelief(layer) {
     return layer.key in RELIEF_LAYERS && (this.relief || layer.key === "shaded_relief");
+  }
+
+  /** Whether `layer` is true colour drawn against the elevation shoreline (Smooth on). */
+  wantsShoreline(layer) {
+    return this.smooth && layer.key === "satellite_rgb";
+  }
+
+  /**
+   * Plate overlay planes of the current epoch: { boundary, speed, faceRes } or null when Plates
+   * is off or the snapshot stores no boundary codes. The legend says which.
+   */
+  async platesOf() {
+    if (!this.plates) return null;
+    if (!hasPlane(this.summary, BOUNDARY)) {
+      $("plates-note").textContent = `no ${BOUNDARY} in this snapshot`;
+      return null;
+    }
+    const [b, sp] = await Promise.all([
+      this.plane(BOUNDARY),
+      hasPlane(this.summary, PLATE_SPEED) ? this.plane(PLATE_SPEED).catch(() => null) : null,
+    ]);
+    $("plates-note").textContent = sp ? "glow: boundary speed" : "";
+    return {
+      boundary: b.values, faceRes: b.face_res,
+      speed: sp && sp.face_res === b.face_res ? sp.values : null,
+    };
   }
 
   /** Stored field backing a layer in this snapshot, or null. */
@@ -399,21 +457,33 @@ class Workbench {
     this.writeHash();
     const f = this.backing(layer);
     const sub = `#${layer.id} ${layer.key}  ${GROUP_TITLES[layer.group] || layer.group}  diff ${layer.diff}`;
+    const seq = this.seq;
+    // The overlay is an enhancement: a failed load leaves the map without plate lines.
+    const platesLoad = this.platesOf().catch((e) => {
+      $("plates-note").textContent = `plates unavailable: ${e.message}`;
+      return null;
+    });
     if (!f) {
+      const plates = await platesLoad;
+      if (seq !== this.seq || this.layerKey !== layer.key) return;
+      this.viewport.setPlates(plates);
       this.showSource(null, {
         title: layer.title, sub,
         note: `Not stored in this snapshot: none of [${layer.dependencies.join(", ")}] has a dense plane at epoch ${this.epoch}. Nothing is substituted.`,
       });
       return;
     }
-    const seq = this.seq;
     const relief = this.wantsRelief(layer) && hasPlane(this.summary, ELEVATION);
-    const [p, elev] = await Promise.all([
+    const shoreline = this.wantsShoreline(layer) && hasPlane(this.summary, ELEVATION);
+    const [p, elev, plates] = await Promise.all([
       this.plane(f.name),
-      // Hillshade is an enhancement: a failed elevation load leaves the layer unshaded.
-      relief ? this.plane(ELEVATION).catch(() => null) : null,
+      // Hillshade and the shoreline guide are enhancements: a failed elevation load leaves the
+      // layer unshaded and its coast bicubic.
+      relief || shoreline ? this.plane(ELEVATION).catch(() => null) : null,
+      platesLoad,
     ]);
     if (seq !== this.seq || this.layerKey !== layer.key) return;
+    this.viewport.setPlates(plates);
     // Decided by the served plane, never the layer alone: a fallback source is not packed sRGB.
     const rgb = isRgb8(p);
     let kind = rgb ? "rgb" : p.diff === "categorical_exact" ? "categorical" : p.diff === "angle_wrap_rad" ? "angle" : "continuous";
@@ -442,13 +512,16 @@ class Workbench {
       min = this.lockedRange.min;
       max = this.lockedRange.max;
     }
-    const reliefSrc = elev && elev.face_res && elev.values
+    const hasElev = !!(elev && elev.face_res && elev.values);
+    const reliefSrc = relief && hasElev
       ? { values: elev.values, faceRes: elev.face_res, preset: RELIEF_LAYERS[layer.key] }
       : null;
+    const shorelineSrc = shoreline && hasElev && rgb ? { values: elev.values, faceRes: elev.face_res } : null;
+    if (shorelineSrc) derived += "  shoreline z = 0 from surface.elevation_m";
     this.showSource(
       {
         values, faceRes: p.face_res, key: `${layer.key} ${p.field}`, unit: p.si_unit, kind, min, max,
-        label: layer.title, relief: reliefSrc,
+        label: layer.title, relief: reliefSrc, shoreline: shorelineSrc,
       },
       { title: layer.title, sub: `${sub}  source ${p.field} (${p.dtype}, ${p.non_finite_cells} non-finite)${derived}`, note },
     );

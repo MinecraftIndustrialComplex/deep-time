@@ -143,6 +143,16 @@ select:focus, input:focus, button:focus-visible { outline: 1px solid var(--accen
   border: 1px solid var(--line); padding: 5px 8px; border-radius: 4px; font-size: 12px;
 }
 .legend canvas { width: 320px; height: 12px; border: 1px solid var(--line-2); image-rendering: pixelated; }
+.legend[hidden] { display: none; }
+.plates-legend { gap: 10px; }
+.plates-legend .pl-title { font-weight: 600; color: var(--text); }
+.pl-item { display: inline-flex; align-items: center; gap: 5px; color: var(--text); }
+.sw { display: inline-block; width: 16px; height: 3px; border-radius: 2px; }
+.sw-ridge { background: #ff7a1a; box-shadow: 0 0 5px #ff7a1a; }
+.sw-rift { background: repeating-linear-gradient(90deg, #ff4e2e 0 5px, transparent 5px 8px); box-shadow: 0 0 5px #ff4e2e; }
+.sw-trench { background: #34c4ff; box-shadow: 0 0 5px #34c4ff; }
+.sw-transform { background: #b278ff; box-shadow: 0 0 5px #b278ff; }
+.sw-collision { background: #ffbe3a; box-shadow: 0 0 5px #ffbe3a; }
 .hud .readout { background: rgba(10, 13, 18, 0.82); border: 1px solid var(--line); padding: 4px 8px; border-radius: 4px; color: var(--text); }
 
 /* ---------------------------------------------------------------- inspector */

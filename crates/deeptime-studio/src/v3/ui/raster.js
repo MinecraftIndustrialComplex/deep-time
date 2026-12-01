@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 // Allocation-free cubed-sphere raster sampling and terrain hillshade for the map renderer.
 //
-// Smooth sampling is bilinear between cell centres in equiangular face coordinates (xi, eta)
-// over a padded copy of the plane: each face carries a one-cell ghost ring resampled from the
-// neighbouring faces at the exact extended positions, so interpolation stays continuous across
-// all twelve cube edges and the inner loop is four direct reads. Discrete planes
+// Smooth sampling runs between cell centres in equiangular face coordinates (xi, eta) over a
+// padded copy of the plane: each face carries a ghost ring (one cell for bilinear, two for
+// bicubic) resampled from the neighbouring faces at the exact extended positions, so
+// interpolation stays continuous across all twelve cube edges and the inner loop is direct reads.
+// Bicubic is Catmull-Rom (cubic Hermite with centred tangents) clamped to the range of the four
+// nearest cells: smooth (C1) where the data is smooth, and it never rings past a cliff or a
+// coastline step, so it adds no new extrema and no false shorelines. Discrete planes
 // (categorical codes, mismatch masks, cyclic angles) are never blended: callers read them with
 // nearestCell only, whatever the Smooth toggle says.
+//
+// Shoreline: true-colour planes are drawn against the bicubic elevation surface. A pixel is land
+// when the interpolated surface.elevation_m is at or above 0 m, and near the coast its colour is
+// blended only from cells on the same side, so land and sea meet along the smooth z = 0 contour
+// with no brown-blue halo. Probe values never go through any of this: they read the stored cell.
 //
 // Hillshade: each cell gets a surface gradient (east, north) in metres per cell spacing from
 // central differences over its four face neighbours (ghost ring across face edges), solved in
@@ -39,18 +47,22 @@ export const RELIEF_PRESETS = {
 const ghostMaps = new Map();
 const dirTables = new Map();
 
+/** Ghost ring width of the padded planes read by bicubic and bicubicRgbInto. */
+export const CUBIC_RING = 2;
+
 /**
- * Padded resampling map of a face_res = n plane. Each face gets an (n + 2)^2 grid of cell-centre
- * samples: entries (i + 1, j + 1) for i, j in [-1, n]. Interior entries are the cell itself. Ghost
- * entries (the ring at -1 and n, corners included) are the plane bilinearly resampled at the
- * exact extended position just across the edge, read from the neighbouring face's own cells.
- * Returns { cells: Int32Array(4 per entry), weights: Float64Array(4 per entry), dirs:
- * Float64Array(3 per entry) unit direction of each entry }.
+ * Padded resampling map of a face_res = n plane with a ghost ring `ring` cells wide. Each face
+ * gets an (n + 2 ring)^2 grid of cell-centre samples: entries (i + ring, j + ring) for i, j in
+ * [-ring, n + ring - 1]. Interior entries are the cell itself. Ghost entries (corners included)
+ * are the plane bilinearly resampled at the exact extended position across the edge, read from
+ * the neighbouring face's own cells. Returns { cells: Int32Array(4 per entry), weights:
+ * Float64Array(4 per entry), dirs: Float64Array(3 per entry) unit direction of each entry }.
  */
-export function ghostMap(n) {
-  let g = ghostMaps.get(n);
+export function ghostMap(n, ring = 1) {
+  const key = `${n}|${ring}`;
+  let g = ghostMaps.get(key);
   if (g) return g;
-  const m = n + 2;
+  const m = n + 2 * ring;
   const count = 6 * m * m;
   const cells = new Int32Array(count * 4);
   const weights = new Float64Array(count * 4);
@@ -60,8 +72,8 @@ export function ghostMap(n) {
     for (let pj = 0; pj < m; pj++) {
       for (let pi = 0; pi < m; pi++) {
         const e = (f * m + pj) * m + pi;
-        const i = pi - 1;
-        const j = pj - 1;
+        const i = pi - ring;
+        const j = pj - ring;
         const d = faceXiEtaToDir(f, -1 + ((i + 0.5) * 2) / n, -1 + ((j + 0.5) * 2) / n);
         dirs[e * 3] = d[0];
         dirs[e * 3 + 1] = d[1];
@@ -93,17 +105,18 @@ export function ghostMap(n) {
     }
   }
   g = { cells, weights, dirs };
-  ghostMaps.set(n, g);
+  ghostMaps.set(key, g);
   return g;
 }
 
 /**
- * Padded copy of a per-cell plane (see ghostMap) with `channels` interleaved values per cell.
- * Non-finite contributions to a ghost are dropped and the rest renormalised (NaN if none).
+ * Padded copy of a per-cell plane (see ghostMap) with `channels` interleaved values per cell and
+ * a ghost ring `ring` cells wide (1 for bilinear, CUBIC_RING for bicubic). Non-finite
+ * contributions to a ghost are dropped and the rest renormalised (NaN if none).
  */
-export function padPlane(values, n, channels = 1) {
-  const g = ghostMap(n);
-  const m = n + 2;
+export function padPlane(values, n, channels = 1, ring = 1) {
+  const g = ghostMap(n, ring);
+  const m = n + 2 * ring;
   const count = 6 * m * m;
   const out = new Float64Array(count * channels);
   for (let e = 0; e < count; e++) {
@@ -238,6 +251,225 @@ export function bilinearRgbInto(padded, n, face, xi, eta, out, o) {
   for (let c = 0; c < 3; c++) {
     out[o + c] = padded[c00 + c] * w00 + padded[c10 + c] * w10 + padded[c01 + c] * w01 + padded[c11 + c] * w11;
   }
+}
+
+// Catmull-Rom weights of the four taps around a sample at fraction t past tap 1 (module scratch:
+// the render loop is single threaded and these never escape a call).
+const WX = new Float64Array(4);
+const WY = new Float64Array(4);
+
+/** Catmull-Rom (cubic Hermite, centred tangents) tap weights at t in [0, 1) into w[0..3]. */
+export function catmullRomWeights(t, w) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  w[0] = 0.5 * (-t3 + 2 * t2 - t);
+  w[1] = 0.5 * (3 * t3 - 5 * t2 + 2);
+  w[2] = 0.5 * (-3 * t3 + 4 * t2 + t);
+  w[3] = 0.5 * (t3 - t2);
+}
+
+/**
+ * Bicubic (Catmull-Rom) sample at (face, xi, eta) of a padded plane from
+ * padPlane(values, n, 1, CUBIC_RING), clamped to the range of the four nearest cells so it never
+ * overshoots a step. Exact on fields linear in cell index. When any of the 16 taps is non-finite
+ * it falls back to the renormalised bilinear rule of `bilinear` (NaN when the nearest cell is).
+ */
+export function bicubic(padded, n, face, xi, eta) {
+  const m = n + 4;
+  const fx = (xi + 1) * 0.5 * n - 0.5;
+  const fy = (eta + 1) * 0.5 * n - 0.5;
+  const i0 = Math.floor(fx);
+  const j0 = Math.floor(fy);
+  const tx = fx - i0;
+  const ty = fy - j0;
+  // Tap (i0 - 1, j0 - 1) sits at padded column i0 + 1 and row j0 + 1 of the face.
+  const b = (face * m + j0 + 1) * m + i0 + 1;
+  const r0 = b + m + 1;
+  const v00 = padded[r0];
+  const v10 = padded[r0 + 1];
+  const v01 = padded[r0 + m];
+  const v11 = padded[r0 + m + 1];
+  const near = tx < 0.5 ? (ty < 0.5 ? v00 : v01) : ty < 0.5 ? v10 : v11;
+  if (!Number.isFinite(near)) return NaN;
+  catmullRomWeights(tx, WX);
+  catmullRomWeights(ty, WY);
+  let s = 0;
+  for (let q = 0; q < 4; q++) {
+    const r = b + q * m;
+    s += (padded[r] * WX[0] + padded[r + 1] * WX[1] + padded[r + 2] * WX[2] + padded[r + 3] * WX[3]) * WY[q];
+  }
+  if (Number.isFinite(s)) {
+    const lo = Math.min(v00, v10, v01, v11);
+    const hi = Math.max(v00, v10, v01, v11);
+    return s < lo ? lo : s > hi ? hi : s;
+  }
+  const w00 = (1 - tx) * (1 - ty);
+  const w10 = tx * (1 - ty);
+  const w01 = (1 - tx) * ty;
+  const w11 = tx * ty;
+  let a = 0;
+  let w = 0;
+  if (Number.isFinite(v00)) { a += v00 * w00; w += w00; }
+  if (Number.isFinite(v10)) { a += v10 * w10; w += w10; }
+  if (Number.isFinite(v01)) { a += v01 * w01; w += w01; }
+  if (Number.isFinite(v11)) { a += v11 * w11; w += w11; }
+  return a / w;
+}
+
+/**
+ * Bicubic (Catmull-Rom) blend at (face, xi, eta) of a padded 3-channel colour plane from
+ * padPlane(rgb, n, 3, CUBIC_RING) into out[o..o + 2], each channel clamped to the range of the
+ * four nearest cells (no ringing halos around bright ice or dark ocean).
+ */
+export function bicubicRgbInto(padded, n, face, xi, eta, out, o) {
+  const m = n + 4;
+  const fx = (xi + 1) * 0.5 * n - 0.5;
+  const fy = (eta + 1) * 0.5 * n - 0.5;
+  const i0 = Math.floor(fx);
+  const j0 = Math.floor(fy);
+  catmullRomWeights(fx - i0, WX);
+  catmullRomWeights(fy - j0, WY);
+  const b = (face * m + j0 + 1) * m + i0 + 1;
+  const r0 = b + m + 1;
+  for (let c = 0; c < 3; c++) {
+    let s = 0;
+    for (let q = 0; q < 4; q++) {
+      const r = (b + q * m) * 3 + c;
+      s += (padded[r] * WX[0] + padded[r + 3] * WX[1] + padded[r + 6] * WX[2] + padded[r + 9] * WX[3]) * WY[q];
+    }
+    const a = padded[r0 * 3 + c];
+    const bb = padded[(r0 + 1) * 3 + c];
+    const cc = padded[(r0 + m) * 3 + c];
+    const dd = padded[(r0 + m + 1) * 3 + c];
+    const lo = Math.min(a, bb, cc, dd);
+    const hi = Math.max(a, bb, cc, dd);
+    out[o + c] = s < lo ? lo : s > hi ? hi : s;
+  }
+}
+
+/** Side of a padded elevation entry: 1 land (z >= 0 m), 0 sea, 2 no data. */
+export const SIDE_SEA = 0;
+export const SIDE_LAND = 1;
+export const SIDE_NONE = 2;
+
+/**
+ * Shoreline guide of an elevation plane on face_res = n: { n, elev: padded elevation
+ * (CUBIC_RING), side: Uint8Array side of every padded entry }. Built once per plane.
+ */
+export function shorelineGuide(elev, n) {
+  const padded = padPlane(elev, n, 1, CUBIC_RING);
+  const side = new Uint8Array(padded.length);
+  for (let e = 0; e < padded.length; e++) {
+    const z = padded[e];
+    side[e] = Number.isFinite(z) ? (z >= 0 ? SIDE_LAND : SIDE_SEA) : SIDE_NONE;
+  }
+  return { n, elev: padded, side };
+}
+
+/**
+ * Padded 3-channel colour plane (ring CUBIC_RING) whose ghost entries blend only neighbouring
+ * cells on the entry's own side of the shoreline `guide` (built from `elev`, same n), so a coast
+ * that crosses a cube edge gets no mixed land and sea ghost colours. An entry with no same-side
+ * contributor keeps the plain blend. Interior entries are the cells themselves.
+ */
+export function padRgbBySide(rgb, n, guide, elev) {
+  const g = ghostMap(n, CUBIC_RING);
+  const count = g.weights.length / 4;
+  const out = new Float64Array(count * 3);
+  for (let e = 0; e < count; e++) {
+    const want = guide.side[e];
+    let r = 0;
+    let gg = 0;
+    let b = 0;
+    let w = 0;
+    let ar = 0;
+    let ag = 0;
+    let ab = 0;
+    let aw = 0;
+    for (let k = 0; k < 4; k++) {
+      const wk = g.weights[e * 4 + k];
+      if (wk === 0) continue;
+      const c = g.cells[e * 4 + k];
+      ar += rgb[c * 3] * wk;
+      ag += rgb[c * 3 + 1] * wk;
+      ab += rgb[c * 3 + 2] * wk;
+      aw += wk;
+      const z = elev[c];
+      const side = Number.isFinite(z) ? (z >= 0 ? SIDE_LAND : SIDE_SEA) : SIDE_NONE;
+      if (side !== want) continue;
+      r += rgb[c * 3] * wk;
+      gg += rgb[c * 3 + 1] * wk;
+      b += rgb[c * 3 + 2] * wk;
+      w += wk;
+    }
+    if (w > 0) {
+      out[e * 3] = r / w;
+      out[e * 3 + 1] = gg / w;
+      out[e * 3 + 2] = b / w;
+    } else {
+      out[e * 3] = ar / aw;
+      out[e * 3 + 1] = ag / aw;
+      out[e * 3 + 2] = ab / aw;
+    }
+  }
+  return out;
+}
+
+/**
+ * Shoreline-aware true colour at (face, xi, eta) into out[o..o + 2]. The pixel's side is the
+ * sign of the bicubic elevation there. Away from the coast (all 16 taps on that side) the colour
+ * is bicubic; within a cell of the coast it is the bilinear blend of only the same-side cells
+ * among the four nearest, so colour never bleeds across the z = 0 contour. `paddedRgb` (from
+ * padRgbBySide) and `guide` share face_res n. Returns the interpolated elevation (NaN where there is none).
+ */
+export function shorelineRgbInto(paddedRgb, guide, n, face, xi, eta, out, o) {
+  const z = bicubic(guide.elev, n, face, xi, eta);
+  if (!Number.isFinite(z)) {
+    bicubicRgbInto(paddedRgb, n, face, xi, eta, out, o);
+    return z;
+  }
+  const want = z >= 0 ? SIDE_LAND : SIDE_SEA;
+  const m = n + 4;
+  const fx = (xi + 1) * 0.5 * n - 0.5;
+  const fy = (eta + 1) * 0.5 * n - 0.5;
+  const i0 = Math.floor(fx);
+  const j0 = Math.floor(fy);
+  const b = (face * m + j0 + 1) * m + i0 + 1;
+  const side = guide.side;
+  let mixed = false;
+  for (let q = 0; q < 4 && !mixed; q++) {
+    const r = b + q * m;
+    mixed = side[r] !== want || side[r + 1] !== want || side[r + 2] !== want || side[r + 3] !== want;
+  }
+  if (!mixed) {
+    bicubicRgbInto(paddedRgb, n, face, xi, eta, out, o);
+    return z;
+  }
+  const tx = fx - i0;
+  const ty = fy - j0;
+  const r0 = b + m + 1;
+  const e00 = r0;
+  const e10 = r0 + 1;
+  const e01 = r0 + m;
+  const e11 = r0 + m + 1;
+  const w00 = side[e00] === want ? (1 - tx) * (1 - ty) : 0;
+  const w10 = side[e10] === want ? tx * (1 - ty) : 0;
+  const w01 = side[e01] === want ? (1 - tx) * ty : 0;
+  const w11 = side[e11] === want ? tx * ty : 0;
+  const w = w00 + w10 + w01 + w11;
+  if (w <= 0) {
+    // Only reachable on a degenerate tie: take the nearest cell as stored.
+    const e = tx < 0.5 ? (ty < 0.5 ? e00 : e01) : ty < 0.5 ? e10 : e11;
+    out[o] = paddedRgb[e * 3];
+    out[o + 1] = paddedRgb[e * 3 + 1];
+    out[o + 2] = paddedRgb[e * 3 + 2];
+    return z;
+  }
+  for (let c = 0; c < 3; c++) {
+    out[o + c] = (paddedRgb[e00 * 3 + c] * w00 + paddedRgb[e10 * 3 + c] * w10
+      + paddedRgb[e01 * 3 + c] * w01 + paddedRgb[e11 * 3 + c] * w11) / w;
+  }
+  return z;
 }
 
 /** Unpacks a packed 24-bit sRGB value (r << 16) | (g << 8) | b into out[o..o + 2]. */

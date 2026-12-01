@@ -32,8 +32,9 @@
       <button data-mode="equirect">Equirect</button>
     </div>
     <div class="seg toggles" role="group" aria-label="render options">
-      <label class="tgl" title="bilinear between cell centres for continuous and true-color planes; categorical and mask planes always show exact cells"><input id="opt-smooth" type="checkbox" checked> Smooth</label>
-      <label class="tgl" title="terrain and bathymetry hillshade from surface.elevation_m (sun NW, 45 deg) plus the globe's atmospheric limb"><input id="opt-relief" type="checkbox" checked> Relief</label>
+      <label class="tgl" title="bicubic between cell centres for continuous and true-color planes, with true color split along the smooth z = 0 shoreline; categorical and mask planes always show exact cells"><input id="opt-smooth" type="checkbox" checked> Smooth</label>
+      <label class="tgl" title="terrain and bathymetry hillshade from surface.elevation_m (sun NW, 45 deg) plus the globe's atmospheric limb, tinted per world"><input id="opt-relief" type="checkbox" checked> Relief</label>
+      <label class="tgl" title="plate boundaries from tectonics.boundary_class drawn over any layer: ridges, rifts, trenches, transforms and collision orogens; glow grows with tectonics.speed_m_s"><input id="opt-plates" type="checkbox"> Plates</label>
     </div>
     <label class="field"><span>realization</span>
       <select id="proj">
@@ -89,6 +90,15 @@
             <canvas id="colorbar" width="320" height="12"></canvas>
             <span id="cb-hi" class="mono"></span>
             <span id="cb-meta" class="dim mono"></span>
+          </div>
+          <div id="plates-legend" class="legend plates-legend" hidden>
+            <span class="pl-title">Plates</span>
+            <span class="pl-item"><i class="sw sw-ridge"></i>Ridge</span>
+            <span class="pl-item"><i class="sw sw-rift"></i>Rift</span>
+            <span class="pl-item"><i class="sw sw-trench"></i>Trench</span>
+            <span class="pl-item"><i class="sw sw-transform"></i>Transform</span>
+            <span class="pl-item"><i class="sw sw-collision"></i>Collision orogen</span>
+            <span id="plates-note" class="dim mono"></span>
           </div>
           <div id="cursor" class="readout mono">move over the map</div>
         </div>
