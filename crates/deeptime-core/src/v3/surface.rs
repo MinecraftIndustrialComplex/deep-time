@@ -365,20 +365,20 @@ pub fn climate_stage(
             optical_depth,
         } => gray(ctx, st, &planet, &cal, new_land, bond_albedo, optical_depth)?,
     }
-    // Macro-era ice caps: Nye perfectly plastic profile on glaciated land, only where surface
-    // water exists to build ice.
+    // Macro-era ice sheets: the perfectly plastic Nye (1952) profile of every contiguous ice
+    // sheet, only where surface water exists to build ice.
     let hyd = &ctx.params.hydrology;
     let g = body.gravity_m_s2;
-    st.surface.ice_m = (0..n)
-        .map(|c| {
-            if hyd.surface_water_kg > 0.0 && st.climate.glaciated[c] && !st.surface.ocean[c] {
-                let half = 0.5 * ctx.mesh.cell_spacing_m(c);
-                (2.0 * hyd.ice_yield_stress_pa * half / (hyd.densities.ice_kg_m3 * g)).sqrt()
-            } else {
-                0.0
-            }
-        })
+    let iced: Vec<bool> = (0..n)
+        .map(|c| hyd.surface_water_kg > 0.0 && st.climate.glaciated[c] && !st.surface.ocean[c])
         .collect();
+    st.surface.ice_m = nye_ice_sheets(
+        &ctx.mesh,
+        &iced,
+        hyd.ice_yield_stress_pa,
+        hyd.densities.ice_kg_m3,
+        g,
+    );
     log.metric(
         "climate",
         "global_mean_t_k",
@@ -388,6 +388,72 @@ pub fn climate_stage(
     log.digest("climate", "mean_temp_k", &st.climate.mean_temp_k)?;
     log.digest("climate", "precip_m_s", &st.climate.precip_m_s)?;
     Ok(cal)
+}
+
+/// Ice thickness (m) of the contiguous ice sheets covering the `iced` cells.
+///
+/// A perfectly plastic ice sheet of basal yield stress `tau` stands at
+/// `H(x) = sqrt(2 tau x / (rho_i g))` a distance `x` inside its margin (Nye 1952). The margin of
+/// every sheet lies half way between an iced cell and its nearest ice-free neighbour; each
+/// iced cell carries the mean of the profile over its own width `h` at its centre's distance
+/// `d` from the margin, `sqrt(2 tau / (rho_i g)) * (2/3) ((d + h/2)^1.5 - (d - h/2)^1.5) / h`
+/// (with `d - h/2` floored at zero). The volume of a sheet therefore converges with
+/// resolution: a sheet is thin at its edges and thick only in its interior, instead of every
+/// glaciated cell carrying the centre thickness of a cap one cell wide.
+fn nye_ice_sheets(
+    mesh: &deeptime_kernel::mesh::CubedSphere,
+    iced: &[bool],
+    tau_pa: f64,
+    rho_ice: f64,
+    g: f64,
+) -> Vec<f64> {
+    let n = mesh.cell_count();
+    if !iced.iter().any(|&b| b) {
+        return vec![0.0; n];
+    }
+    // Multi-source Dijkstra from the ice-free cells over the stencil graph (deterministic: the
+    // heap orders by distance, then cell index).
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap = std::collections::BinaryHeap::new();
+    for c in 0..n {
+        if !iced[c] {
+            dist[c] = 0.0;
+            heap.push(std::cmp::Reverse((0u64, c)));
+        }
+    }
+    let key = |d: f64| d.to_bits();
+    while let Some(std::cmp::Reverse((dk, c))) = heap.pop() {
+        let d = f64::from_bits(dk);
+        if d > dist[c] {
+            continue;
+        }
+        for &j in &mesh.stencil_of(c)[1..] {
+            let j = j as usize;
+            let step = deeptime_kernel::mesh::dot3(mesh.pos[c], mesh.pos[j])
+                .clamp(-1.0, 1.0)
+                .acos()
+                * mesh.radius_m();
+            let nd = d + step;
+            if nd < dist[j] {
+                dist[j] = nd;
+                heap.push(std::cmp::Reverse((key(nd), j)));
+            }
+        }
+    }
+    let scale = (2.0 * tau_pa / (rho_ice * g)).sqrt();
+    (0..n)
+        .map(|c| {
+            if !iced[c] || !dist[c].is_finite() {
+                return 0.0;
+            }
+            let h = mesh.cell_spacing_m(c);
+            // Distance of the cell centre from the margin, half way to the ice-free centre.
+            let d = (dist[c] - 0.5 * h).max(0.5 * h);
+            let hi = d + 0.5 * h;
+            let lo = (d - 0.5 * h).max(0.0);
+            scale * (2.0 / 3.0) * (hi.powf(1.5) - lo.powf(1.5)) / h
+        })
+        .collect()
 }
 
 fn two_tier(
@@ -554,7 +620,14 @@ fn two_tier(
     c.pet_m_yr = sweep.annual_pet_mm.iter().map(|mm| mm * 1e-3).collect();
     c.aridity = sweep.aridity.clone();
     c.koppen = sweep.koppen.iter().map(|&k| k as u16).collect();
-    c.glaciated = sweep.glaciated.clone();
+    // Glaciation is an inception criterion on the ice-free bed: land whose bed rises above
+    // the equilibrium-line altitude accumulates ice. Testing the ice surface instead made every
+    // cell that was ever glaciated stand on its own cap, high enough to keep itself above the
+    // ELA whatever the climate did (a one-way ratchet whose height, and so whose sea-level
+    // drawdown, grew with the cell size).
+    c.glaciated = (0..n)
+        .map(|i| c.land_frac[i] >= 0.5 && elev[i] > sweep.ela_m[i])
+        .collect();
     c.wind_east_m_s = (0..n)
         .map(|i| winds.iter().map(|w| w[i][0]).sum::<f64>() / 12.0)
         .collect();

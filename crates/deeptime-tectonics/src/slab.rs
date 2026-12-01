@@ -5,9 +5,10 @@
 //! area). It evolves as
 //!
 //! ```text
-//! dS/dt = F_feed - S (max(v_free, v_conv) / l_um + b / tau_breakoff) + N_nucleation
-//! F_feed = dm'(entering) * v_conv * l_c / A_c * phi_ocean * w_established   (thermal deficit inflow)
-//! N      = (m_seed / h) / tau_nuc * clamp(drive / yield - 1, 0, 1) * contrast * (1 - w_established)
+//! dS/dt = F - S (max(v_free, v_conv) / l_um + b / tau_breakoff)
+//! F     = dm'(entering) * v_conv * l_c / A_c * phi_ocean * w_sub      (thermal deficit inflow)
+//! w_sub = max(w_established, w_fail)
+//! w_fail = clamp(drive / yield - 1, 0, 1) * contrast
 //! ```
 //!
 //! with `l_um` the slab length that hangs in the upper mantle and `v_free = l_um / tau_sink` the
@@ -17,13 +18,20 @@
 //! is bounded by the length of slab the upper mantle can hold, not by how fast the plate already
 //! moves, and the pull and convergence feedback has a finite plate speed.
 //!
-//! with `h` the cell spacing, `l_c` the trench length attributed to the cell, `A_c` its area,
-//! `phi_ocean` a ramp on the entering column's net negative
-//! buoyancy, `b` a ramp on its positive buoyancy (continental crust arriving: break-off), and
-//! `w_established = S / (S + m_seed / h)` (a slab is fed only where it already hangs). Nucleation
-//! is a continuous stress-plus-buoyancy criterion: no hazard draws. The slab pulls the
-//! subducting plate with `eff * g * S` per unit area, keeps its trench weak through the
-//! megathrust strength, and hands its sinking mass to the mantle as a cold sink flux.
+//! `l_c` is the trench length attributed to the cell, `A_c` its area, `phi_ocean` a ramp on the
+//! entering column's net negative buoyancy, `b` a ramp on its positive buoyancy (continental
+//! crust arriving: break-off), and `w_established = S / (S + m_seed / h)` with `h` the cell
+//! spacing.
+//!
+//! A slab gains mass only by consuming lithosphere that actually converges into its trench
+//! (`v_conv > 0`): the converging plate subducts where a slab already hangs (`w_established`) or
+//! where the margin fails under its unsupported edge load plus compression (`w_fail`, the
+//! subduction initiation criterion; no hazard draws). A margin that fails without converging
+//! adds nothing, and the slab of a trench that stops converging sinks away, so a slab never
+//! pulls on a margin that is not subducting. The slab pulls the subducting plate with
+//! `eff * g * S` per unit area (applied to the plate behind its weak trench), keeps its trench
+//! weak through the megathrust strength, and hands its sinking mass to the mantle as a cold sink
+//! flux.
 #![allow(clippy::needless_range_loop)] // Index loops mirror the per-cell field notation.
 
 use crate::grad::GradientOperator;
@@ -33,11 +41,20 @@ use serde::{Deserialize, Serialize};
 
 pub const SECONDS_PER_MYR: f64 = 3.155_76e13;
 
+/// Largest number of trench-zone cells a slab pull crosses on its way to the subducting plate
+/// (see [`SlabState::pull_rhs`]).
+pub const PULL_TRANSMISSION_HOPS: usize = 3;
+
 /// Physical parameters of the slab state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlabParams {
-    /// Upper-mantle residence time of slab mass sinking freely (s); `l_um / v_sink` (660 km at
-    /// 6 cm/yr is about 11 Myr).
+    /// Residence time of slab mass in the upper mantle once its trench stops feeding it (s),
+    /// `l_um / v_free`. An attached slab descends with its plate (a conveyor at
+    /// `max(v_free, v_conv)`), so it keeps its upper-mantle length at any convergence above
+    /// `v_free` and drains only when its trench stalls. 100 Myr (`v_free` about 0.7 cm/yr): a
+    /// slab of a slowly converging trench still hangs to 660 km and pulls (it rolls back rather
+    /// than thinning), while a detached or starved slab sinks out over the 10s of Myr its trench
+    /// takes to die.
     pub tau_sink_s: f64,
     /// Slab length hanging in the upper mantle (m): the 660 km transition depth along the slab
     /// dip. A slab fed faster than `l_um / tau_sink` descends at the feed rate.
@@ -45,20 +62,33 @@ pub struct SlabParams {
     pub upper_mantle_slab_length_m: f64,
     /// Break-off e-folding time once buoyant material enters the trench (s).
     pub tau_breakoff_s: f64,
-    /// Slab line density created by one nucleation (kg/m): a stub of about 150 km of 50 Myr
-    /// lithosphere.
+    /// Slab line density at which a trench counts as half established (kg/m): a stub of about
+    /// 150 km of 50 Myr lithosphere.
     pub nucleation_seed_kg_m: f64,
-    /// Nucleation time scale (s).
-    pub nucleation_time_s: f64,
     /// Net mass-deficit scale over which the oceanic feed switches on (kg/m^2).
     pub feed_buoyancy_scale_kg_m2: f64,
     /// Positive-buoyancy scale over which break-off switches on (kg/m^2).
     pub breakoff_buoyancy_scale_kg_m2: f64,
-    /// Across-cell buoyancy contrast at which nucleation reaches full rate (kg/m^2).
+    /// Across-cell buoyancy contrast at which a failing margin subducts at the full rate
+    /// (kg/m^2).
     pub nucleation_contrast_scale_kg_m2: f64,
-    /// Fraction of slab weight transmitted to the plate as pull (Conrad & Lithgow-Bertelloni
-    /// 2002 window 0.1 to 1, calibrated).
+    /// Fraction of slab weight transmitted to a plate at rest as pull (Conrad &
+    /// Lithgow-Bertelloni 2002 window 0.1 to 1; 0.36 with the 12 cm/yr terminal speed
+    /// reproduces the NNR-MORVEL56 speeds of the slab-pulled plates).
     pub pull_efficiency: f64,
+    /// Terminal descent speed of an attached slab (m/s): the convergence rate at which the
+    /// mantle's viscous resistance to the slab's descent takes up its whole transmitted weight
+    /// (Conrad & Hager 1999). The pull a slab transmits to its plate falls linearly from
+    /// `pull_efficiency g S` at rest to zero at this rate, so slab-driven plates have a finite
+    /// speed however small they are.
+    #[serde(default = "default_terminal_speed_m_s")]
+    pub terminal_speed_m_s: f64,
+    /// Fraction of slab weight that draws the overriding plate toward the trench (slab suction:
+    /// the mantle flow a sinking slab drives drags both plates toward it, Conrad &
+    /// Lithgow-Bertelloni 2002). Pull and suction are an internal force pair of the plate and
+    /// slab system.
+    #[serde(default = "default_suction_efficiency")]
+    pub suction_efficiency: f64,
     /// Arc front distance from the trench (m), where the slab reaches about 110 km depth.
     pub arc_distance_m: f64,
     /// Back-arc reach behind the arc front (m).
@@ -69,18 +99,27 @@ fn default_upper_mantle_slab_length_m() -> f64 {
     660_000.0
 }
 
+fn default_suction_efficiency() -> f64 {
+    0.05
+}
+
+fn default_terminal_speed_m_s() -> f64 {
+    12.0 * 0.01 / 3.155_76e7
+}
+
 impl Default for SlabParams {
     fn default() -> Self {
         Self {
-            tau_sink_s: 10.0 * SECONDS_PER_MYR,
+            tau_sink_s: 100.0 * SECONDS_PER_MYR,
             upper_mantle_slab_length_m: default_upper_mantle_slab_length_m(),
             tau_breakoff_s: 2.0 * SECONDS_PER_MYR,
             nucleation_seed_kg_m: 9.0e11,
-            nucleation_time_s: 2.0 * SECONDS_PER_MYR,
             feed_buoyancy_scale_kg_m2: 1.0e6,
             breakoff_buoyancy_scale_kg_m2: 1.0e6,
             nucleation_contrast_scale_kg_m2: 5.0e6,
-            pull_efficiency: 0.15,
+            pull_efficiency: 0.36,
+            terminal_speed_m_s: default_terminal_speed_m_s(),
+            suction_efficiency: default_suction_efficiency(),
             arc_distance_m: 200_000.0,
             backarc_reach_m: 600_000.0,
         }
@@ -97,7 +136,6 @@ impl SlabParams {
             ),
             ("tau_breakoff_s", self.tau_breakoff_s),
             ("nucleation_seed_kg_m", self.nucleation_seed_kg_m),
-            ("nucleation_time_s", self.nucleation_time_s),
             ("feed_buoyancy_scale_kg_m2", self.feed_buoyancy_scale_kg_m2),
             (
                 "breakoff_buoyancy_scale_kg_m2",
@@ -108,6 +146,7 @@ impl SlabParams {
                 self.nucleation_contrast_scale_kg_m2,
             ),
             ("pull_efficiency", self.pull_efficiency),
+            ("terminal_speed_m_s", self.terminal_speed_m_s),
             ("arc_distance_m", self.arc_distance_m),
             ("backarc_reach_m", self.backarc_reach_m),
         ];
@@ -117,6 +156,12 @@ impl SlabParams {
                     "SlabParams.{name} must be finite > 0, got {v}"
                 )));
             }
+        }
+        if !(self.suction_efficiency.is_finite() && self.suction_efficiency >= 0.0) {
+            return Err(DeepTimeError::invalid_config(format!(
+                "SlabParams.suction_efficiency must be finite >= 0, got {}",
+                self.suction_efficiency
+            )));
         }
         Ok(())
     }
@@ -299,6 +344,15 @@ impl SlabState {
             .sum()
     }
 
+    /// Share `min(S / S_seed, 1)` of the lithosphere converging into cell `c` that goes down an
+    /// existing slab: a trench whose slab holds at least one seed line density consumes all of
+    /// its converging oceanic lithosphere (the plate has nowhere else to go), a thinner remnant
+    /// only its share.
+    pub fn subducting_weight(&self, mesh: &CubedSphere, params: &SlabParams, c: usize) -> f64 {
+        let est = params.established_kg_m2(mesh.cell_spacing_m(c));
+        (self.s_kg_m2[c] / est).min(1.0)
+    }
+
     /// Established-slab weight `S / (S + S_seed)` in `[0, 1)`.
     pub fn presence(&self, mesh: &CubedSphere, params: &SlabParams, c: usize) -> f64 {
         let s = self.s_kg_m2[c];
@@ -352,28 +406,24 @@ impl SlabState {
         Ok(())
     }
 
-    /// Nucleation rate (kg m^-2 s^-1) at cell `c` for the given forcing.
-    /// Nucleation fades as `1 - w_established`: it starts slabs, the feed then sustains them.
-    pub fn nucleation_rate(
-        &self,
-        mesh: &CubedSphere,
-        params: &SlabParams,
-        f: &SlabForcing,
-        c: usize,
-    ) -> f64 {
+    /// Subduction-initiation weight `w_fail = clamp(drive / yield - 1, 0, 1) * contrast` in
+    /// `[0, 1]` of the margin at cell `c`: the share of the lithosphere converging into a cell
+    /// without a slab that fails and starts to subduct. Zero without a lateral buoyancy contrast
+    /// (no polarity to subduct with).
+    pub fn failure_weight(f: &SlabForcing, c: usize) -> f64 {
         if norm3(f.nucleation_dir[c]) == 0.0 {
             return 0.0;
         }
         let excess = (f.nucleation_drive_n_m[c] / f.yield_strength_n_m[c] - 1.0).clamp(0.0, 1.0);
-        let contrast = f.nucleation_contrast[c].clamp(0.0, 1.0);
-        params.established_kg_m2(mesh.cell_spacing_m(c)) / params.nucleation_time_s
-            * excess
-            * contrast
-            * (1.0 - self.presence(mesh, params, c))
+        excess * f.nucleation_contrast[c].clamp(0.0, 1.0)
     }
 
     /// Advances `S` by `dt_s` with the exact exponential integrator of the linear decay at
     /// frozen sources, updates polarity, and returns the mass ledger of the step.
+    ///
+    /// The thermal-deficit inflow `dm' v_conv l_c / A_c phi_ocean` of converging lithosphere
+    /// enters the slab with weight `w_sub = max(w_established, w_fail)`. The part carried by an
+    /// established slab is booked as fed, the part a failing margin adds beyond it as nucleated.
     pub fn step(
         &mut self,
         mesh: &CubedSphere,
@@ -401,17 +451,16 @@ impl SlabState {
             let phi_ocean = (net / params.feed_buoyancy_scale_kg_m2).clamp(0.0, 1.0);
             let b = (-net / params.breakoff_buoyancy_scale_kg_m2).clamp(0.0, 1.0);
             let conv = f.convergence_m_s[c].max(0.0);
-            let w_est = self.presence(mesh, params, c);
-            let feed = f.entering_thermal_deficit_kg_m2[c].max(0.0) * conv * f.trench_length_m[c]
-                / a
-                * phi_ocean
-                * w_est;
-            let feed = if norm3(f.feed_dir[c]) > 0.0 {
-                feed
+            let inflow = if norm3(f.feed_dir[c]) > 0.0 {
+                f.entering_thermal_deficit_kg_m2[c].max(0.0) * conv * f.trench_length_m[c] / a
+                    * phi_ocean
             } else {
                 0.0
             };
-            let nuc = self.nucleation_rate(mesh, params, f, c);
+            let w_est = self.subducting_weight(mesh, params, c);
+            let w_sub = w_est.max(Self::failure_weight(f, c));
+            let feed = inflow * w_est;
+            let nuc = inflow * (w_sub - w_est);
             if nuc > 0.0 {
                 rep.nucleating_cells += 1;
             }
@@ -433,11 +482,10 @@ impl SlabState {
             rep.nucleated_kg += nucleated;
             rep.sunk_kg += sunk;
             self.sink_rate_kg_m2_s[c] = sunk / (a * dt_s);
-            // Polarity: mass-weighted blend of surviving slab and new material directions.
+            // Polarity: mass-weighted blend of the surviving slab and the entering material.
             let p = mesh.pos[c];
             let mut dir = scale3(self.polarity_dir[c], s0 * decay);
-            dir = add3(dir, scale3(f.feed_dir[c], feed * dt_s));
-            dir = add3(dir, scale3(f.nucleation_dir[c], nuc * dt_s));
+            dir = add3(dir, scale3(f.feed_dir[c], src * dt_s));
             let t = sub3(dir, scale3(p, dot3(dir, p)));
             let nt = norm3(t);
             self.polarity_dir[c] = if s1 > 0.0 && nt > 0.0 {
@@ -451,8 +499,22 @@ impl SlabState {
         Ok(rep)
     }
 
-    /// Slab-pull force in kernel dof layout (N): `eff * g * S * area` along the polarity, half
-    /// at the slab cell and half spread over its subducting-side stencil neighbours.
+    /// Slab-pull force in kernel dof layout (N): `eff * g * S * area` along the polarity, applied
+    /// to the subducting plate behind the trench.
+    ///
+    /// The slab hangs from the edge of the subducting plate and pulls it through the slab, not
+    /// through the megathrust: the trench zone (every cell that carries a slab of this polarity)
+    /// is the weak plate boundary between the subducting and the overriding plate (damage plus
+    /// megathrust weakening), so a pull loaded onto it would mostly shear the trench cells past
+    /// their neighbours instead of moving the plate whose lithosphere sinks. The pull of a slab
+    /// cell therefore travels upstream (against its polarity) through the trench zone and loads
+    /// the first plate cells behind it: at each hop it is spread over the stencil neighbours on
+    /// the subducting side (weights `max(-u . polarity, 0)`), each neighbour keeps the share
+    /// `1 - w` and passes on `w = min(S / S_seed, 1)` when it carries a slab of the same polarity
+    /// itself, and whatever is still in transit after [`PULL_TRANSMISSION_HOPS`] hops loads the
+    /// last cells reached. A slab cell without any subducting-side neighbour keeps its own pull.
+    /// The sheet solve uses [`Self::pull_rhs_through`], which also passes the pull through
+    /// damaged plate-boundary cells.
     pub fn pull_rhs(
         &self,
         mesh: &CubedSphere,
@@ -461,37 +523,95 @@ impl SlabState {
         gravity_m_s2: f64,
     ) -> DeepTimeResult<Vec<f64>> {
         let n = mesh.cell_count();
+        self.pull_rhs_through(mesh, grad, params, gravity_m_s2, &vec![0.0; n])
+    }
+
+    /// As [`Self::pull_rhs`], with the pull also travelling through weakened plate-boundary
+    /// cells: a cell passes on `max(w, weakness)` of what reaches it, where `weakness` in
+    /// `[0, 1)` is its fractional loss of yield strength (damage and megathrust weakening), so
+    /// the pull loads the intact subducting plate rather than the faults around the trench.
+    pub fn pull_rhs_through(
+        &self,
+        mesh: &CubedSphere,
+        grad: &GradientOperator,
+        params: &SlabParams,
+        gravity_m_s2: f64,
+        weakness: &[f64],
+    ) -> DeepTimeResult<Vec<f64>> {
+        let n = mesh.cell_count();
         self.validate(n)?;
+        if weakness.len() != n {
+            return Err(DeepTimeError::invalid_config(
+                "pull_rhs_through: weakness does not match the mesh",
+            ));
+        }
         let mut rhs = vec![0.0; 2 * n];
+        // Pass-through share of each cell for a pull of polarity `p`.
+        let pass = |j: usize, p: [f64; 3]| -> f64 {
+            let slab = if dot3(self.polarity_dir[j], p) > 0.0 {
+                self.subducting_weight(mesh, params, j)
+            } else {
+                0.0
+            };
+            slab.max(weakness[j].clamp(0.0, 1.0))
+        };
+        let mut frontier: Vec<(usize, f64)> = Vec::new();
+        let mut next: Vec<(usize, f64)> = Vec::new();
         for c in 0..n {
             let s = self.s_kg_m2[c];
             let p = self.polarity_dir[c];
             if s <= 0.0 || norm3(p) == 0.0 {
                 continue;
             }
-            let force = scale3(
-                p,
-                params.pull_efficiency * gravity_m_s2 * s * mesh.area_m2[c],
-            );
-            let pl = mesh.tangent_from_3d(c, p);
-            let nbrs = grad.neighbors(c);
-            let weights: Vec<f64> = nbrs
-                .iter()
-                .map(|(_, u, _)| (-(u[0] * pl[0] + u[1] * pl[1])).max(0.0))
-                .collect();
-            let wsum: f64 = weights.iter().sum();
-            let self_share = if wsum > 0.0 { 0.5 } else { 1.0 };
-            let mut put = |cell: usize, share: f64| {
-                let t = mesh.tangent_from_3d(cell, scale3(force, share));
-                rhs[2 * cell] += t[0];
-                rhs[2 * cell + 1] += t[1];
-            };
-            put(c, self_share);
-            if wsum > 0.0 {
-                for ((s, _, _), w) in nbrs.iter().zip(&weights) {
-                    if *w > 0.0 {
-                        put(*s as usize, 0.5 * w / wsum);
+            let weight = gravity_m_s2 * s * mesh.area_m2[c];
+            // Pull: along the polarity, loaded upstream on the subducting plate. Suction: against
+            // the polarity, loaded downstream on the overriding plate.
+            for (eff, side) in [
+                (params.pull_efficiency, -1.0),
+                (-params.suction_efficiency, 1.0),
+            ] {
+                if eff == 0.0 {
+                    continue;
+                }
+                let force = scale3(p, eff * weight);
+                let mut put = |cell: usize, share: f64| {
+                    let t = mesh.tangent_from_3d(cell, scale3(force, share));
+                    rhs[2 * cell] += t[0];
+                    rhs[2 * cell + 1] += t[1];
+                };
+                frontier.clear();
+                frontier.push((c, 1.0));
+                for hop in 0..=PULL_TRANSMISSION_HOPS {
+                    next.clear();
+                    for &(cell, share) in &frontier {
+                        let pl = mesh.tangent_from_3d(cell, p);
+                        let nbrs = grad.neighbors(cell);
+                        let wsum: f64 = nbrs
+                            .iter()
+                            .map(|(_, u, _)| (side * (u[0] * pl[0] + u[1] * pl[1])).max(0.0))
+                            .sum();
+                        if wsum <= 0.0 || hop == PULL_TRANSMISSION_HOPS {
+                            put(cell, share);
+                            continue;
+                        }
+                        for (j, u, _) in nbrs {
+                            let w = (side * (u[0] * pl[0] + u[1] * pl[1])).max(0.0);
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let j = *j as usize;
+                            let sj = share * w / wsum;
+                            let through = pass(j, p);
+                            put(j, sj * (1.0 - through));
+                            if through > 0.0 {
+                                next.push((j, sj * through));
+                            }
+                        }
                     }
+                    if next.is_empty() {
+                        break;
+                    }
+                    std::mem::swap(&mut frontier, &mut next);
                 }
             }
         }

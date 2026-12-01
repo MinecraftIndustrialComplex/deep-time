@@ -553,6 +553,16 @@ pub(crate) fn walin_overturning_with(
             out.upwell_m3_s[c] = psi * weight(c) / wsum;
             source[c] = out.upwell_m3_s[c] - out.sink_m3_s[c];
         }
+        // The basin's upwelling returns exactly its sinking: the last member takes the rounding
+        // residual of the others (summed in the order the Neumann compatibility check sums
+        // them), so a basin whose cells nearly balance one by one does not fail the check on
+        // round-off of the much larger gross fluxes.
+        if let Some((&last, rest)) = members.split_last() {
+            let partial: f64 = rest.iter().map(|&c| source[c as usize]).sum();
+            let last = last as usize;
+            source[last] = -partial;
+            out.upwell_m3_s[last] = source[last] + out.sink_m3_s[last];
+        }
     }
     if source.iter().all(|&s| s == 0.0) {
         return Ok(out);

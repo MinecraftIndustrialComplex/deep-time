@@ -14,9 +14,9 @@
 //! log-space under-relaxed Picard iteration. Area creation and destruction happen at the trench
 //! through the weak megathrust and the slab sink, not through an oceanic `lambda_r` discount.
 //!
-//! Damage is slip-based crack-band damage: `D += eps_p * dx * dt / D_c` (slip across a band of
-//! one cell width `dx`, so grid independent) followed by thermal healing `D *= exp(-dt /
-//! tau_heal)`. Strength weakens as `f(D) = 1 - (1 - f_min) min(D, 1)`. The slip is frictional:
+//! Damage is slip-based crack-band damage, `dD/dt = (1 - D) eps_p dx / D_c - D / tau_heal`
+//! (slip across a band of one cell width `dx`, so grid independent, with thermal healing),
+//! integrated exactly over each step. Strength weakens as `f(D) = 1 - (1 - f_min) min(D, 1)`. The slip is frictional:
 //! `eps_p` is the plastic part of the strain rate (`SheetSolution::plastic_strain_rate_s`), so
 //! the ductile creep of plate interiors builds no faults and damage localizes on the yielding
 //! bands that become plate boundaries.
@@ -29,7 +29,7 @@ use deeptime_kernel::column::{ColumnInput, ColumnModel};
 use deeptime_kernel::mesh::{CubedSphere, cross3, scale3};
 use deeptime_kernel::solver::{
     LinearSolver, Preconditioner, PreconditionerKind, SolveReport, SolverConfig, SpdMatrix,
-    assemble_viscous_sheet, gpe_force_rhs,
+    assemble_scalar_laplacian, assemble_viscous_sheet, gpe_force_rhs,
 };
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 use deeptime_runtime::{CancelToken, Executor};
@@ -84,6 +84,22 @@ impl DamageParams {
 
 /// Advances slip damage over `dt_s` with slip strain rates `eps_ii_s`.
 ///
+/// Damage is the weakened fraction of the band: each critical slip `D_c` destroys the same
+/// fraction of the remaining intact strength while thermal healing restores it, so
+///
+/// ```text
+/// dD/dt = (1 - D) r - D / tau_heal,   r = eps_p dx / D_c
+/// ```
+///
+/// with `eps_p dx` the slip rate across a band one cell `dx` wide (grid independent). At the
+/// slip rate of the step this is linear in `D` and is integrated exactly:
+/// `D(dt) = D* + (D0 - D*) exp(-(r + 1 / tau_heal) dt)` with the steady damage
+/// `D* = r / (r + 1 / tau_heal)`. `D` stays in `[0, 1]`, a band that keeps slipping holds the
+/// damage its slip rate sustains (independent of the step length), and a band that stops
+/// slipping heals as `exp(-t / tau_heal)`. (Saturating over the step and then healing over the
+/// whole step instead capped an actively slipping band at `exp(-dt / tau_heal)`, about 0.9 at
+/// 5 Myr steps, which left every plate boundary several times stronger than its slip sustains.)
+///
 /// Pass the frictional slip rate `SheetSolution::plastic_strain_rate_s` (as `TectonicModel`
 /// does): ductile creep is not fault slip, and feeding the total `eps_II` damages slowly creeping
 /// plate interiors everywhere instead of localizing plate boundaries.
@@ -106,9 +122,8 @@ pub fn damage_step(
             "damage_step: dt must be finite > 0, got {dt_s}"
         )));
     }
-    let heal = (-dt_s / params.heal_time_s).exp();
+    let heal_rate = 1.0 / params.heal_time_s;
     for c in 0..n {
-        let slip = eps_ii_s[c] * mesh.cell_spacing_m(c) * dt_s;
         if !(0.0..=1.0).contains(&damage[c]) {
             return Err(DeepTimeError::numerical_divergence(
                 "tectonics.damage",
@@ -116,12 +131,10 @@ pub fn damage_step(
                 format!("damage at cell {c} is {} outside [0, 1]", damage[c]),
             ));
         }
-        // Damage is the weakened fraction of the band: each critical slip `D_c` destroys the
-        // same fraction of the remaining intact strength, so `D` saturates smoothly at 1 and a
-        // band that stops slipping heals over `heal_time_s`. (Linear accumulation without
-        // saturation reached `D` of order 1e3 at plate speeds, which never heals and leaves the
-        // whole lid permanently weak.)
-        let d = (1.0 - (1.0 - damage[c]) * (-slip / params.critical_slip_m).exp()) * heal;
+        let r = eps_ii_s[c].max(0.0) * mesh.cell_spacing_m(c) / params.critical_slip_m;
+        let rate = r + heal_rate;
+        let steady = r / rate;
+        let d = steady + (damage[c] - steady) * (-rate * dt_s).exp();
         if !(d.is_finite() && (0.0..=1.0).contains(&d)) {
             return Err(DeepTimeError::numerical_divergence(
                 "tectonics.damage",
@@ -173,11 +186,19 @@ pub struct SheetParams {
     ///
     /// Buoyancy-driven channel flow of the shell under the plates,
     /// `beta = alpha rho_m g D^3 / (12 eta_a)`: with `D` = 300 km and an asthenosphere of
-    /// `eta_a` about `5e19` Pa s, `beta` is about `4e-5`, so a 100 K anomaly varying over 2,500 km
-    /// drives a basal flow of about 5 cm/yr.
+    /// `eta_a` about `2.3e19` Pa s, `beta` is about `9.5e-5`, so a 100 K anomaly varying over
+    /// 2,500 km drives a basal flow of about 12 cm/yr before the low-pass of
+    /// [`SheetParams::mantle_flow_filter_length_m`].
     pub mantle_flow_m2_s_k: f64,
     /// Megathrust trench line strength (N/m), about `1e12`.
     pub megathrust_strength_n_m: f64,
+    /// Length `L` of the Helmholtz low-pass on the mantle anomaly that drives the basal flow
+    /// ([`mantle_flow_filter`], m). The flow then answers an anomaly of wavenumber `k` as
+    /// `beta k / (1 + L^2 k^2)`, the shape of the Stokes response of a convecting layer: it peaks
+    /// at the wavelength `2 pi L`, so about 1,000 km puts the strongest flow at whole-mantle
+    /// convection scales (about 6,300 km, degree 6), while the narrow cold anomaly of a slab
+    /// draws only a broad, weak inflow instead of a grid-scale jet.
+    pub mantle_flow_filter_length_m: f64,
     /// Time step of the semi-implicit thickness term (s); `0` for an instantaneous solve.
     pub semi_implicit_dt_s: f64,
     pub picard_max_iters: usize,
@@ -202,13 +223,14 @@ impl SheetParams {
     pub fn earth_like(yield_stress_pa: f64) -> Self {
         Self {
             yield_stress_pa,
-            eta_bar_min_pa_s_m: 1.0e24,
+            eta_bar_min_pa_s_m: 1.0e25,
             eta_bar_max_pa_s_m: 1.0e29,
             reference_strain_rate_s: 1.0e-15,
             strain_rate_floor_s: 1.0e-21,
             basal_drag_pa_s_m: 5.0e14,
-            mantle_flow_m2_s_k: 4.0e-5,
+            mantle_flow_m2_s_k: 9.5e-5,
             megathrust_strength_n_m: 1.0e12,
+            mantle_flow_filter_length_m: 1_000_000.0,
             semi_implicit_dt_s: 0.0,
             picard_max_iters: 60,
             picard_rel_tol: 2.0e-3,
@@ -217,8 +239,9 @@ impl SheetParams {
             linear_rel_tol: 1.0e-8,
             linear_max_iters: 4_000,
             damage: DamageParams {
-                critical_slip_m: 10_000.0,
-                ..DamageParams::default()
+                critical_slip_m: 60_000.0,
+                min_strength_factor: 0.05,
+                heal_time_s: 50.0 * SECONDS_PER_MYR,
             },
             slab: SlabParams::default(),
         }
@@ -250,6 +273,8 @@ impl SheetParams {
             || self.linear_max_iters == 0
             || !(self.semi_implicit_dt_s.is_finite() && self.semi_implicit_dt_s >= 0.0)
             || !self.mantle_flow_m2_s_k.is_finite()
+            || !(self.mantle_flow_filter_length_m.is_finite()
+                && self.mantle_flow_filter_length_m >= 0.0)
         {
             return Err(DeepTimeError::invalid_config(format!(
                 "inconsistent SheetParams {self:?}"
@@ -568,6 +593,156 @@ pub fn yield_strengths(
     (eff, intact)
 }
 
+/// Fractional loss of yield strength `1 - S_y,eff / S_y,intact` per cell, in `[0, 1)`.
+pub fn weakness_of(yield_eff: &[f64], yield_intact: &[f64]) -> Vec<f64> {
+    yield_eff
+        .iter()
+        .zip(yield_intact)
+        .map(|(e, i)| {
+            if *i > 0.0 {
+                (1.0 - e / i).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// GPE force of the sheet in its difference form (N, kernel dof layout):
+/// `F_c = (D^T Gamma)_c - Gamma_c (D^T 1)_c`.
+///
+/// Only lateral GPE differences push the lithosphere, so the force of a uniform `Gamma` must
+/// vanish. The kernel's `gpe_force_rhs` (`D^T Gamma`, the exact adjoint of the cell divergence)
+/// does not annihilate constants at the cube edges and corners, where the planar dual
+/// triangles do not close the divergence theorem on the sphere: its column sums `D^T 1` are of
+/// order `1e-3 h` there. Applied to the absolute depth-integrated GPE (about `2.6e15` N/m on
+/// Earth, a level with no physical meaning) that defect is a spurious force of several times
+/// the real ridge push at every corner cell (median error 49 % at `N = 8`, up to 7x at
+/// `N = 16`) which drives grid-scale microplates there. Subtracting each cell's own level
+/// removes it exactly for constant `Gamma` and leaves a first-order-accurate gradient force
+/// (median error 0.5 % at `N = 16`, at most 12 % at the corners, for linear `Gamma`).
+pub fn gpe_force(mesh: &CubedSphere, gamma_n_m: &[f64]) -> DeepTimeResult<Vec<f64>> {
+    let n = mesh.cell_count();
+    let mut f = gpe_force_rhs(mesh, gamma_n_m)?;
+    let closure = gpe_force_rhs(mesh, &vec![1.0; n])?;
+    for c in 0..n {
+        f[2 * c] -= gamma_n_m[c] * closure[2 * c];
+        f[2 * c + 1] -= gamma_n_m[c] * closure[2 * c + 1];
+    }
+    Ok(f)
+}
+
+/// Helmholtz low-pass `(1 - L^2 lap) dT_f = dT` of the mantle anomaly that drives the basal
+/// flow `v_b = -beta grad(dT_f)`.
+///
+/// A buoyancy anomaly drives mantle flow through the viscous Stokes response of the mantle
+/// beneath the plates, which spreads every anomaly over the depth of the flowing layer: an
+/// anomaly much narrower than that depth (a slab's cold sheet, a plume stem) drives a flow that
+/// scales with its width squared, not one that grows with its sharpness as the raw gradient
+/// does. Applying `-beta grad` to the unfiltered grid-scale anomaly dragged the few cells next
+/// to every slab at tens of cm/yr. The filter keeps the planform-scale flow (wavelengths well
+/// above `L`) and removes the grid-scale spikes; `L = 0` disables it.
+pub fn mantle_flow_filter(
+    mesh: &CubedSphere,
+    delta_t_k: &[f64],
+    length_m: f64,
+) -> DeepTimeResult<Vec<f64>> {
+    let n = mesh.cell_count();
+    if delta_t_k.len() != n {
+        return Err(DeepTimeError::invalid_config(
+            "mantle_flow_filter: anomaly does not match the mesh",
+        ));
+    }
+    if !(length_m.is_finite() && length_m >= 0.0) {
+        return Err(DeepTimeError::invalid_config(format!(
+            "mantle flow filter length must be finite >= 0, got {length_m}"
+        )));
+    }
+    if length_m == 0.0 {
+        return Ok(delta_t_k.to_vec());
+    }
+    let lap = assemble_scalar_laplacian(mesh, &vec![length_m * length_m; n])?;
+    let area_ref = mesh.area_m2.iter().sum::<f64>() / n as f64;
+    let mut a = lap.csr().clone();
+    a.vals.iter_mut().for_each(|v| *v /= area_ref);
+    for (i, area) in mesh.area_m2.iter().enumerate() {
+        a.add(i, i as u32, area / area_ref)?;
+    }
+    let a = SpdMatrix::new(a, None)?;
+    let rhs: Vec<f64> = (0..n)
+        .map(|i| mesh.area_m2[i] * delta_t_k[i] / area_ref)
+        .collect();
+    let solver = LinearSolver::new(SolverConfig::new(STAGE, PreconditionerKind::Jacobi));
+    let (x, _) = solver.solve(&a, &rhs, Some(delta_t_k))?;
+    Ok(x)
+}
+
+/// The three body forces of the sheet in kernel dof layout (N), and the slab resistance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetForces {
+    /// GPE force ([`gpe_force`]).
+    pub gpe: Vec<f64>,
+    /// Slab pull on the subducting plates at rest ([`SlabState::pull_rhs_through`]).
+    pub slab: Vec<f64>,
+    /// Basal mantle traction `-c_b beta grad(delta_T_m) area`.
+    pub mantle: Vec<f64>,
+    /// Slab resistance drag per unit area of every cell (Pa s/m): `|F_pull,c| / (v_term A_c)`
+    /// on the plate cells a slab pulls, so the transmitted pull `F (1 - v / v_term)` falls to
+    /// zero as the plate approaches the slab's terminal descent speed.
+    pub slab_drag_pa_s_m: Vec<f64>,
+}
+
+impl SheetForces {
+    /// `gpe + slab + mantle`.
+    pub fn total(&self) -> Vec<f64> {
+        (0..self.gpe.len())
+            .map(|i| self.gpe[i] + self.slab[i] + self.mantle[i])
+            .collect()
+    }
+}
+
+/// Body forces of the sheet at the given column fields, damage and slab state.
+pub fn sheet_forces(
+    mesh: &CubedSphere,
+    grad: &GradientOperator,
+    params: &SheetParams,
+    fields: &ColumnFields,
+    damage: &[f64],
+    slab: &SlabState,
+) -> DeepTimeResult<SheetForces> {
+    let n = mesh.cell_count();
+    let (yield_eff, yield_intact) = yield_strengths(mesh, params, fields, damage, slab);
+    let weakness = weakness_of(&yield_eff, &yield_intact);
+    let gpe = gpe_force(mesh, &fields.gamma_n_m)?;
+    let slab_f = slab.pull_rhs_through(mesh, grad, &params.slab, fields.gravity_m_s2, &weakness)?;
+    let slab_drag_pa_s_m = (0..n)
+        .map(|c| {
+            slab_f[2 * c].hypot(slab_f[2 * c + 1])
+                / (params.slab.terminal_speed_m_s * mesh.area_m2[c])
+        })
+        .collect();
+    let mut mantle = vec![0.0; 2 * n];
+    if params.mantle_flow_m2_s_k != 0.0 {
+        let filtered = mantle_flow_filter(
+            mesh,
+            &fields.mantle_delta_t_k,
+            params.mantle_flow_filter_length_m,
+        )?;
+        let gt = grad.scalar_gradient(&filtered)?;
+        for c in 0..n {
+            let s = -params.mantle_flow_m2_s_k * params.basal_drag_pa_s_m * mesh.area_m2[c];
+            mantle[2 * c] = s * gt[c][0];
+            mantle[2 * c + 1] = s * gt[c][1];
+        }
+    }
+    Ok(SheetForces {
+        gpe,
+        slab: slab_f,
+        mantle,
+        slab_drag_pa_s_m,
+    })
+}
+
 fn check_finite(name: &str, v: &[f64], iter: usize) -> DeepTimeResult<()> {
     if let Some(i) = v.iter().position(|x| !x.is_finite()) {
         return Err(DeepTimeError::numerical_divergence(
@@ -730,27 +905,24 @@ fn solve_sheet_impl<L: SheetLinear>(
                 .clamp(params.eta_bar_min_pa_s_m, params.eta_bar_max_pa_s_m)
         })
         .collect();
-    let drag = vec![params.basal_drag_pa_s_m; n];
     let k_thick: Vec<f64> = fields
         .thickness_stiffness_pa_m
         .iter()
         .map(|k| k * params.semi_implicit_dt_s)
         .collect();
 
-    // Fixed right-hand side: GPE, slab pull, mantle traction.
-    let f_gpe = gpe_force_rhs(mesh, &fields.gamma_n_m)?;
-    let f_slab = slab.pull_rhs(mesh, grad, &params.slab, fields.gravity_m_s2)?;
-    let mut f_mantle = vec![0.0; 2 * n];
-    if params.mantle_flow_m2_s_k != 0.0 {
-        let gt = grad.scalar_gradient(&fields.mantle_delta_t_k)?;
-        for c in 0..n {
-            let s = -params.mantle_flow_m2_s_k * params.basal_drag_pa_s_m * mesh.area_m2[c];
-            f_mantle[2 * c] = s * gt[c][0];
-            f_mantle[2 * c + 1] = s * gt[c][1];
-        }
-    }
-    let rhs: Vec<f64> = (0..2 * n)
-        .map(|i| f_gpe[i] + f_slab[i] + f_mantle[i])
+    // Fixed right-hand side: GPE, slab pull, mantle traction; slab resistance joins the drag.
+    let forces = sheet_forces(mesh, grad, params, fields, damage, slab)?;
+    let rhs = forces.total();
+    let SheetForces {
+        gpe: f_gpe,
+        slab: f_slab,
+        mantle: f_mantle,
+        slab_drag_pa_s_m,
+    } = forces;
+    let drag: Vec<f64> = slab_drag_pa_s_m
+        .iter()
+        .map(|d| params.basal_drag_pa_s_m + d)
         .collect();
     check_finite("rhs", &rhs, 0)?;
 
