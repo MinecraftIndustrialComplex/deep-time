@@ -12,18 +12,31 @@
 //! itself holds one reference). Unpinned snapshots are recomputable from disk and are evicted in
 //! LRU order to make room. When pinned snapshots alone leave no room for a newly opened one,
 //! the request fails with `ResourceBudgetExceeded`; nothing is silently dropped or truncated.
+//!
+//! Rendered surface tiles (`GET .../tiles/{layer}/{z}/{x}/{y}.png`) have their own LRU cache of
+//! PNG bytes bounded by [`StudioStoreConfig::max_tile_cache_bytes`], keyed by run, epoch, the
+//! snapshot's planet id, layer and tile address ([`TileKey`]). Snapshots are immutable, so a
+//! cached tile is exactly the tile a fresh render would produce. The tile renderer's
+//! `MaterialEvaluator` is built once per cached snapshot and lives in that snapshot's cache entry
+//! ([`StudioStoreService::tile_evaluator`]): its reference to the snapshot does not pin it, and
+//! evicting the snapshot drops the evaluator with it. Its derived per-cell planes are not part
+//! of the snapshot byte estimate.
 
 use deeptime_format::v3::{ContainerProfile, ContainerStore, FailureBundle};
 use deeptime_model::{
     AnchoredHeader, CausalEvent, DeepTimeError, DeepTimeResult, FieldBuffer, FieldDesc,
     InteriorProfile, MaterialDef, PlanetId, ReadModel, StrataStack, StrataUnit,
 };
+use deeptime_synth::v3::MaterialEvaluator;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+/// Default byte budget of the rendered tile cache (PNG bytes of every cached tile).
+pub const DEFAULT_TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum byte length of a run identifier (one directory name under `runs_root`).
 pub const MAX_RUN_ID_LEN: usize = 128;
@@ -63,6 +76,9 @@ pub struct StudioStoreConfig {
     pub runs_root: PathBuf,
     /// Upper bound on the estimated bytes of all cached snapshots, pinned or not.
     pub max_cached_bytes: u64,
+    /// Upper bound on the PNG bytes of all cached surface tiles ([`DEFAULT_TILE_CACHE_BYTES`]
+    /// unless set with [`Self::with_tile_cache_bytes`]).
+    pub max_tile_cache_bytes: u64,
 }
 
 impl StudioStoreConfig {
@@ -70,8 +86,54 @@ impl StudioStoreConfig {
         Self {
             runs_root: runs_root.into(),
             max_cached_bytes,
+            max_tile_cache_bytes: DEFAULT_TILE_CACHE_BYTES,
         }
     }
+
+    /// Sets the tile cache byte budget.
+    pub fn with_tile_cache_bytes(mut self, bytes: u64) -> Self {
+        self.max_tile_cache_bytes = bytes;
+        self
+    }
+}
+
+/// Address of one cached surface tile.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TileKey {
+    pub run_id: String,
+    pub epoch: u64,
+    /// Hex planet id of the snapshot the tile was rendered from.
+    pub planet_id: String,
+    pub layer: &'static str,
+    pub z: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Tile cache occupancy and traffic since the service started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileCacheStats {
+    pub entries: usize,
+    pub cached_bytes: u64,
+    pub max_cached_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    /// Tiles served without being retained because one tile alone exceeds the budget.
+    pub uncached: u64,
+}
+
+#[derive(Default)]
+struct TileCache {
+    entries: HashMap<TileKey, (Arc<Vec<u8>>, u64)>,
+    total_bytes: u64,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    uncached: u64,
+    /// Planet id per open snapshot, so a tile lookup never rehashes a snapshot it has seen.
+    planet_ids: HashMap<(String, u64), (Weak<ReadModel>, String)>,
 }
 
 /// The subset of a v3 root manifest needed to list a container without decoding it.
@@ -128,11 +190,20 @@ struct Entry {
     model: Arc<ReadModel>,
     bytes: u64,
     last_used: u64,
+    /// Tile renderer built over `model` (it holds exactly one reference to it).
+    tile_evaluator: Option<Arc<MaterialEvaluator>>,
 }
 
 impl Entry {
+    /// Held by anyone but the cache: the cached tile evaluator's own reference does not count,
+    /// unless a request is using that evaluator.
     fn pinned(&self) -> bool {
-        Arc::strong_count(&self.model) > 1
+        let held = usize::from(self.tile_evaluator.is_some());
+        Arc::strong_count(&self.model) > 1 + held
+            || self
+                .tile_evaluator
+                .as_ref()
+                .is_some_and(|e| Arc::strong_count(e) > 1)
     }
 }
 
@@ -186,6 +257,7 @@ impl Lru {
 pub struct StudioStoreService {
     config: StudioStoreConfig,
     cache: Mutex<Lru>,
+    tiles: Mutex<TileCache>,
 }
 
 impl StudioStoreService {
@@ -207,9 +279,15 @@ impl StudioStoreService {
                 "max_cached_bytes must be > 0",
             ));
         }
+        if config.max_tile_cache_bytes == 0 {
+            return Err(DeepTimeError::invalid_config(
+                "max_tile_cache_bytes must be > 0",
+            ));
+        }
         Ok(Self {
             config,
             cache: Mutex::new(Lru::default()),
+            tiles: Mutex::new(TileCache::default()),
         })
     }
 
@@ -316,6 +394,7 @@ impl StudioStoreService {
                 model: model.clone(),
                 bytes,
                 last_used: tick,
+                tile_evaluator: None,
             },
         );
         Ok(model)
@@ -333,6 +412,135 @@ impl StudioStoreService {
                 .map(|e| e.bytes)
                 .sum(),
             max_cached_bytes: self.config.max_cached_bytes,
+        })
+    }
+
+    fn lock_tiles(&self) -> DeepTimeResult<MutexGuard<'_, TileCache>> {
+        self.tiles
+            .lock()
+            .map_err(|_| DeepTimeError::executor_failure("tile cache mutex poisoned"))
+    }
+
+    /// Hex planet id of an open snapshot of `(run_id, epoch)`, hashed once per loaded snapshot
+    /// (the hash runs with no lock held).
+    pub fn snapshot_planet_id(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        model: &Arc<ReadModel>,
+    ) -> DeepTimeResult<String> {
+        let key = (run_id.to_string(), epoch);
+        if let Some((weak, id)) = self.lock_tiles()?.planet_ids.get(&key)
+            && weak.upgrade().is_some_and(|m| Arc::ptr_eq(&m, model))
+        {
+            return Ok(id.clone());
+        }
+        let id = model.compute_planet_id().0.to_hex();
+        let mut tiles = self.lock_tiles()?;
+        // Forget snapshots that were dropped, so the table stays as small as the open set.
+        tiles.planet_ids.retain(|_, (w, _)| w.strong_count() > 0);
+        tiles
+            .planet_ids
+            .insert(key, (Arc::downgrade(model), id.clone()));
+        Ok(id)
+    }
+
+    /// The tile renderer of the snapshot `model` of `(run_id, epoch)`: the one cached in the
+    /// snapshot's cache entry, else `build()` (run with no lock held), which is then cached there
+    /// while that same snapshot is still cached.
+    pub fn tile_evaluator(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        model: &Arc<ReadModel>,
+        build: impl FnOnce() -> DeepTimeResult<MaterialEvaluator>,
+    ) -> DeepTimeResult<Arc<MaterialEvaluator>> {
+        let key = (run_id.to_string(), epoch);
+        {
+            let cache = self.lock()?;
+            if let Some(e) = cache.entries.get(&key)
+                && Arc::ptr_eq(&e.model, model)
+                && let Some(ev) = &e.tile_evaluator
+            {
+                return Ok(ev.clone());
+            }
+        }
+        let ev = Arc::new(build()?);
+        let mut cache = self.lock()?;
+        if let Some(e) = cache.entries.get_mut(&key)
+            && Arc::ptr_eq(&e.model, model)
+        {
+            match &e.tile_evaluator {
+                Some(existing) => return Ok(existing.clone()),
+                None => e.tile_evaluator = Some(ev.clone()),
+            }
+        }
+        Ok(ev)
+    }
+
+    /// The cached PNG of `key`, counting a hit or a miss.
+    pub fn cached_tile(&self, key: &TileKey) -> DeepTimeResult<Option<Arc<Vec<u8>>>> {
+        let mut tiles = self.lock_tiles()?;
+        tiles.tick += 1;
+        let tick = tiles.tick;
+        let found = tiles.entries.get_mut(key).map(|e| {
+            e.1 = tick;
+            e.0.clone()
+        });
+        if found.is_some() {
+            tiles.hits += 1;
+        } else {
+            tiles.misses += 1;
+        }
+        Ok(found)
+    }
+
+    /// Retains a rendered tile, evicting least recently used tiles to stay within
+    /// [`StudioStoreConfig::max_tile_cache_bytes`]. A tile larger than the whole budget is
+    /// returned without being retained (counted in [`TileCacheStats::uncached`]).
+    pub fn store_tile(&self, key: TileKey, png: Vec<u8>) -> DeepTimeResult<Arc<Vec<u8>>> {
+        let png = Arc::new(png);
+        let bytes = png.len() as u64;
+        let budget = self.config.max_tile_cache_bytes;
+        let mut tiles = self.lock_tiles()?;
+        if bytes > budget {
+            tiles.uncached += 1;
+            return Ok(png);
+        }
+        if let Some((old, _)) = tiles.entries.remove(&key) {
+            tiles.total_bytes -= old.len() as u64;
+        }
+        while tiles.total_bytes + bytes > budget {
+            let Some(victim) = tiles
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.1)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((old, _)) = tiles.entries.remove(&victim) {
+                tiles.total_bytes -= old.len() as u64;
+                tiles.evictions += 1;
+            }
+        }
+        tiles.tick += 1;
+        let tick = tiles.tick;
+        tiles.total_bytes += bytes;
+        tiles.entries.insert(key, (png.clone(), tick));
+        Ok(png)
+    }
+
+    pub fn tile_cache_stats(&self) -> DeepTimeResult<TileCacheStats> {
+        let tiles = self.lock_tiles()?;
+        Ok(TileCacheStats {
+            entries: tiles.entries.len(),
+            cached_bytes: tiles.total_bytes,
+            max_cached_bytes: self.config.max_tile_cache_bytes,
+            hits: tiles.hits,
+            misses: tiles.misses,
+            evictions: tiles.evictions,
+            uncached: tiles.uncached,
         })
     }
 

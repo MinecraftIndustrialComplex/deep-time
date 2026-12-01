@@ -808,7 +808,8 @@ fn schema_endpoint_publishes_every_endpoint_and_type() {
     let names: BTreeSet<_> = s.types.iter().map(|t| t.name.as_str()).collect();
     for e in &s.endpoints {
         assert!(
-            e.response_type == "DTVA v2" || names.contains(e.response_type.as_str()),
+            ["DTVA v2", "PNG 256x256"].contains(&e.response_type.as_str())
+                || names.contains(e.response_type.as_str()),
             "{}",
             e.response_type
         );
@@ -4843,3 +4844,5 @@ fn js_editor_estimate_share_codes_resume_and_fork_drive_the_interactive_server()
     assert_eq!(got["bytes"], json!(["712 KB", "18.0 MB", "1.20 GB"]));
     let _ = fs::remove_dir_all(&dir);
 }
+
+mod tiles;

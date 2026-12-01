@@ -34,6 +34,7 @@ import { SlicerView } from "./slicer_view.js";
 import { cachedLoad, LruCache, TimePlayer } from "./time_player.js";
 import { planeCell } from "./sphere.js";
 import { Viewport } from "./viewport.js";
+import { WorldMap } from "./worldmap.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -53,6 +54,7 @@ const SHORTCUTS = [
   ["Home / End", "first epoch / latest epoch"],
   ["Up / Down", "previous or next layer with stored data"],
   ["g  n  e", "globe, cube net, equirect"],
+  ["w", "World Map: zoomable surface tiles (pan, zoom, click to probe)"],
   ["o", "spin the globe"],
   ["p", "Plates overlay"],
   ["v", "plate motion arrows (with Plates)"],
@@ -197,6 +199,10 @@ class Workbench {
       onSpinStop: () => this.setSpin(false),
       onRendered: () => this.updateMotionNote(),
     });
+    this.worldmap = new WorldMap($("worldmap"), this.api, {
+      onPick: (info) => this.probeAt(info).catch((e) => this.error(e, "probe")),
+      onView: () => this.writeHash(),
+    });
     this.riversOverlay = this.viewport.addOverlay(new RiversOverlay());
     this.motionOverlay = this.viewport.addOverlay(new PlateMotionOverlay());
     this.eventOverlay = this.viewport.addOverlay(new EventMarkersOverlay());
@@ -276,6 +282,7 @@ class Workbench {
       this.layerPinned = true;
     }
     if (this.hashState.view) this.setMode(this.hashState.view);
+    this.worldmap.setHashValue(p.get("wm"));
     this.setSmooth(p.get("smooth") !== "0");
     this.setRelief(p.get("relief") !== "0");
     this.setMotion(p.get("pv") !== "0");
@@ -293,7 +300,8 @@ class Workbench {
   }
 
   writeHash() {
-    const p = new URLSearchParams({ run: this.runId || "", epoch: String(this.epoch ?? ""), layer: this.layerKey, view: this.viewport.mode });
+    const p = new URLSearchParams({ run: this.runId || "", epoch: String(this.epoch ?? ""), layer: this.layerKey, view: this.viewMode || this.viewport.mode });
+    if (this.viewMode === "worldmap") p.set("wm", this.worldmap.hashValue());
     if (!this.smooth) p.set("smooth", "0");
     if (!this.relief) p.set("relief", "0");
     if (this.plates) p.set("plates", "1");
@@ -475,6 +483,7 @@ class Workbench {
     else if (k === "g") this.setMode("globe");
     else if (k === "n") this.setMode("net");
     else if (k === "e") this.setMode("equirect");
+    else if (k === "w") this.setMode("worldmap");
     else if (k === "o") this.setSpin(!this.viewport.spin);
     else if (k === "p") this.toggleCheckbox("opt-plates");
     else if (k === "v") this.toggleCheckbox("opt-motion");
@@ -550,9 +559,13 @@ class Workbench {
   }
 
   setMode(mode) {
-    if (!["globe", "net", "equirect"].includes(mode)) return;
+    if (!["globe", "net", "equirect", "worldmap"].includes(mode)) return;
     for (const b of document.querySelectorAll("#view-mode button")) b.classList.toggle("on", b.dataset.mode === mode);
-    if (this.viewport) this.viewport.setMode(mode);
+    this.viewMode = mode;
+    const world = mode === "worldmap";
+    document.querySelector(".view").classList.toggle("worldmap-on", world);
+    if (this.worldmap) this.worldmap.setActive(world);
+    if (this.viewport && !world) this.viewport.setMode(mode);
   }
 
   /** Opens the Run tab on its Continue or Fork form for the viewed run. */
@@ -624,6 +637,7 @@ class Workbench {
     this.planet = resolvePlanet({ preset: job ? job.preset : null, runId, fields: summary.fields });
     this.viewport.setPlanet(this.planet);
     this.viewport.setRadius(summary.radius_m);
+    this.worldmap.setRun(runId, epoch, summary.radius_m);
     this.drawHist();
     this.setFieldLayers(summary);
     $("epoch-info").textContent = `${planetLook(this.planet).label}  ${summary.era}  t ${fmt(summary.sim_time_s, "s")}  ` +

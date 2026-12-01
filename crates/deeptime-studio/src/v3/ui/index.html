@@ -32,6 +32,7 @@
       <button data-mode="globe" class="on">Globe</button>
       <button data-mode="net">Cube net 4s x 3s</button>
       <button data-mode="equirect">Equirect</button>
+      <button data-mode="worldmap" title="zoomable surface tiles evaluated block by block: amplified relief, rivers, lakes, landforms, rock (key W)">World Map</button>
     </div>
     <div class="seg toggles" role="group" aria-label="render options">
       <label class="tgl" title="bicubic between cell centres for continuous and true-color planes, with true color split along the smooth z = 0 shoreline; categorical and mask planes always show exact cells"><input id="opt-smooth" type="checkbox" checked> Smooth</label>
@@ -114,6 +115,7 @@
           <div id="layer-note" class="note" hidden></div>
         </div>
         <canvas id="map" class="map"></canvas>
+        <div id="worldmap" class="worldmap" hidden></div>
         <div id="map-tip" class="map-tip mono" hidden></div>
         <div id="sites-legend" class="sites-legend" hidden></div>
         <div class="hud bottom">

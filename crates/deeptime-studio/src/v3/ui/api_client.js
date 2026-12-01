@@ -15,6 +15,9 @@
 
 import { decodeDtva } from "./dtva_decoder.js";
 
+/** Path template of the surface tile pyramid. */
+const TILE_TEMPLATE = "/api/v3/runs/{run_id}/epochs/{epoch}/tiles/{layer}/{z}/{x}/{y}.png";
+
 export class ApiError extends Error {
   /** status: HTTP status (0 for client-side contract errors); code: ErrorCode name. */
   constructor(status, code, message, target) {
@@ -218,6 +221,23 @@ export class ApiClient {
   /** Per-type deposit census of the latest mineral.deposit_census event up to the epoch. */
   census(runId, epoch) {
     return this.json("/api/v3/runs/{run_id}/epochs/{epoch}/census", { run_id: runId, epoch });
+  }
+  /**
+   * Same-origin URL of a surface tile: layer terrain | rock | elevation | water, z in 0..=8,
+   * x in 0..2^(z+1), y in 0..2^z (WorldCRS84Quad; the schema documents the domains).
+   */
+  tileUrl(runId, epoch, layer, z, x, y) {
+    const { target } = this.url(TILE_TEMPLATE, { run_id: runId, epoch, layer, z, x, y });
+    return `${this.base}${target}`;
+  }
+  /** PNG bytes of a surface tile as a Blob (refused unless the schema publishes the endpoint). */
+  async tile(runId, epoch, layer, z, x, y) {
+    const { res, target } = await this.request(TILE_TEMPLATE, { run_id: runId, epoch, layer, z, x, y });
+    const type = res.headers.get("Content-Type") || "";
+    if (!type.startsWith("image/png")) {
+      throw new ApiError(0, "Contract", `tile served as '${type}', not image/png`, target);
+    }
+    return res.blob();
   }
   diff(q) {
     return this.json("/api/v3/diff", {}, q);
