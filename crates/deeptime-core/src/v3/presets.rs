@@ -1361,7 +1361,7 @@ fn build_europa(recipe: &RunRecipe) -> DeepTimeResult<PresetTuple> {
         brittle_coefficient: 0.6,
         reference_strain_rate_s: 1.0e-15,
         competence_threshold_pa: 1.0e5,
-        compensation_depth_m: 400_000.0,
+        compensation_depth_m: 600_000.0,
         sediment_flow_law: ice_law,
         felsic_flow_law: ice_law,
         mafic_flow_law: ice_law,

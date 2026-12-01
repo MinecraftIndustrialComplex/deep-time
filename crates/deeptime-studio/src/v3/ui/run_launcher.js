@@ -19,13 +19,13 @@ export const MAX_FINISHER_STEPS = 130;
 export const MAX_THREADS = 8;
 
 /** Measured local release seconds per epoch by face resolution (informational estimate only). */
-const SEC_PER_EPOCH = { 8: 0.6, 16: 2.5, 32: 13, 64: 110 };
+const SEC_PER_EPOCH = { 8: 0.5, 16: 2.4, 32: 10.5, 64: 55 };
 
 const RES_LABEL = {
-  8: "N = 8   (384 cells, ~0.6s/epoch, live)",
-  16: "N = 16  (1,536 cells, ~2.5s/epoch, interactive)",
-  32: "N = 32  (6,144 cells, ~13s/epoch, slow)",
-  64: "N = 64  (24,576 cells, ~2m/epoch, batch)",
+  8: "N = 8   (384 cells, ~0.5s/epoch, live)",
+  16: "N = 16  (1,536 cells, ~2.4s/epoch, interactive)",
+  32: "N = 32  (6,144 cells, ~10.5s/epoch, detailed)",
+  64: "N = 64  (24,576 cells, ~55s/epoch, batch)",
 };
 
 /** Rough wall-time estimate in seconds (init + epochs) for user orientation; never a cap. */

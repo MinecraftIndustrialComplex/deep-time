@@ -2338,7 +2338,7 @@ fn js_api_client_launches_and_cancels_jobs_against_the_interactive_server() {
         got["era"],
         serde_json::json!(["Deep Time", "Recent Finisher"])
     );
-    assert_eq!(got["est"], serde_json::json!([8, "1m 15s", "1:05"]));
+    assert_eq!(got["est"], serde_json::json!([7, "1m 15s", "1:05"]));
     let _ = fs::remove_dir_all(&dir);
 }
 
