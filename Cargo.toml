@@ -20,6 +20,8 @@ members = [
     "crates/deeptime-live",
     "crates/deeptime-synth",
     "crates/deeptime-ffi",
+    # Tier 1/2 only: explicit opt-in wgpu solver, never a dependency of deeptime-mc-plugin (D-10)
+    "crates/deeptime-gpu",
     # Tier 2: Standalone worldbuilding CLI & studio (zero Minecraft)
     "crates/deeptime-cli",
     "crates/deeptime-studio",
@@ -56,6 +58,8 @@ deeptime-core = { path = "crates/deeptime-core" }
 deeptime-live = { path = "crates/deeptime-live" }
 deeptime-synth = { path = "crates/deeptime-synth" }
 deeptime-studio = { path = "crates/deeptime-studio" }
+# Tier 1/2 only (D-10): never add to deeptime-mc-plugin or any crate it depends on.
+deeptime-gpu = { path = "crates/deeptime-gpu" }
 
 # Tier 3 only (never imported by Tier 1 or Tier 2), pinned by commit for standalone & worktree builds
 mic-native-abi = { git = "ssh://git@github.com/MinecraftIndustrialComplex/mic-native.git", rev = "559e952d34bbd0611c24bf921f13c688fe379631" }
