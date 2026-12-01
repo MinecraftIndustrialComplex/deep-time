@@ -775,3 +775,45 @@ fn identity_overlap_counts_exactly_the_seven_glued_edge_midpoints() {
         7
     );
 }
+
+#[test]
+fn easy_ro_saturates_at_the_weighted_sum_of_all_twenty_channels() {
+    // Every channel, including the 72 kcal/mol one, is exhausted at 1000 K over 1 Gyr.
+    let mut cohort = EasyRo::default();
+    near_rel(cohort.reflectance_pct(), (-1.6_f64).exp(), 1e-15);
+    let ceiling = cohort.advance(1000.0, 1000.0 * MYR).unwrap();
+    near_rel(ceiling, (-1.6 + 3.7 * 0.85_f64).exp(), 1e-12);
+    // Monotone in time at fixed temperature.
+    let mut previous = 0.0;
+    let mut warming = EasyRo::default();
+    for _ in 0..20 {
+        let ro = warming.advance(420.0, 2.0 * MYR).unwrap();
+        assert!(ro >= previous);
+        previous = ro;
+    }
+    assert!(EasyRo::default().advance(0.0, MYR).is_err());
+    assert!(EasyRo::default().advance(400.0, -1.0).is_err());
+}
+
+fn near_rel(a: f64, b: f64, tol: f64) {
+    assert!(
+        (a - b).abs() <= tol * b.abs(),
+        "{a} != {b} (relative {tol})"
+    );
+}
+
+#[test]
+fn rewound_kitchen_maturity_is_an_error_not_negative_expulsion() {
+    let mut kitchen = OilKitchen::new(100.0, 0.6).unwrap();
+    let expelled = kitchen.advance(420.0, 50.0 * MYR).unwrap();
+    assert!(expelled > 0.0);
+    let before = kitchen.clone();
+    kitchen.maturity = EasyRo::default();
+    let rewound = kitchen.clone();
+    assert!(kitchen.advance(300.0, MYR).is_err());
+    // The failed step changed nothing, including the maturity cohort.
+    assert_eq!(kitchen, rewound);
+    // Mass closure still holds for the accepted history.
+    let total = before.ungenerated_kg() + before.retained_kg() + expelled;
+    assert!((total - 100.0).abs() < 1e-12);
+}

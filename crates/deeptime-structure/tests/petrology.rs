@@ -435,6 +435,24 @@ fn continental_layers_track_profile_moho() {
 }
 
 #[test]
+fn deepest_crustal_unit_ends_exactly_on_the_profile_moho() {
+    use CrustLayer as L;
+    let p = InteriorProfile::earth_continental_default();
+    let moho = f64::from(p.moho_depth_m);
+    // Weights whose running sum is inexact in binary floating point.
+    for weights in [[0.1, 0.2, 0.3], [0.3, 0.6, 0.1], [1e-3, 1e3, 7.7]] {
+        let col = CrustColumn::continental(p, 0., weights).unwrap();
+        assert_eq!(
+            col.sample(moho.next_down()).unwrap().layer,
+            L::LowerMaficGranulite
+        );
+        assert_eq!(col.sample(moho).unwrap().layer, L::ContinentalMantle);
+    }
+    assert!(CrustColumn::continental(p, 0., [1., 0., 1.]).is_err());
+    assert!(CrustColumn::continental(p, 0., [1., f64::NAN, 1.]).is_err());
+}
+
+#[test]
 fn province_classification_exports_exactly_the_graph_nodes() {
     use StructuralProvince as P;
     let shield = ProvinceEvidence {

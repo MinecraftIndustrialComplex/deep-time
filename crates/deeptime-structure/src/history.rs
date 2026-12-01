@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Ordered structural event list and its point evaluator.
+//!
+//! A query walks the history from youngest to oldest. Kinematic events undo
+//! their displacement, so every older event sees the point in the frame of its
+//! own time. Erosional surfaces are therefore tested after all younger folds and
+//! faults are undone, and the first event that claims the point names its rock.
+
 use crate::{
     BodyFrame, BurialHistory, BurialStep, ContactPulse, FaultEvent, FaultGeometry, FoldEvent,
-    FoldGeometry, IntrusionShape, ProtolithTable, Surface, ThermalSheet, burial_path, finite,
-    nonnegative, point, positive, require,
+    FoldGeometry, IntrusionShape, ProtolithTable, Surface, ThermalSheet, all_finite, burial_path,
+    finite, nonnegative, point, positive, require,
 };
+use deeptime_kernel::mesh::sub3;
 use deeptime_model::{DeepTimeResult, MaterialCatalog, MaterialId, StableId};
 use deeptime_noddy::windowed::bump;
 use deeptime_runtime::{CancelToken, Executor};
@@ -28,6 +36,7 @@ pub enum StructuralEvent {
         thickness_m: f64,
         material: MaterialId,
     },
+    /// Removes everything at or above the surface, in the frame of its own time.
     Unconformity {
         surface: Surface,
     },
@@ -40,12 +49,15 @@ pub enum StructuralEvent {
         half_extents_m: [f64; 3],
         material: MaterialId,
     },
-    /// Rigid rotation about a horizontal strike axis through the pivot.
+    /// Rigid rotation about a horizontal strike axis through the pivot. Strike is
+    /// clockwise from north. A positive angle raises the side to the right of
+    /// strike, so initially horizontal beds then dip toward the left of strike.
     Tilt {
         pivot_m: [f64; 3],
         strike_rad: f64,
         angle_rad: f64,
     },
+    /// Uniform vertical translation of everything older.
     Uplift {
         rise_m: f64,
     },
@@ -64,17 +76,243 @@ pub struct DatedEvent {
     pub event: StructuralEvent,
 }
 
+/// Rigid rotation about a horizontal axis, prepared once per tilt event.
+#[derive(Clone, Copy, Debug)]
+struct TiltRotation {
+    pivot: [f64; 3],
+    sin_strike: f64,
+    cos_strike: f64,
+    sin_angle: f64,
+    cos_angle: f64,
+}
+
+impl TiltRotation {
+    fn new(pivot_m: [f64; 3], strike_rad: f64, angle_rad: f64) -> Self {
+        let (sin_strike, cos_strike) = strike_rad.sin_cos();
+        let (sin_angle, cos_angle) = angle_rad.sin_cos();
+        Self {
+            pivot: pivot_m,
+            sin_strike,
+            cos_strike,
+            sin_angle,
+            cos_angle,
+        }
+    }
+
+    /// Rotate a tilted point back by `-angle` in the (right of strike, up) plane.
+    fn undo(&self, q: [f64; 3]) -> [f64; 3] {
+        let (s, c) = (self.sin_strike, self.cos_strike);
+        let [x, y, z] = sub3(q, self.pivot);
+        let along = x * s + y * c;
+        let right = x * c - y * s;
+        let restored_right = right * self.cos_angle + z * self.sin_angle;
+        let restored_up = -right * self.sin_angle + z * self.cos_angle;
+        [
+            self.pivot[0] + along * s + restored_right * c,
+            self.pivot[1] + along * c - restored_right * s,
+            self.pivot[2] + restored_up,
+        ]
+    }
+}
+
+/// One validated, precompiled event step.
 #[derive(Clone, Debug)]
-enum Prepared {
+enum Operation {
+    Deposition {
+        base: Surface,
+        thickness_m: f64,
+        material: MaterialId,
+    },
+    Unconformity(Surface),
     Fold(FoldGeometry),
     Fault(FaultGeometry),
-    Other,
+    Intrusion(IntrusionEvent),
+    Lens {
+        frame: BodyFrame,
+        half_extents_m: [f64; 3],
+        material: MaterialId,
+    },
+    Tilt(TiltRotation),
+    Uplift(f64),
+    Diapir {
+        centre_m: [f64; 2],
+        radius_m: f64,
+        rise_m: f64,
+    },
+}
+
+impl Operation {
+    /// Validate one event against the catalog and compile its geometry.
+    fn compile(event: StructuralEvent, catalog: &MaterialCatalog) -> DeepTimeResult<Self> {
+        Ok(match event {
+            StructuralEvent::Deposition {
+                base,
+                thickness_m,
+                material,
+            } => {
+                base.validate()?;
+                positive(thickness_m, "invalid deposited thickness")?;
+                catalog.get(material)?;
+                Self::Deposition {
+                    base,
+                    thickness_m,
+                    material,
+                }
+            }
+            StructuralEvent::Unconformity { surface } => {
+                surface.validate()?;
+                Self::Unconformity(surface)
+            }
+            StructuralEvent::Fold(fold) => Self::Fold(fold.compile(catalog)?),
+            StructuralEvent::Fault(fault) => Self::Fault(fault.compile()?),
+            StructuralEvent::Intrusion(intrusion) => {
+                catalog.get(intrusion.material)?;
+                intrusion.frame.validate()?;
+                intrusion.shape.validate()?;
+                intrusion.thermal.validate()?;
+                Self::Intrusion(intrusion)
+            }
+            StructuralEvent::Lens {
+                frame,
+                half_extents_m,
+                material,
+            } => {
+                frame.validate()?;
+                for size in half_extents_m {
+                    positive(size, "invalid marker half extent")?;
+                }
+                catalog.get(material)?;
+                Self::Lens {
+                    frame,
+                    half_extents_m,
+                    material,
+                }
+            }
+            StructuralEvent::Tilt {
+                pivot_m,
+                strike_rad,
+                angle_rad,
+            } => {
+                point(pivot_m)?;
+                finite(strike_rad, "invalid tilt strike")?;
+                finite(angle_rad, "invalid tilt angle")?;
+                Self::Tilt(TiltRotation::new(pivot_m, strike_rad, angle_rad))
+            }
+            StructuralEvent::Uplift { rise_m } => Self::Uplift(finite(rise_m, "invalid uplift")?),
+            StructuralEvent::Diapir {
+                centre_m,
+                radius_m,
+                rise_m,
+            } => {
+                all_finite(
+                    &[centre_m[0], centre_m[1], rise_m],
+                    "nonfinite diapir centre or rise",
+                )?;
+                positive(radius_m, "invalid diapir radius")?;
+                nonnegative(rise_m, "negative diapir rise")?;
+                Self::Diapir {
+                    centre_m,
+                    radius_m,
+                    rise_m,
+                }
+            }
+        })
+    }
+}
+
+/// What one event step did to a query point.
+enum Step {
+    /// The point lies in rock this event formed.
+    Claimed(MaterialId),
+    /// The point was removed by erosion: physical empty space.
+    Removed,
+    /// Keep walking toward older events.
+    Continue,
 }
 
 #[derive(Clone, Debug)]
 struct Entry {
     record: DatedEvent,
-    operation: Prepared,
+    operation: Operation,
+}
+
+impl Entry {
+    /// Apply this event's inverse to `q` and report whether it claims the point.
+    fn restore(&self, q: &mut [f64; 3], contacts: &mut Vec<ContactPulse>) -> DeepTimeResult<Step> {
+        Ok(match &self.operation {
+            Operation::Fold(fold) => {
+                *q = fold.undo(*q)?;
+                Step::Continue
+            }
+            Operation::Fault(fault) => {
+                *q = fault.undo(*q)?;
+                Step::Continue
+            }
+            Operation::Deposition {
+                base,
+                thickness_m,
+                material,
+            } => {
+                let height = finite(q[2] - base.height(*q)?, "nonfinite stratigraphic height")?;
+                if (0.0..*thickness_m).contains(&height) {
+                    Step::Claimed(*material)
+                } else {
+                    Step::Continue
+                }
+            }
+            Operation::Unconformity(surface) => {
+                // Points exactly on an erosional surface belong to the younger side.
+                if q[2] >= surface.height(*q)? {
+                    Step::Removed
+                } else {
+                    Step::Continue
+                }
+            }
+            Operation::Lens {
+                frame,
+                half_extents_m,
+                material,
+            } => {
+                let local = frame.local(*q)?;
+                if (0..3).all(|i| local[i].abs() <= half_extents_m[i]) {
+                    Step::Claimed(*material)
+                } else {
+                    Step::Continue
+                }
+            }
+            Operation::Intrusion(intrusion) => {
+                match intrusion.shape.host_distance(intrusion.frame.local(*q)?)? {
+                    None => Step::Claimed(intrusion.material),
+                    Some(distance) => {
+                        contacts.push(ContactPulse {
+                            emplacement_s: self.record.time_s,
+                            margin_distance_m: distance,
+                            sheet: intrusion.thermal,
+                        });
+                        Step::Continue
+                    }
+                }
+            }
+            Operation::Uplift(rise_m) => {
+                q[2] -= rise_m;
+                Step::Continue
+            }
+            Operation::Diapir {
+                centre_m,
+                radius_m,
+                rise_m,
+            } => {
+                // Vertical-only, so the bump at the unchanged (x, y) inverts exactly.
+                let radial = (q[0] - centre_m[0]).hypot(q[1] - centre_m[1]);
+                q[2] -= rise_m * bump(radial / radius_m);
+                Step::Continue
+            }
+            Operation::Tilt(rotation) => {
+                *q = rotation.undo(*q);
+                Step::Continue
+            }
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,7 +324,10 @@ pub struct StructuralSample {
     /// Oldest to youngest. Only bodies emplaced after this rock formed.
     pub contacts: Vec<ContactPulse>,
 }
+
 impl StructuralSample {
+    /// Metamorphic path of this rock through the given burial steps, with every
+    /// younger contact aureole superposed at the time it was active.
     pub fn metamorphism(
         &self,
         steps: &[BurialStep<'_>],
@@ -109,6 +350,7 @@ pub struct StructuralHistory {
 }
 
 impl StructuralHistory {
+    /// Validate and compile records supplied oldest first.
     pub fn new(
         catalog: &MaterialCatalog,
         records: impl IntoIterator<Item = DatedEvent>,
@@ -124,68 +366,8 @@ impl StructuralHistory {
             )?;
             require(ids.insert(record.id), "duplicate structural event id")?;
             previous = Some(record.time_s);
-            let op = match record.event {
-                StructuralEvent::Fold(f) => Prepared::Fold(f.compile(catalog)?),
-                StructuralEvent::Fault(f) => Prepared::Fault(f.compile()?),
-                event => {
-                    match event {
-                        StructuralEvent::Deposition {
-                            base,
-                            thickness_m,
-                            material,
-                        } => {
-                            base.validate()?;
-                            positive(thickness_m, "invalid deposited thickness")?;
-                            catalog.get(material)?;
-                        }
-                        StructuralEvent::Unconformity { surface } => surface.validate()?,
-                        StructuralEvent::Intrusion(i) => {
-                            catalog.get(i.material)?;
-                            i.frame.validate()?;
-                            i.shape.validate()?;
-                            i.thermal.validate()?;
-                        }
-                        StructuralEvent::Lens {
-                            frame,
-                            half_extents_m,
-                            material,
-                        } => {
-                            frame.validate()?;
-                            for size in half_extents_m {
-                                positive(size, "invalid marker half extent")?;
-                            }
-                            catalog.get(material)?;
-                        }
-                        StructuralEvent::Tilt {
-                            pivot_m,
-                            strike_rad,
-                            angle_rad,
-                        } => {
-                            point(pivot_m)?;
-                            finite(strike_rad, "invalid tilt strike")?;
-                            finite(angle_rad, "invalid tilt angle")?;
-                        }
-                        StructuralEvent::Uplift { rise_m } => {
-                            finite(rise_m, "invalid uplift")?;
-                        }
-                        StructuralEvent::Diapir {
-                            centre_m,
-                            radius_m,
-                            rise_m,
-                        } => {
-                            point([centre_m[0], centre_m[1], rise_m])?;
-                            positive(radius_m, "invalid diapir radius")?;
-                            nonnegative(rise_m, "negative diapir rise")?;
-                        }
-                        StructuralEvent::Fold(_) | StructuralEvent::Fault(_) => unreachable!(),
-                    }
-                    Prepared::Other
-                }
-            };
-            entries.push(Entry {
-                record,
-                operation: op,
-            });
+            let operation = Operation::compile(record.event, catalog)?;
+            entries.push(Entry { record, operation });
         }
         Ok(Self { entries })
     }
@@ -200,104 +382,31 @@ impl StructuralHistory {
         nonnegative(time_s, "invalid structural query time")?;
         let mut q = point(p)?;
         let mut contacts = Vec::new();
-        let stop = self.entries.partition_point(|e| e.record.time_s <= time_s);
-        for e in self.entries[..stop].iter().rev() {
-            let material = match &e.operation {
-                Prepared::Fold(f) => {
-                    q = f.undo(q)?;
-                    None
-                }
-                Prepared::Fault(f) => {
-                    q = f.undo(q)?;
-                    None
-                }
-                Prepared::Other => match e.record.event {
-                    StructuralEvent::Deposition {
-                        base,
-                        thickness_m,
-                        material,
-                    } => {
-                        let h = finite(q[2] - base.height(q)?, "nonfinite stratigraphic height")?;
-                        (h >= 0. && h < thickness_m).then_some(material)
-                    }
-                    StructuralEvent::Unconformity { surface } => {
-                        if q[2] >= surface.height(q)? {
-                            return Ok(None);
-                        }
-                        None
-                    }
-                    StructuralEvent::Lens {
-                        frame,
-                        half_extents_m,
-                        material,
-                    } => {
-                        let local = frame.local(q)?;
-                        (0..3)
-                            .all(|i| local[i].abs() <= half_extents_m[i])
-                            .then_some(material)
-                    }
-                    StructuralEvent::Intrusion(i) => {
-                        match i.shape.host_distance(i.frame.local(q)?)? {
-                            None => Some(i.material),
-                            Some(distance) => {
-                                contacts.push(ContactPulse {
-                                    emplacement_s: e.record.time_s,
-                                    margin_distance_m: distance,
-                                    sheet: i.thermal,
-                                });
-                                None
-                            }
-                        }
-                    }
-                    StructuralEvent::Uplift { rise_m } => {
-                        q[2] -= rise_m;
-                        None
-                    }
-                    StructuralEvent::Diapir {
-                        centre_m,
-                        radius_m,
-                        rise_m,
-                    } => {
-                        q[2] -= rise_m
-                            * bump((q[0] - centre_m[0]).hypot(q[1] - centre_m[1]) / radius_m);
-                        None
-                    }
-                    StructuralEvent::Tilt {
-                        pivot_m,
-                        strike_rad,
-                        angle_rad,
-                    } => {
-                        let (s, c) = strike_rad.sin_cos();
-                        let (sa, ca) = (-angle_rad).sin_cos();
-                        let [x, y, z] = deeptime_kernel::mesh::sub3(q, pivot_m);
-                        let along = x * s + y * c;
-                        let cross = x * c - y * s;
-                        let rotated = cross * ca - z * sa;
-                        q = [
-                            pivot_m[0] + along * s + rotated * c,
-                            pivot_m[1] + along * c - rotated * s,
-                            pivot_m[2] + cross * sa + z * ca,
-                        ];
-                        None
-                    }
-                    StructuralEvent::Fold(_) | StructuralEvent::Fault(_) => unreachable!(),
-                },
-            };
+        let active = self.entries.partition_point(|e| e.record.time_s <= time_s);
+        for entry in self.entries[..active].iter().rev() {
+            let step = entry.restore(&mut q, &mut contacts)?;
             point(q)?;
-            if let Some(material) = material {
-                contacts.reverse();
-                return Ok(Some(StructuralSample {
-                    formation: e.record.id,
-                    formation_time_s: e.record.time_s,
-                    material,
-                    formation_point_m: q,
-                    contacts,
-                }));
+            match step {
+                Step::Continue => {}
+                Step::Removed => return Ok(None),
+                Step::Claimed(material) => {
+                    // Contacts were collected youngest first.
+                    contacts.reverse();
+                    return Ok(Some(StructuralSample {
+                        formation: entry.record.id,
+                        formation_time_s: entry.record.time_s,
+                        material,
+                        formation_point_m: q,
+                        contacts,
+                    }));
+                }
             }
         }
         Ok(None)
     }
 
+    /// Evaluate many points. Results are in input order and bit-identical for
+    /// any executor thread count, since every point is evaluated independently.
     pub fn evaluate_many(
         &self,
         points: &[[f64; 3]],

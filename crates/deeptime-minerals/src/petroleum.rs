@@ -9,48 +9,79 @@ use std::{
     collections::{BTreeSet, BinaryHeap},
 };
 
-// Sweeney and Burnham (1990), table 1. Also tabulated by Peace et al. (2015), table 3.
-// The unreactive residual is deliberate. Renormalization changes the Ro calibration.
-const WEIGHTS: [f64; 20] = [
+/// Number of parallel first-order EASY%Ro reactions.
+const EASY_RO_CHANNELS: usize = 20;
+
+/// Sweeney and Burnham (1990), table 1: stoichiometric weight of each reaction.
+/// Also tabulated by Peace et al. (2015), table 3. The weights sum to 0.85; the
+/// unreactive residual is deliberate. Renormalization changes the Ro calibration.
+const WEIGHTS: [f64; EASY_RO_CHANNELS] = [
     0.03, 0.03, 0.04, 0.04, 0.05, 0.05, 0.06, 0.04, 0.04, 0.07, 0.06, 0.06, 0.06, 0.05, 0.05, 0.04,
     0.03, 0.02, 0.02, 0.01,
 ];
+
+/// Sweeney and Burnham (1990), table 1: activation energies, 34 to 72 kcal/mol in 2 kcal steps.
+const ACTIVATION_KCAL_MOL: [f64; EASY_RO_CHANNELS] = [
+    34.0, 36.0, 38.0, 40.0, 42.0, 44.0, 46.0, 48.0, 50.0, 52.0, 54.0, 56.0, 58.0, 60.0, 62.0, 64.0,
+    66.0, 68.0, 70.0, 72.0,
+];
+
+/// Common Arrhenius pre-exponential factor of every reaction (1/s).
+const FREQUENCY_FACTOR_S_INV: f64 = 1.0e13;
+
+/// Thermochemical calorie.
+const JOULES_PER_KCAL: f64 = 4184.0;
+
+/// Molar gas constant, J/(mol K), CODATA 2018 exact value.
+const GAS_CONSTANT_J_MOL_K: f64 = 8.314_462_618_153_24;
+
+/// `Ro = exp(RO_INTERCEPT + RO_SLOPE * F)` with `F` the weighted fraction reacted.
+const RO_INTERCEPT: f64 = -1.6;
+const RO_SLOPE: f64 = 3.7;
+
+/// Oil window (Tissot and Welte 1984): generation starts at 0.55 %Ro and is
+/// complete at 1.30 %Ro.
+const OIL_WINDOW_START_RO_PCT: f64 = 0.55;
+const OIL_WINDOW_END_RO_PCT: f64 = 1.30;
 
 /// Fraction of each reaction's starting material still present. This array travels
 /// with the source unit and can resume exactly across checkpoint boundaries.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EasyRo {
-    unreacted: [f64; 20],
+    unreacted: [f64; EASY_RO_CHANNELS],
 }
 
 impl Default for EasyRo {
     fn default() -> Self {
         Self {
-            unreacted: [1.0; 20],
+            unreacted: [1.0; EASY_RO_CHANNELS],
         }
     }
 }
 
 impl EasyRo {
-    /// Exact isothermal first-order update for the accepted thermal interval.
+    /// Exact isothermal first-order update for the accepted thermal interval:
+    /// each channel decays by `exp(-A exp(-E / (R T)) dt)`.
     pub fn advance(&mut self, temperature_k: f64, dt_s: f64) -> DeepTimeResult<f64> {
         positive(temperature_k, "source temperature must be positive K")?;
         nonnegative(dt_s, "negative or nonfinite residence duration")?;
-        for (i, remaining) in self.unreacted.iter_mut().enumerate() {
-            let energy_j_mol = (34 + 2 * i) as f64 * 4184.0;
-            let rate_s_inv = 1.0e13 * (-energy_j_mol / (8.31446261815324 * temperature_k)).exp();
+        for (remaining, activation_kcal_mol) in self.unreacted.iter_mut().zip(ACTIVATION_KCAL_MOL) {
+            let energy_j_mol = activation_kcal_mol * JOULES_PER_KCAL;
+            let rate_s_inv = FREQUENCY_FACTOR_S_INV
+                * (-energy_j_mol / (GAS_CONSTANT_J_MOL_K * temperature_k)).exp();
             *remaining *= (-rate_s_inv * dt_s).exp();
         }
         Ok(self.reflectance_pct())
     }
 
+    /// Vitrinite reflectance in percent, 0.20 when fresh and 4.69 when fully reacted.
     pub fn reflectance_pct(&self) -> f64 {
         let reacted: f64 = WEIGHTS
             .iter()
             .zip(self.unreacted)
-            .map(|(w, r)| w * (1.0 - r))
+            .map(|(weight, remaining)| weight * (1.0 - remaining))
             .sum();
-        (-1.6 + 3.7 * reacted).exp()
+        (RO_INTERCEPT + RO_SLOPE * reacted).exp()
     }
 }
 
@@ -61,14 +92,15 @@ pub fn integrate_easy_ro(temp_history_k: &[f64], dt_s: &[f64]) -> DeepTimeResult
         "thermal history shape mismatch or empty",
     )?;
     let mut cohort = EasyRo::default();
-    for (&t, &dt) in temp_history_k.iter().zip(dt_s) {
-        cohort.advance(t, dt)?;
+    for (&temperature_k, &duration_s) in temp_history_k.iter().zip(dt_s) {
+        cohort.advance(temperature_k, duration_s)?;
     }
     Ok(cohort.reflectance_pct())
 }
 
 /// First-order petroleum yield proxy: cumulative generation grows through the oil
 /// window (0.55 to 1.30 %Ro). Vitrinite kinetics and kerogen oil yield are separate.
+/// Mass is conserved: `potential = ungenerated + retained + total expelled`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OilKitchen {
     pub maturity: EasyRo,
@@ -88,17 +120,32 @@ impl OilKitchen {
             generated_kg: 0.0,
         })
     }
+    /// Source potential not yet converted.
     pub fn ungenerated_kg(&self) -> f64 {
         self.potential_kg - self.generated_kg
     }
+
+    /// Generated petroleum still held in the source rock.
     pub fn retained_kg(&self) -> f64 {
         self.generated_kg * (1.0 - self.expulsion_efficiency)
     }
 
+    /// Mature the source over one isothermal interval and return the mass
+    /// newly expelled. Cumulative generation never decreases; a maturity state
+    /// that would reduce it (for example a rewound `maturity`) is an error and
+    /// leaves the kitchen unchanged.
     pub fn advance(&mut self, temp_k: f64, dt_s: f64) -> DeepTimeResult<f64> {
-        let ro = self.maturity.advance(temp_k, dt_s)?;
-        let generated = self.potential_kg * ((ro - 0.55) / 0.75).clamp(0.0, 1.0);
+        let mut maturity = self.maturity.clone();
+        let ro = maturity.advance(temp_k, dt_s)?;
+        let window = OIL_WINDOW_END_RO_PCT - OIL_WINDOW_START_RO_PCT;
+        let generated =
+            self.potential_kg * ((ro - OIL_WINDOW_START_RO_PCT) / window).clamp(0.0, 1.0);
+        require(
+            generated >= self.generated_kg,
+            "kitchen maturity regressed below its generated mass",
+        )?;
         let expelled = (generated - self.generated_kg) * self.expulsion_efficiency;
+        self.maturity = maturity;
         self.generated_kg = generated;
         Ok(expelled)
     }
@@ -149,12 +196,14 @@ impl StructuralTrap {
 }
 
 /// Highest connecting carrier-bed saddle between a pair of sub-grid structures.
+/// `traps` index the trap list given to [`MigrationNetwork::from_horizon`].
 #[derive(Clone, Copy, Debug)]
 pub struct HorizonSaddle {
     pub traps: [usize; 2],
     pub elevation_m: f64,
 }
 
+/// Priority-flood queue entry: highest spill level first, then lowest index.
 #[derive(Clone, Copy)]
 struct FloodFront {
     elevation: f64,
@@ -179,6 +228,8 @@ impl PartialOrd for FloodFront {
     }
 }
 
+/// Fill-and-spill network. Every expelled kilogram ends in exactly one of
+/// `filled_kg`, `leaked_kg` (through a breached seal) or `escaped_kg` (past an outlet).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MigrationNetwork {
     traps: Vec<StructuralTrap>,
@@ -266,12 +317,17 @@ impl MigrationNetwork {
         })
     }
 
+    /// Accumulation currently held in each trap.
     pub fn filled_kg(&self) -> &[f64] {
         &self.filled_kg
     }
+
+    /// Mass lost through breached seals.
     pub fn leaked_kg(&self) -> f64 {
         self.leaked_kg
     }
+
+    /// Mass that spilled past an open outlet.
     pub fn escaped_kg(&self) -> f64 {
         self.escaped_kg
     }

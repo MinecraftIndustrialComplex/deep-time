@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use crate::{finite, point, positive, require};
+use crate::{all_finite, finite, point, positive, require};
 use deeptime_kernel::mesh::{
     CubedSphere, add3, cross3, dot3, face_xi_eta_to_dir, norm3, scale3, sub3, try_normalize3,
 };
@@ -7,7 +7,10 @@ use deeptime_model::{DeepTimeError, DeepTimeResult};
 use serde::{Deserialize, Serialize};
 
 /// Gnomonic chart fixed to a feature. Both sides of a cube edge project through
-/// the same Cartesian unit direction. The chart covers the open near hemisphere.
+/// the same Cartesian unit direction, so a feature that straddles a cube seam has
+/// one continuous local frame. The chart covers the open near hemisphere.
+/// Projected coordinates are east and north metres on the tangent plane at the
+/// planet radius, plus the elevation passed through unchanged.
 #[derive(Clone, Copy, Debug)]
 pub struct TangentFrame {
     origin: [f64; 3],
@@ -16,19 +19,24 @@ pub struct TangentFrame {
     radius_m: f64,
 }
 
-fn unit(v: [f64; 3]) -> DeepTimeResult<()> {
+/// Tolerance on `|v| - 1` for vectors the caller promises are normalized.
+const UNIT_TOLERANCE: f64 = 1e-12;
+
+fn require_unit(v: [f64; 3]) -> DeepTimeResult<()> {
     require(
-        (norm3(v) - 1.).abs() < 1e-12,
+        (norm3(v) - 1.0).abs() < UNIT_TOLERANCE,
         "expected a finite unit vector",
     )
 }
 
 impl TangentFrame {
+    /// Chart centred on the unit direction `origin`, with `east` a unit tangent there.
+    /// North completes the right-handed frame `east x north = up`.
     pub fn new(mesh: &CubedSphere, origin: [f64; 3], east: [f64; 3]) -> DeepTimeResult<Self> {
-        unit(origin)?;
-        unit(east)?;
+        require_unit(origin)?;
+        require_unit(east)?;
         require(
-            dot3(origin, east).abs() < 1e-12,
+            dot3(origin, east).abs() < UNIT_TOLERANCE,
             "feature east must be tangent",
         )?;
         Ok(Self {
@@ -39,8 +47,9 @@ impl TangentFrame {
         })
     }
 
+    /// Gnomonic projection of a unit direction into the feature frame.
     pub fn project(&self, dir: [f64; 3], elevation_m: f64) -> DeepTimeResult<[f64; 3]> {
-        unit(dir)?;
+        require_unit(dir)?;
         let cosine = dot3(self.origin, dir);
         require(cosine > 0., "direction outside feature tangent chart")?;
         let delta = sub3(dir, self.origin);
@@ -51,6 +60,8 @@ impl TangentFrame {
         ])
     }
 
+    /// Project an equiangular cube-face coordinate. Both faces sharing an edge
+    /// return the same feature-frame point for the same planet direction.
     pub fn project_face(
         &self,
         face: u32,
@@ -59,12 +70,13 @@ impl TangentFrame {
         elevation_m: f64,
     ) -> DeepTimeResult<[f64; 3]> {
         require(
-            face < 6 && (-1.0..=1.).contains(&xi) && (-1.0..=1.).contains(&eta),
+            face < 6 && (-1.0..=1.0).contains(&xi) && (-1.0..=1.0).contains(&eta),
             "cube face or coordinate out of bounds",
         )?;
         self.project(face_xi_eta_to_dir(face, xi, eta), elevation_m)
     }
 
+    /// Inverse of [`Self::project`]: unit direction and elevation.
     pub fn unproject(&self, p: [f64; 3]) -> DeepTimeResult<([f64; 3], f64)> {
         point(p)?;
         let raw = add3(
@@ -84,14 +96,21 @@ impl TangentFrame {
 /// surface belong to the younger side. Bed intervals include their lower face.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Surface {
+    /// Elevation at the feature origin.
     pub elevation_m: f64,
+    /// Dimensionless east and north slopes (metres of rise per metre).
     pub gradient: [f64; 2],
 }
+
 impl Surface {
     pub(crate) fn validate(self) -> DeepTimeResult<()> {
-        point([self.elevation_m, self.gradient[0], self.gradient[1]])?;
-        Ok(())
+        all_finite(
+            &[self.elevation_m, self.gradient[0], self.gradient[1]],
+            "nonfinite surface elevation or gradient",
+        )
     }
+
+    /// Surface elevation below the horizontal position of `p`.
     pub fn height(self, p: [f64; 3]) -> DeepTimeResult<f64> {
         point(p)?;
         finite(
@@ -106,9 +125,12 @@ impl Surface {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BodyFrame {
     pub centre_m: [f64; 3],
+    /// Rotation of the first body axis from east toward north.
     pub strike_rad: f64,
+    /// Rotation of the second and third body axes about the first.
     pub dip_rad: f64,
 }
+
 impl BodyFrame {
     pub(crate) fn validate(self) -> DeepTimeResult<()> {
         point(self.centre_m)?;
@@ -116,15 +138,22 @@ impl BodyFrame {
         finite(self.dip_rad, "nonfinite dip")?;
         Ok(())
     }
+    /// Feature-frame point expressed in body axes (along strike, across, normal).
     pub(crate) fn local(self, p: [f64; 3]) -> DeepTimeResult<[f64; 3]> {
         let [x, y, z] = sub3(p, self.centre_m);
-        let (s, c) = self.strike_rad.sin_cos();
-        let (sd, cd) = self.dip_rad.sin_cos();
-        let across = -s * x + c * y;
-        point([c * x + s * y, cd * across + sd * z, -sd * across + cd * z])
+        let (sin_strike, cos_strike) = self.strike_rad.sin_cos();
+        let (sin_dip, cos_dip) = self.dip_rad.sin_cos();
+        let along = cos_strike * x + sin_strike * y;
+        let across = -sin_strike * x + cos_strike * y;
+        point([
+            along,
+            cos_dip * across + sin_dip * z,
+            -sin_dip * across + cos_dip * z,
+        ])
     }
 }
 
+/// Igneous body geometry in [`BodyFrame`] axes. Every size is a half extent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IntrusionShape {
     Batholith {
@@ -149,6 +178,7 @@ pub enum IntrusionShape {
     LayeredMafic {
         axes_m: [f64; 3],
     },
+    /// Vertical cylinder along the body normal with flat ends.
     VolcanicNeck {
         radius_m: f64,
         half_height_m: f64,
@@ -168,7 +198,7 @@ impl IntrusionShape {
                 count,
             } => {
                 require(
-                    count > 0 && spacing_m.is_finite() && spacing_m > 2. * half_extents_m[2],
+                    count > 0 && spacing_m.is_finite() && spacing_m > 2.0 * half_extents_m[2],
                     "dike swarm needs separated blades and positive count",
                 )?;
                 half_extents_m
@@ -179,8 +209,8 @@ impl IntrusionShape {
                 half_height_m,
             } => [radius_m, radius_m, half_height_m],
         };
-        for v in sizes {
-            positive(v, "invalid intrusion half-axis")?;
+        for size in sizes {
+            positive(size, "invalid intrusion half-axis")?;
         }
         Ok(())
     }
@@ -194,8 +224,9 @@ impl IntrusionShape {
             Self::Batholith { axes_m }
             | Self::Pluton { axes_m }
             | Self::LayeredMafic { axes_m } => ellipsoid_distance(p, axes_m)?,
-            Self::Laccolith { axes_m } if p[2] < 0. => {
-                ellipsoid_distance([p[0], p[1], 0.], axes_m)?.hypot(p[2])
+            // Below the floor the nearest body point lies on the floor ellipse disk.
+            Self::Laccolith { axes_m } if p[2] < 0.0 => {
+                ellipsoid_distance([p[0], p[1], 0.0], axes_m)?.hypot(p[2])
             }
             Self::Laccolith { axes_m } => ellipsoid_distance(p, axes_m)?,
             Self::Sill { half_extents_m } => box_distance(p, half_extents_m),
@@ -204,48 +235,61 @@ impl IntrusionShape {
                 spacing_m,
                 count,
             } => {
-                let mid = f64::from(count - 1) * 0.5;
-                let k = (p[2] / spacing_m + mid).round().clamp(0., 2. * mid);
-                box_distance([p[0], p[1], p[2] - (k - mid) * spacing_m], half_extents_m)
+                // Blades are centred symmetrically about the body origin. The blade
+                // with the nearest centre along the normal is also the nearest box.
+                let middle = f64::from(count - 1) * 0.5;
+                let blade = (p[2] / spacing_m + middle).round().clamp(0.0, 2.0 * middle);
+                let blade_centre = (blade - middle) * spacing_m;
+                box_distance([p[0], p[1], p[2] - blade_centre], half_extents_m)
             }
             Self::VolcanicNeck {
                 radius_m,
                 half_height_m,
             } => (p[0].hypot(p[1]) - radius_m)
-                .max(0.)
-                .hypot((p[2].abs() - half_height_m).max(0.)),
+                .max(0.0)
+                .hypot((p[2].abs() - half_height_m).max(0.0)),
         };
         finite(distance, "nonfinite intrusion distance")?;
-        Ok((distance > 0.).then_some(distance))
+        Ok((distance > 0.0).then_some(distance))
     }
 }
 
-fn box_distance(p: [f64; 3], a: [f64; 3]) -> f64 {
-    (p[0].abs() - a[0])
-        .max(0.)
-        .hypot((p[1].abs() - a[1]).max(0.))
-        .hypot((p[2].abs() - a[2]).max(0.))
+/// Euclidean distance from `p` to an axis-aligned box with the given half extents.
+fn box_distance(p: [f64; 3], half_extents: [f64; 3]) -> f64 {
+    (p[0].abs() - half_extents[0])
+        .max(0.0)
+        .hypot((p[1].abs() - half_extents[1]).max(0.0))
+        .hypot((p[2].abs() - half_extents[2]).max(0.0))
 }
 
-// Closest point on an ellipsoid satisfies q_i = a_i^2 p_i / (a_i^2 + t).
-fn ellipsoid_distance(p: [f64; 3], a: [f64; 3]) -> DeepTimeResult<f64> {
-    let scaled = std::array::from_fn(|i| p[i] / a[i]);
-    if norm3(scaled) <= 1. {
-        return Ok(0.);
+/// Bisection steps for the ellipsoid Lagrange multiplier. Each halves the bracket,
+/// so 64 steps reach the resolution of `f64` for any bracket width.
+const ELLIPSOID_BISECTION_STEPS: usize = 64;
+
+/// Euclidean distance from `p` to a solid ellipsoid with semi-axes `axes`.
+///
+/// The closest surface point satisfies `q_i = a_i^2 p_i / (a_i^2 + t)` for the
+/// multiplier `t >= 0` that puts `q` on the surface. `t = |a * p|` is always an
+/// upper bound because each term of the surface equation is then at most
+/// `(a_i p_i / t)^2`.
+fn ellipsoid_distance(p: [f64; 3], axes: [f64; 3]) -> DeepTimeResult<f64> {
+    let scaled = std::array::from_fn(|i| p[i] / axes[i]);
+    if norm3(scaled) <= 1.0 {
+        return Ok(0.0);
     }
-    let ap: [f64; 3] = std::array::from_fn(|i| a[i] * p[i]);
-    let mut hi = finite(norm3(ap), "ellipsoid dimensions exceed numeric range")?;
-    let mut lo = 0.;
-    for _ in 0..64 {
-        let mid = lo + (hi - lo) * 0.5;
-        let surface: [f64; 3] = std::array::from_fn(|i| ap[i] / (a[i] * a[i] + mid));
-        if dot3(surface, surface) > 1. {
-            lo = mid;
+    let weighted: [f64; 3] = std::array::from_fn(|i| axes[i] * p[i]);
+    let mut high = finite(norm3(weighted), "ellipsoid dimensions exceed numeric range")?;
+    let mut low = 0.0;
+    for _ in 0..ELLIPSOID_BISECTION_STEPS {
+        let mid = low + (high - low) * 0.5;
+        let surface: [f64; 3] = std::array::from_fn(|i| weighted[i] / (axes[i] * axes[i] + mid));
+        if dot3(surface, surface) > 1.0 {
+            low = mid;
         } else {
-            hi = mid;
+            high = mid;
         }
     }
     Ok(norm3(std::array::from_fn(|i| {
-        p[i] * (hi / (a[i] * a[i] + hi))
+        p[i] * (high / (axes[i] * axes[i] + high))
     })))
 }
