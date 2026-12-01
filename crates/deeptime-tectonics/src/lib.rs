@@ -12,6 +12,7 @@
 //! - `model`: the coupled `TectonicModel` provider.
 //! - `regime`: mobile / episodic / stagnant lid diagnosis from the same equations.
 
+pub mod benchmark;
 pub mod grad;
 pub mod model;
 pub mod provider;
@@ -20,6 +21,11 @@ pub mod slab;
 pub mod solver;
 pub mod trench;
 
+pub use benchmark::{
+    CM_PER_YR_TO_M_S, EARTH_RADIUS_M, EarthPlate, NnrMorvel56Report, PlateComparison,
+    classify_earth_plate, nnr_morvel56_reference_dofs, project_no_net_rotation,
+    run_nnr_morvel56_benchmark,
+};
 pub use grad::{GradientOperator, strain_invariant, strain_of, sym_eigen};
 pub use model::{TectonicModel, slab_forcing};
 pub use provider::{

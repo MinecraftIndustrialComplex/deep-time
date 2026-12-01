@@ -24,12 +24,14 @@
 //! reservoir receiving exactly what sinks and paying exactly what upwells.
 
 use crate::{CP_SEAWATER, PlanetClimate, RHO_SEAWATER, check_field};
-use deeptime_kernel::mesh::{CubedSphere, lat_lon, scale3, sub3};
+use deeptime_kernel::mesh::{CubedSphere, cross3, dot3, lat_lon, norm3, scale3, sub3};
 use deeptime_kernel::solver::{
     NO_BASIN, PreconditionerKind, SolverConfig, WetBasins, advect_diffuse_step,
     connected_wet_basins, solve_basin_neumann,
 };
 use deeptime_model::{DeepTimeError, DeepTimeResult};
+use std::collections::VecDeque;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// Deep-ocean enthalpy reservoir (J) with fixed heat capacity (J/K).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -647,4 +649,647 @@ pub fn transport_between(mesh: &CubedSphere, edge_flux: &[f64], from: &[bool]) -
 pub fn basin_of(ocean: &OceanBasins, cell: usize) -> Option<u32> {
     let b = ocean.basins.basin_of[cell];
     (b != NO_BASIN).then_some(b)
+}
+
+// ---------------------------------------------------------------- Ekman coastal upwelling
+
+/// Parameters for wind-driven coastal Ekman upwelling (spec 05 2.4.3).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EkmanUpwellingParams {
+    /// Reference seawater density `rho_0` (kg m^-3).
+    pub rho_0: f64,
+    /// Equatorial Coriolis guard latitude (rad, default 5 deg): for `|lat| >= guard` uses exact
+    /// `1 / f`, and tapers smoothly through zero at the equator.
+    pub min_coriolis_lat_rad: f64,
+    /// Subsurface upwelling source depth `z_u` (m, spec 05 2.4.3 default 100 m).
+    pub upwelling_depth_m: f64,
+    /// Thermocline e-folding depth `z_th` (m, spec 05 2.4.3 default 500 m).
+    pub thermocline_depth_m: f64,
+}
+
+impl EkmanUpwellingParams {
+    pub fn earthlike() -> Self {
+        Self {
+            rho_0: RHO_SEAWATER,
+            min_coriolis_lat_rad: 5.0_f64.to_radians(),
+            upwelling_depth_m: 100.0,
+            thermocline_depth_m: 500.0,
+        }
+    }
+
+    pub fn validate(&self) -> DeepTimeResult<()> {
+        for (name, v) in [
+            ("rho_0", self.rho_0),
+            ("min_coriolis_lat_rad", self.min_coriolis_lat_rad),
+            ("upwelling_depth_m", self.upwelling_depth_m),
+            ("thermocline_depth_m", self.thermocline_depth_m),
+        ] {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(DeepTimeError::invalid_config(format!(
+                    "EkmanUpwellingParams.{name} must be finite and > 0, got {v}"
+                )));
+            }
+        }
+        if self.min_coriolis_lat_rad >= FRAC_PI_2 {
+            return Err(DeepTimeError::invalid_config(
+                "EkmanUpwellingParams.min_coriolis_lat_rad must be < pi/2",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Coastal Ekman upwelling diagnostic per cell (spec 05 2.4.3 & 3.6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EkmanUpwellingField {
+    /// Signed coastal vertical Ekman velocity `w_ekman` (m/s): positive for offshore-Ekman
+    /// upwelling (e.g. equatorward winds on eastern ocean boundaries), negative for downwelling,
+    /// zero for open-ocean and land cells.
+    pub w_ekman_m_s: Vec<f64>,
+    /// Positive coastal upwelling volume flux `W_up = max(0, sum M_E l_c)` (m^3/s).
+    pub upwelling_flux_m3_s: Vec<f64>,
+    /// Length-weighted offshore Ekman transport per unit coastline `M_E` (m^2/s).
+    pub upwelling_index_m2_s: Vec<f64>,
+    /// True for wet cells sharing at least one edge with a dry cell.
+    pub is_coastal: Vec<bool>,
+    /// True for coastal wet cells whose coast lies to the east (ocean lies west of land:
+    /// eastern boundary upwelling regions like Peru, California, Canary, Benguela).
+    pub is_eastern_boundary: Vec<bool>,
+}
+
+/// Diagnoses coastal wind-driven Ekman upwelling along every wet/dry coastline edge.
+///
+/// For a coastal edge of length `l_c` between dry cell `d` and wet cell `w`, the offshore unit
+/// tangent vector `n_off` points from `d` into `w`, and the alongshore unit tangent vector is
+/// `t_coast = k_hat x n_off`. Because Ekman transport is `M_E = (tau x k_hat) / (rho_0 f)`, its
+/// offshore component is identically `M_E . n_off = (tau . t_coast) / (rho_0 f)`, giving positive
+/// upwelling for equatorward winds along eastern ocean boundaries in both hemispheres (and for
+/// poleward winds along western boundaries).
+pub fn coastal_ekman_upwelling(
+    mesh: &CubedSphere,
+    planet: &PlanetClimate,
+    ocean: &OceanBasins,
+    tau: &[[f64; 3]],
+    params: &EkmanUpwellingParams,
+) -> DeepTimeResult<EkmanUpwellingField> {
+    planet.validate()?;
+    params.validate()?;
+    let n = mesh.cell_count();
+    if tau.len() != n || ocean.wet.len() != n {
+        return Err(DeepTimeError::invalid_config(
+            "coastal_ekman_upwelling: tau/wet length does not match the mesh",
+        ));
+    }
+    if let Some(i) = tau.iter().position(|v| v.iter().any(|x| !x.is_finite())) {
+        return Err(DeepTimeError::invalid_config(format!(
+            "coastal_ekman_upwelling: non-finite wind stress at cell {i}"
+        )));
+    }
+    let f_min = 2.0 * planet.omega_rad_s * params.min_coriolis_lat_rad.sin();
+    let mut q_sum = vec![0.0; n];
+    let mut coast_len = vec![0.0; n];
+    let mut east_offshore = vec![0.0; n];
+    let mut is_coastal = vec![false; n];
+
+    for edge in &mesh.edges {
+        let (a, b) = (edge.cells[0] as usize, edge.cells[1] as usize);
+        if ocean.wet[a] == ocean.wet[b] {
+            continue;
+        }
+        let (w, d) = if ocean.wet[a] { (a, b) } else { (b, a) };
+        let diff = sub3(mesh.pos[w], mesh.pos[d]);
+        let rad = dot3(diff, mesh.pos[w]);
+        let off = sub3(diff, scale3(mesh.pos[w], rad));
+        let off_n = norm3(off);
+        if off_n <= 0.0 {
+            continue;
+        }
+        let n_offshore = scale3(off, 1.0 / off_n);
+        let t_coast = cross3(mesh.pos[w], n_offshore);
+        let f = planet.coriolis(mesh.pos[w]);
+        let inv_f = if f.abs() >= f_min {
+            1.0 / f
+        } else {
+            f / (f_min * f_min)
+        };
+        let m_offshore = dot3(tau[w], t_coast) * inv_f / params.rho_0;
+        q_sum[w] += m_offshore * edge.length_m;
+        coast_len[w] += edge.length_m;
+        east_offshore[w] += dot3(n_offshore, mesh.east[w]) * edge.length_m;
+        is_coastal[w] = true;
+    }
+
+    let mut w_ekman_m_s = vec![0.0; n];
+    let mut upwelling_flux_m3_s = vec![0.0; n];
+    let mut upwelling_index_m2_s = vec![0.0; n];
+    let mut is_eastern_boundary = vec![false; n];
+    for c in 0..n {
+        if is_coastal[c] && coast_len[c] > 0.0 {
+            w_ekman_m_s[c] = q_sum[c] / mesh.area_m2[c];
+            upwelling_flux_m3_s[c] = q_sum[c].max(0.0);
+            upwelling_index_m2_s[c] = q_sum[c] / coast_len[c];
+            is_eastern_boundary[c] = east_offshore[c] < 0.0;
+        }
+    }
+    Ok(EkmanUpwellingField {
+        w_ekman_m_s,
+        upwelling_flux_m3_s,
+        upwelling_index_m2_s,
+        is_coastal,
+        is_eastern_boundary,
+    })
+}
+
+/// Slab heat sink `U_up = -rho_w c_w (W_up / A_i) (T_m - T_sub)` (W m^-2, <= 0) due to coastal
+/// Ekman upwelling of cool thermocline water `T_sub = T_deep + (T_m - T_deep) exp(-z_u / z_th)`
+/// (spec 05 2.4.3).
+pub fn ekman_upwelling_cooling_w_m2(
+    mesh: &CubedSphere,
+    field: &EkmanUpwellingField,
+    t_slab_k: &[f64],
+    t_deep_k: f64,
+    params: &EkmanUpwellingParams,
+) -> DeepTimeResult<Vec<f64>> {
+    params.validate()?;
+    let n = mesh.cell_count();
+    check_field("t_slab_k", t_slab_k, n)?;
+    if !t_deep_k.is_finite() || field.upwelling_flux_m3_s.len() != n {
+        return Err(DeepTimeError::invalid_config(
+            "ekman_upwelling_cooling_w_m2: invalid t_deep_k or mismatched field length",
+        ));
+    }
+    let att = (-params.upwelling_depth_m / params.thermocline_depth_m).exp();
+    let rc = params.rho_0 * CP_SEAWATER;
+    Ok((0..n)
+        .map(|c| {
+            let w_up = field.upwelling_flux_m3_s[c];
+            if w_up <= 0.0 {
+                return 0.0;
+            }
+            let t_sub = t_deep_k + (t_slab_k[c] - t_deep_k) * att;
+            let dt = (t_slab_k[c] - t_sub).max(0.0);
+            -rc * (w_up / mesh.area_m2[c]) * dt
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------- Circumpolar ACC & Island Rule
+
+/// Parameters for circumpolar channel (ACC) and Godfrey's Island Rule diagnostics (spec 05 2.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CircumpolarParams {
+    /// Reference seawater density `rho_0` (kg m^-3).
+    pub rho_0: f64,
+    /// Effective bottom/topographic form-drag inverse timescale `r_acc` (s^-1).
+    /// Calibrated so Earth Southern Ocean westerlies across an open Drake Passage produce
+    /// ~100 to 150 Sv (spec 05 2.4.1).
+    pub form_drag_s_inv: f64,
+    /// Latitude above which polar cells are excluded from zonal passage loops (rad).
+    pub polar_exclusion_lat_rad: f64,
+}
+
+impl CircumpolarParams {
+    pub fn earthlike() -> Self {
+        Self {
+            rho_0: RHO_SEAWATER,
+            form_drag_s_inv: 8.0e-7,
+            polar_exclusion_lat_rad: 82.0_f64.to_radians(),
+        }
+    }
+
+    pub fn validate(&self) -> DeepTimeResult<()> {
+        if !(self.rho_0.is_finite()
+            && self.rho_0 > 0.0
+            && self.form_drag_s_inv.is_finite()
+            && self.form_drag_s_inv > 0.0
+            && self.polar_exclusion_lat_rad.is_finite()
+            && self.polar_exclusion_lat_rad > 0.0
+            && self.polar_exclusion_lat_rad < FRAC_PI_2)
+        {
+            return Err(DeepTimeError::invalid_config(format!(
+                "invalid CircumpolarParams {self:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One detected unobstructed zonal circumpolar ocean passage (e.g. open Drake Passage / ACC).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircumpolarPassage {
+    pub lat_min_rad: f64,
+    pub lat_max_rad: f64,
+    pub mean_lat_rad: f64,
+    /// Meridional channel width `R * (lat_max - lat_min)` (m).
+    pub channel_width_m: f64,
+    /// Area-weighted mean eastward wind stress in the passage (Pa).
+    pub mean_zonal_wind_stress_pa: f64,
+    /// Signed zonal volume transport (m^3/s; positive eastward, e.g. ACC).
+    pub transport_m3_s: f64,
+    /// Wet cells belonging to the unobstructed passage band.
+    pub cells: Vec<u32>,
+}
+
+/// All unobstructed circumpolar ocean passages and their combined transport.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircumpolarTransport {
+    pub passages: Vec<CircumpolarPassage>,
+    pub total_transport_m3_s: f64,
+}
+
+/// Godfrey's (1989) Island Rule circulation diagnostic for one connected dry landmass.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IslandCirculation {
+    pub island_id: u32,
+    pub cell_count: usize,
+    pub area_m2: f64,
+    pub lat_min_rad: f64,
+    pub lat_max_rad: f64,
+    /// True if the landmass touches a polar cap (`|lat| >= polar_exclusion_lat_rad`).
+    pub is_polar_cap: bool,
+    /// True if an unobstructed circumpolar ocean passage separates this landmass from other
+    /// continents, or if it is an isolated island bounded by open ocean.
+    pub is_isolated: bool,
+    /// Godfrey streamfunction constant `Psi_island` (m^3/s).
+    pub psi_m3_s: f64,
+}
+
+/// Builds a wet-cell face adjacency list from `mesh.edges`.
+fn wet_adjacency(mesh: &CubedSphere, wet: &[bool]) -> Vec<Vec<usize>> {
+    let n = mesh.cell_count();
+    let mut adj = vec![Vec::new(); n];
+    for e in &mesh.edges {
+        let (a, b) = (e.cells[0] as usize, e.cells[1] as usize);
+        if wet[a] && wet[b] {
+            adj[a].push(b);
+            adj[b].push(a);
+        }
+    }
+    adj
+}
+
+/// Returns true iff the masked cell subgraph contains a face-connected cycle with nonzero
+/// longitude winding (`|sum dlon| = 2 pi`) encircling the rotation axis.
+fn has_zonal_wrapping_loop(adj: &[Vec<usize>], lon: &[f64], mask: &[bool]) -> bool {
+    let n = mask.len();
+    let mut visited = vec![false; n];
+    let mut unwrapped = vec![0.0f64; n];
+    let mut queue = VecDeque::new();
+    for start in 0..n {
+        if !mask[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        unwrapped[start] = lon[start];
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            for &v in &adj[u] {
+                if !mask[v] {
+                    continue;
+                }
+                let dlon = (lon[v] - lon[u] + PI).rem_euclid(TAU) - PI;
+                let next_u = unwrapped[u] + dlon;
+                if !visited[v] {
+                    visited[v] = true;
+                    unwrapped[v] = next_u;
+                    queue.push_back(v);
+                } else if (unwrapped[v] - next_u).abs() > PI {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects all unobstructed circumpolar zonal ocean passages and computes their wind-driven
+/// barotropic channel transport (`Psi_ACC = (<tau_east> / (rho_0 r_acc)) * L_y`).
+///
+/// Uses an unwrapped-longitude fundamental-group BFS across latitude strips, so it is
+/// mesh-agnostic on the cubed sphere and detects open vs closed gateways (such as Drake Passage)
+/// directly from `ocean.wet`.
+pub fn circumpolar_channel_transport(
+    mesh: &CubedSphere,
+    planet: &PlanetClimate,
+    ocean: &OceanBasins,
+    tau: &[[f64; 3]],
+    params: &CircumpolarParams,
+) -> DeepTimeResult<CircumpolarTransport> {
+    planet.validate()?;
+    params.validate()?;
+    let n = mesh.cell_count();
+    if tau.len() != n || ocean.wet.len() != n {
+        return Err(DeepTimeError::invalid_config(
+            "circumpolar_channel_transport: tau/wet length does not match the mesh",
+        ));
+    }
+    if let Some(i) = tau.iter().position(|v| v.iter().any(|x| !x.is_finite())) {
+        return Err(DeepTimeError::invalid_config(format!(
+            "circumpolar_channel_transport: non-finite wind stress at cell {i}"
+        )));
+    }
+    let adj = wet_adjacency(mesh, &ocean.wet);
+    let mut lat = Vec::with_capacity(n);
+    let mut lon = Vec::with_capacity(n);
+    for p in &mesh.pos {
+        let (la, lo) = lat_lon(*p);
+        lat.push(la);
+        lon.push(lo);
+    }
+    let r = mesh.radius_m();
+    let dx_ang = (4.0 * PI / n as f64).sqrt();
+    let strip_w = (1.35 * dx_ang).max(6.0_f64.to_radians());
+    let step = 0.5 * strip_w;
+    let lim = params.polar_exclusion_lat_rad;
+    let n_strips = (((2.0 * lim - strip_w) / step).floor() as usize).max(1) + 1;
+
+    let mut open_strips: Vec<(f64, f64)> = Vec::new();
+    let mut mask = vec![false; n];
+    for s in 0..n_strips {
+        let lo = (-lim + s as f64 * step).min(lim - strip_w);
+        let hi = lo + strip_w;
+        for c in 0..n {
+            mask[c] = ocean.wet[c] && lat[c] >= lo && lat[c] <= hi;
+        }
+        if has_zonal_wrapping_loop(&adj, &lon, &mask) {
+            if let Some(last) = open_strips.last_mut()
+                && lo <= last.1 + 1e-12
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                open_strips.push((lo, hi));
+            }
+        }
+    }
+
+    let mut passages = Vec::with_capacity(open_strips.len());
+    let mut total = 0.0;
+    for (lo, hi) in open_strips {
+        let mut cells = Vec::new();
+        let (mut w_area, mut tau_e_sum, mut lat_sum) = (0.0, 0.0, 0.0);
+        let (mut c_lo, mut c_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for c in 0..n {
+            if ocean.wet[c] && lat[c] >= lo && lat[c] <= hi {
+                cells.push(c as u32);
+                let a = mesh.area_m2[c];
+                w_area += a;
+                tau_e_sum += a * dot3(tau[c], mesh.east[c]);
+                lat_sum += a * lat[c];
+                c_lo = c_lo.min(lat[c]);
+                c_hi = c_hi.max(lat[c]);
+            }
+        }
+        if cells.is_empty() || w_area <= 0.0 {
+            continue;
+        }
+        let lat_min_rad = c_lo.max(lo);
+        let lat_max_rad = c_hi.min(hi);
+        let mean_lat_rad = lat_sum / w_area;
+        let mean_tau_e = tau_e_sum / w_area;
+        // Effective meridional channel width: at least one cell spacing for a single-row strait.
+        let channel_width_m = r * (lat_max_rad - lat_min_rad).max(dx_ang);
+        let transport_m3_s = mean_tau_e * channel_width_m / (params.rho_0 * params.form_drag_s_inv);
+        total += transport_m3_s;
+        passages.push(CircumpolarPassage {
+            lat_min_rad,
+            lat_max_rad,
+            mean_lat_rad,
+            channel_width_m,
+            mean_zonal_wind_stress_pa: mean_tau_e,
+            transport_m3_s,
+            cells,
+        });
+    }
+    Ok(CircumpolarTransport {
+        passages,
+        total_transport_m3_s: total,
+    })
+}
+
+/// Connected components of dry (`!ocean.wet`) cells: returns `(component_of_cell, components)`.
+fn dry_components(mesh: &CubedSphere, wet: &[bool]) -> (Vec<u32>, Vec<Vec<usize>>) {
+    let n = mesh.cell_count();
+    let mut adj = vec![Vec::new(); n];
+    for e in &mesh.edges {
+        let (a, b) = (e.cells[0] as usize, e.cells[1] as usize);
+        if !wet[a] && !wet[b] {
+            adj[a].push(b);
+            adj[b].push(a);
+        }
+    }
+    let mut comp_of = vec![NO_BASIN; n];
+    let mut comps = Vec::new();
+    let mut q = VecDeque::new();
+    for seed in 0..n {
+        if wet[seed] || comp_of[seed] != NO_BASIN {
+            continue;
+        }
+        let id = comps.len() as u32;
+        comp_of[seed] = id;
+        let mut members = vec![seed];
+        q.push_back(seed);
+        while let Some(u) = q.pop_front() {
+            for &v in &adj[u] {
+                if comp_of[v] == NO_BASIN {
+                    comp_of[v] = id;
+                    members.push(v);
+                    q.push_back(v);
+                }
+            }
+        }
+        comps.push(members);
+    }
+    (comp_of, comps)
+}
+
+/// Evaluates Godfrey's (1989) Island Rule streamfunction `Psi_k` for each connected dry landmass.
+///
+/// - For a polar cap landmass separated from other continents by an unobstructed circumpolar
+///   ocean passage (e.g. Antarctica when Drake Passage is open), `Psi_k` equals the circumpolar
+///   passage transport.
+/// - For a non-polar isolated island spanning `[lat_S, lat_N]`, integrates the zonal wind stress
+///   along the northern latitude circle `lat_N` eastward and southern latitude circle `lat_S`
+///   westward around the open ocean eastward of the island, yielding
+///   `Psi_I = (1 / (rho_0 (f_N - f_S))) * oint tau . dl`.
+pub fn godfrey_island_rule(
+    mesh: &CubedSphere,
+    planet: &PlanetClimate,
+    ocean: &OceanBasins,
+    tau: &[[f64; 3]],
+    params: &CircumpolarParams,
+) -> DeepTimeResult<Vec<IslandCirculation>> {
+    let circ = circumpolar_channel_transport(mesh, planet, ocean, tau, params)?;
+    let n = mesh.cell_count();
+    let r = mesh.radius_m();
+    let dx_ang = (4.0 * PI / n as f64).sqrt();
+    let lat: Vec<f64> = mesh.pos.iter().map(|p| lat_lon(*p).0).collect();
+    let lon: Vec<f64> = mesh.pos.iter().map(|p| lat_lon(*p).1).collect();
+    let (_, comps) = dry_components(mesh, &ocean.wet);
+
+    // Helper: zonal integral of tau_east * R * cos(lat) dlon over wet cells in a thin latitude
+    // strip around `target_lat`, eastward from `start_lon` until hitting a dry barrier (or full
+    // 2*pi if unobstructed).
+    let zonal_tau_integral = |target_lat: f64, start_lon: f64| -> f64 {
+        let half_w = 0.75 * dx_ang;
+        let n_bins = (4 * mesh.face_res() as usize).max(16);
+        let dlon = TAU / n_bins as f64;
+        let mut wet_sum = vec![0.0; n_bins];
+        let mut wet_w = vec![0.0; n_bins];
+        let mut dry_hit = vec![false; n_bins];
+        for c in 0..n {
+            if (lat[c] - target_lat).abs() <= half_w {
+                let rel = (lon[c] - start_lon).rem_euclid(TAU);
+                let b = ((rel / dlon) as usize).min(n_bins - 1);
+                if ocean.wet[c] {
+                    wet_sum[b] += mesh.area_m2[c] * dot3(tau[c], mesh.east[c]);
+                    wet_w[b] += mesh.area_m2[c];
+                } else {
+                    dry_hit[b] = true;
+                }
+            }
+        }
+        // Start just east of the island's western coast (skip bin 0 if it touches the island).
+        let mut integral = 0.0;
+        let mut started_wet = false;
+        let ds = r * target_lat.cos().abs() * dlon;
+        for b in 0..n_bins {
+            if dry_hit[b] {
+                if started_wet {
+                    break;
+                }
+                continue;
+            }
+            if wet_w[b] > 0.0 {
+                started_wet = true;
+                integral += (wet_sum[b] / wet_w[b]) * ds;
+            }
+        }
+        integral
+    };
+
+    let mut out = Vec::with_capacity(comps.len());
+    for (idx, members) in comps.iter().enumerate() {
+        let mut area = 0.0;
+        let (mut la_min, mut la_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut lon_w = f64::INFINITY;
+        for &c in members {
+            area += mesh.area_m2[c];
+            la_min = la_min.min(lat[c]);
+            la_max = la_max.max(lat[c]);
+            lon_w = lon_w.min(lon[c]);
+        }
+        let is_polar_cap =
+            la_min <= -params.polar_exclusion_lat_rad || la_max >= params.polar_exclusion_lat_rad;
+        if is_polar_cap {
+            // Check whether an open circumpolar passage borders this polar cap.
+            let matching = circ.passages.iter().find(|p| {
+                if la_min <= -params.polar_exclusion_lat_rad {
+                    p.mean_lat_rad < 0.0 && p.lat_min_rad >= la_max - 2.5 * dx_ang
+                } else {
+                    p.mean_lat_rad > 0.0 && p.lat_max_rad <= la_min + 2.5 * dx_ang
+                }
+            });
+            let (is_isolated, psi_m3_s) = match matching {
+                Some(p) => (true, p.transport_m3_s),
+                None => (false, 0.0),
+            };
+            out.push(IslandCirculation {
+                island_id: idx as u32,
+                cell_count: members.len(),
+                area_m2: area,
+                lat_min_rad: la_min,
+                lat_max_rad: la_max,
+                is_polar_cap: true,
+                is_isolated,
+                psi_m3_s,
+            });
+        } else {
+            let f_n = 2.0 * planet.omega_rad_s * la_max.sin();
+            let f_s = 2.0 * planet.omega_rad_s * la_min.sin();
+            let df = f_n - f_s;
+            let (is_isolated, psi_m3_s) = if df.abs() > 1e-6 {
+                let int_n = zonal_tau_integral(la_max, lon_w);
+                let int_s = zonal_tau_integral(la_min, lon_w);
+                // Godfrey contour: eastward along lat_N, westward along lat_S.
+                let contour = int_n - int_s;
+                (true, contour / (params.rho_0 * df))
+            } else {
+                (true, 0.0)
+            };
+            out.push(IslandCirculation {
+                island_id: idx as u32,
+                cell_count: members.len(),
+                area_m2: area,
+                lat_min_rad: la_min,
+                lat_max_rad: la_max,
+                is_polar_cap: false,
+                is_isolated,
+                psi_m3_s,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Solves per-basin Stommel gyres and superimposes the exact non-divergent circumpolar streamfunction
+/// across every detected unobstructed zonal passage (e.g. ACC through an open Drake Passage).
+///
+/// Every coastline remains impermeable (`Q = 0` across every wet/dry edge) and every cell's net
+/// transport telescopes identically to zero.
+pub fn stommel_gyres_with_acc(
+    mesh: &CubedSphere,
+    planet: &PlanetClimate,
+    ocean: &OceanBasins,
+    tau: &[[f64; 3]],
+    gyre_params: &GyreParams,
+    circ_params: &CircumpolarParams,
+) -> DeepTimeResult<(GyreField, CircumpolarTransport)> {
+    let mut gyre = stommel_gyres(mesh, planet, ocean, tau, gyre_params)?;
+    let circ = circumpolar_channel_transport(mesh, planet, ocean, tau, circ_params)?;
+    if circ.passages.is_empty() {
+        return Ok((gyre, circ));
+    }
+    let (dry_of, comps) = dry_components(mesh, &ocean.wet);
+    let comp_mean_lat: Vec<f64> = comps
+        .iter()
+        .map(|members| {
+            let (mut s, mut a) = (0.0, 0.0);
+            for &c in members {
+                s += mesh.area_m2[c] * lat_lon(mesh.pos[c]).0;
+                a += mesh.area_m2[c];
+            }
+            s / a.max(1.0)
+        })
+        .collect();
+
+    for passage in &circ.passages {
+        if passage.transport_m3_s == 0.0 {
+            continue;
+        }
+        let span = (passage.lat_max_rad - passage.lat_min_rad).max(1e-6);
+        for (v, dual) in mesh.dual.iter().enumerate() {
+            // If the vertex touches any dry cell, pin it to that landmass's side of the passage
+            // so every coastal edge remains strictly impermeable.
+            let dry_comp = dual
+                .cells()
+                .iter()
+                .map(|&c| dry_of[c as usize])
+                .find(|&id| id != NO_BASIN);
+            let add_psi = if let Some(id) = dry_comp {
+                if comp_mean_lat[id as usize] >= passage.mean_lat_rad {
+                    passage.transport_m3_s
+                } else {
+                    0.0
+                }
+            } else {
+                let vlat = lat_lon(mesh.vertices[v]).0;
+                let frac = ((vlat - passage.lat_min_rad) / span).clamp(0.0, 1.0);
+                passage.transport_m3_s * frac
+            };
+            gyre.psi_vertex_m3_s[v] += add_psi;
+        }
+    }
+    gyre.edge_flux_m3_s =
+        deeptime_kernel::solver::edge_fluxes_from_streamfunction(mesh, &gyre.psi_vertex_m3_s)?;
+    Ok((gyre, circ))
 }

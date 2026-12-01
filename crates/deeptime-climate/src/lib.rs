@@ -36,6 +36,7 @@ pub mod circulation;
 pub mod ebm;
 pub mod koppen;
 pub mod ocean;
+pub mod olr;
 pub mod orbit;
 pub mod satellite;
 pub mod topography_sweep;

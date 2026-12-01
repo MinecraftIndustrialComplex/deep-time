@@ -33,6 +33,7 @@ use crate::ocean::{
     advect_slab_heat, apply_overturning_heat, stommel_gyres, substeps_for, walin_overturning,
     wind_stress,
 };
+use crate::olr::{KopparapuOlrTable, OlrModel};
 use crate::orbit::InsolationCalendar;
 use crate::{
     CP_SEAWATER, KELVIN, LATENT_FUSION, PlanetClimate, RHO_ICE, RHO_SEAWATER, check_field,
@@ -150,6 +151,33 @@ pub fn classify_phase(
     }
 }
 
+/// Classifies the phase from `S_eff`, stellar `T_eff`, global mean temperature, ice fraction,
+/// largest absorbed flux, and an explicit [`OlrModel`] (supporting Kopparapu 2013/2014 limits).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_phase_with_olr_model(
+    s_eff: f64,
+    t_eff_k: f64,
+    global_mean_t_k: f64,
+    ice_fraction: f64,
+    max_asr_w_m2: f64,
+    pco2_ppm: f64,
+    olr: &OlrClosure,
+    olr_model: &OlrModel,
+    table: Option<&KopparapuOlrTable>,
+) -> DeepTimeResult<PlanetPhase> {
+    let olr_max = olr_model.runaway_olr_max_w_m2(olr, table, pco2_ppm)?;
+    let mut eff_olr = *olr;
+    eff_olr.olr_max_w_m2 = olr_max;
+    Ok(classify_phase(
+        s_eff,
+        t_eff_k,
+        global_mean_t_k,
+        ice_fraction,
+        max_asr_w_m2,
+        &eff_olr,
+    ))
+}
+
 /// Albedo parameters (spec 05 2.2.7).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AlbedoParams {
@@ -200,6 +228,9 @@ impl AlbedoParams {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EbmParams {
     pub olr: OlrClosure,
+    /// Selectable OLR closure model (defaults to `OlrModel::LinearLog` for backward compatibility).
+    #[serde(default)]
+    pub olr_model: OlrModel,
     pub albedo: AlbedoParams,
     /// Land tile capacity: air column plus soil skin (J m^-2 K^-1).
     pub c_land_j_m2_k: f64,
@@ -249,6 +280,7 @@ impl EbmParams {
     pub fn earthlike() -> Self {
         Self {
             olr: OlrClosure::earthlike(),
+            olr_model: OlrModel::LinearLog,
             albedo: AlbedoParams::earthlike(),
             c_land_j_m2_k: 1.1e7,
             c_air_j_m2_k: 1.0e7,
@@ -279,6 +311,7 @@ impl EbmParams {
 
     pub fn validate(&self) -> DeepTimeResult<()> {
         self.olr.validate()?;
+        self.olr_model.validate(&self.olr)?;
         for (name, v) in [
             ("c_land_j_m2_k", self.c_land_j_m2_k),
             ("c_air_j_m2_k", self.c_air_j_m2_k),
@@ -675,8 +708,25 @@ pub fn run_year(
     state: &mut EbmState,
     forcing: &EbmForcing<'_>,
 ) -> DeepTimeResult<AnnualClimate> {
+    run_year_with_olr_table(mesh, planet, p, surface, ops, state, forcing, None)
+}
+
+/// Integrates one year of the seasonal EBM with an optional caller-provided Kopparapu OLR table
+/// (when `None` and `p.olr_model` is [`OlrModel::Kopparapu`], uses the cached Earth-like table).
+#[allow(clippy::too_many_arguments)]
+pub fn run_year_with_olr_table(
+    mesh: &CubedSphere,
+    planet: &PlanetClimate,
+    p: &EbmParams,
+    surface: &EbmSurface,
+    ops: &EbmOperators,
+    state: &mut EbmState,
+    forcing: &EbmForcing<'_>,
+    olr_table: Option<&KopparapuOlrTable>,
+) -> DeepTimeResult<AnnualClimate> {
     let n = mesh.cell_count();
     planet.validate()?;
+    p.validate()?;
     surface.validate(n)?;
     if ops.land_frac != state.land_frac {
         return Err(DeepTimeError::invalid_config(
@@ -690,11 +740,22 @@ pub fn run_year(
             forcing.calendar.steps()
         )));
     }
-    if !(forcing.pco2_ppm > 0.0 && forcing.year_s > 0.0) {
+    if !(forcing.pco2_ppm.is_finite()
+        && forcing.pco2_ppm > 0.0
+        && forcing.year_s.is_finite()
+        && forcing.year_s > 0.0)
+    {
         return Err(DeepTimeError::invalid_config(
-            "EBM forcing needs pCO2 > 0 and year > 0",
+            "EBM forcing needs finite pCO2 > 0 and year > 0",
         ));
     }
+    let kopparapu_tbl: Option<&KopparapuOlrTable> = match p.olr_model {
+        OlrModel::LinearLog => None,
+        OlrModel::Kopparapu(_) => Some(match olr_table {
+            Some(t) => t,
+            None => KopparapuOlrTable::cached_earthlike()?,
+        }),
+    };
     let dt = forcing.year_s / steps as f64;
     let sea: Vec<f64> = state.land_frac.iter().map(|f| 1.0 - f).collect();
     let lat: Vec<f64> = mesh.pos.iter().map(|q| lat_lon(*q).0).collect();
@@ -708,7 +769,7 @@ pub fn run_year(
     let area_total: f64 = mesh.area_m2.iter().sum();
     let fco2 = p.olr.co2_forcing(forcing.pco2_ppm);
     let olr0 = p.olr.a0_w_m2 - p.olr.b_w_m2_k * KELVIN;
-    let b = p.olr.b_w_m2_k;
+    let b_linear = p.olr.b_w_m2_k;
     let (cl, ca, cm) = (p.c_land_j_m2_k, p.c_air_j_m2_k, p.c_slab_j_m2_k());
     let mut cfg = SolverConfig::new("climate.ebm", PreconditionerKind::Jacobi);
     cfg.rel_tol = 1e-12;
@@ -762,8 +823,66 @@ pub fn run_year(
             let asr_o = (1.0 - p.albedo.toa(alb_sea_s)) * q;
             max_asr = max_asr.max(if f > 0.0 { asr_l } else { 0.0 });
             max_asr = max_asr.max(if f < 1.0 { asr_o } else { 0.0 });
-            let c0_l = olr0 - fco2 - p.snowball_cloud_w_m2 * land_frozen;
-            let c0_o = olr0 - fco2 - p.snowball_cloud_w_m2 * ai;
+            let (c0_l, b_l) = if f > 0.0 {
+                match p.olr_model {
+                    OlrModel::LinearLog => {
+                        (olr0 - fco2 - p.snowball_cloud_w_m2 * land_frozen, b_linear)
+                    }
+                    OlrModel::Kopparapu(kcfg) => {
+                        let (o_val, slope) = kcfg.evaluate(
+                            kopparapu_tbl.expect("kopparapu table validated"),
+                            state.t_land_k[c],
+                            forcing.pco2_ppm,
+                        )?;
+                        if !(slope.is_finite() && slope > 0.0) {
+                            return Err(DeepTimeError::numerical_divergence(
+                                "climate.ebm",
+                                s as u64,
+                                format!(
+                                    "Kopparapu OLR reached non-positive slope {slope:.4} W m^-2 K^-1 \
+                                     at land cell {c} (T = {:.2} K, runaway greenhouse plateau)",
+                                    state.t_land_k[c]
+                                ),
+                            ));
+                        }
+                        (
+                            o_val - slope * state.t_land_k[c] - p.snowball_cloud_w_m2 * land_frozen,
+                            slope,
+                        )
+                    }
+                }
+            } else {
+                (0.0, b_linear)
+            };
+            let (c0_o, b_o) = if f < 1.0 {
+                match p.olr_model {
+                    OlrModel::LinearLog => (olr0 - fco2 - p.snowball_cloud_w_m2 * ai, b_linear),
+                    OlrModel::Kopparapu(kcfg) => {
+                        let (o_val, slope) = kcfg.evaluate(
+                            kopparapu_tbl.expect("kopparapu table validated"),
+                            state.t_ocean_air_k[c],
+                            forcing.pco2_ppm,
+                        )?;
+                        if !(slope.is_finite() && slope > 0.0) {
+                            return Err(DeepTimeError::numerical_divergence(
+                                "climate.ebm",
+                                s as u64,
+                                format!(
+                                    "Kopparapu OLR reached non-positive slope {slope:.4} W m^-2 K^-1 \
+                                     at sea cell {c} (T = {:.2} K, runaway greenhouse plateau)",
+                                    state.t_ocean_air_k[c]
+                                ),
+                            ));
+                        }
+                        (
+                            o_val - slope * state.t_ocean_air_k[c] - p.snowball_cloud_w_m2 * ai,
+                            slope,
+                        )
+                    }
+                }
+            } else {
+                (0.0, b_linear)
+            };
             let i3 = 3 * c;
             step_asr += ar * (f * asr_l + (1.0 - f) * asr_o);
             ice_area_sum += ar * (f * land_frozen + (1.0 - f) * ai);
@@ -773,7 +892,7 @@ pub fn run_year(
             let ex = ar * p.land_sea_exchange_w_m2_k * f * (1.0 - f);
             if f > 0.0 {
                 cap[i3] = ar * f * cl;
-                rad[i3] = ar * f * b;
+                rad[i3] = ar * f * b_l;
                 src[i3] = ar * f * (asr_l - c0_l);
                 a.add(i3, i3 as u32, cap[i3] / dt + rad[i3] + ex)?;
             } else {
@@ -782,7 +901,7 @@ pub fn run_year(
             if f < 1.0 {
                 let s1 = 1.0 - f;
                 cap[i3 + 1] = ar * s1 * ca;
-                rad[i3 + 1] = ar * s1 * b;
+                rad[i3 + 1] = ar * s1 * b_o;
                 src[i3 + 1] = ar * s1 * (asr_o - c0_o);
                 cap[i3 + 2] = ar * s1 * cm;
                 let gc = ar * s1 * gcoup;

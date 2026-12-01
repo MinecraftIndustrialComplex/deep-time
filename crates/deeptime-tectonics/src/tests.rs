@@ -805,3 +805,278 @@ fn sheet_solver_fails_explicitly_instead_of_accepting_bad_states() {
     s.s_kg_m2[3] = -1.0;
     assert!(s.outputs(&mesh, &SlabParams::default()).is_err());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 4-2: NNR-MORVEL56 Day-1 real-Earth benchmark & N=8/16/32 resolution convergence
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn nnr_morvel56_present_earth_benchmark_reproduces_plate_speed_contrast_and_correlation() {
+    let t0 = Instant::now();
+    let (model, rep) = run_nnr_morvel56_benchmark(16).unwrap();
+    model.state().validate(model.mesh()).unwrap();
+
+    eprintln!(
+        "NNR-MORVEL56 N=16: {:.2}s, Picard {} iters, {} PCG iters, global RMS pred {:.2} vs ref \
+         {:.2} cm/yr, vec_corr={:.3}, speed_r={:.3}, oc/cont={:.2}",
+        t0.elapsed().as_secs_f64(),
+        rep.picard_iters,
+        rep.linear_iters,
+        rep.global_rms_predicted_cm_yr,
+        rep.global_rms_reference_cm_yr,
+        rep.global_vector_correlation,
+        rep.plate_speed_pearson_r,
+        rep.oceanic_to_continental_speed_ratio,
+    );
+    for p in &rep.plates {
+        eprintln!(
+            "  {:15} ({:3} cells): pred={:5.2} cm/yr, ref={:5.2} cm/yr, align={:+.3}",
+            p.plate.name(),
+            p.cell_count,
+            p.predicted_mean_speed_cm_yr,
+            p.reference_mean_speed_cm_yr,
+            p.vector_alignment,
+        );
+    }
+
+    let pac = rep.plate(EarthPlate::Pacific).unwrap();
+    let naz = rep.plate(EarthPlate::Nazca).unwrap();
+    let aus = rep.plate(EarthPlate::IndoAustralian).unwrap();
+    let afr = rep.plate(EarthPlate::Africa).unwrap();
+    let ant = rep.plate(EarthPlate::Antarctica).unwrap();
+    let eur = rep.plate(EarthPlate::Eurasia).unwrap();
+
+    // Fast slab-pulled oceanic plates (5 to 11 cm/yr) toward circum-Pacific trenches.
+    assert!(
+        (5.0..=11.0).contains(&pac.predicted_mean_speed_cm_yr),
+        "Pacific speed {:.2} cm/yr",
+        pac.predicted_mean_speed_cm_yr
+    );
+    assert!(
+        (5.0..=11.0).contains(&naz.predicted_mean_speed_cm_yr),
+        "Nazca speed {:.2} cm/yr",
+        naz.predicted_mean_speed_cm_yr
+    );
+    assert!(
+        pac.vector_alignment > 0.7,
+        "Pacific must move toward circum-Pacific trenches (align={:.3})",
+        pac.vector_alignment
+    );
+    assert!(
+        naz.vector_alignment > 0.7,
+        "Nazca must move eastward toward Peru-Chile trench (align={:.3})",
+        naz.vector_alignment
+    );
+    assert!(
+        aus.vector_alignment > 0.7,
+        "Indo-Australian plate must move northward toward Sunda trench (align={:.3})",
+        aus.vector_alignment
+    );
+
+    // Slower continental / ridge-bounded plates (Africa, Antarctica, Eurasia: 1 to 3 cm/yr).
+    for slow in [afr, ant, eur] {
+        assert!(
+            (1.0..=3.0).contains(&slow.predicted_mean_speed_cm_yr),
+            "{} speed {:.2} cm/yr outside 1..=3 cm/yr",
+            slow.plate.name(),
+            slow.predicted_mean_speed_cm_yr
+        );
+        assert!(
+            slow.predicted_mean_speed_cm_yr < 0.55 * pac.predicted_mean_speed_cm_yr,
+            "{} ({:.2}) not clearly slower than Pacific ({:.2})",
+            slow.plate.name(),
+            slow.predicted_mean_speed_cm_yr,
+            pac.predicted_mean_speed_cm_yr
+        );
+    }
+
+    // Clear oceanic-vs-continental contrast and positive correlations with NNR-MORVEL56.
+    assert!(
+        rep.oceanic_to_continental_speed_ratio > 2.5,
+        "oceanic/continental contrast {:.2}",
+        rep.oceanic_to_continental_speed_ratio
+    );
+    assert!(
+        rep.plate_speed_pearson_r > 0.85,
+        "speed correlation {:.3} with NNR-MORVEL56",
+        rep.plate_speed_pearson_r
+    );
+    assert!(
+        rep.global_vector_correlation > 0.70,
+        "global vector correlation {:.3} with NNR-MORVEL56",
+        rep.global_vector_correlation
+    );
+    // Slab pull dominates driving power over GPE (Forsyth & Uyeda 1975).
+    assert!(rep.slab_pull_power_w > rep.gpe_power_w);
+}
+
+#[test]
+fn resolution_convergence_across_n8_n16_n32_velocity_and_dissipation() {
+    let t0 = Instant::now();
+
+    // Part A: Slip-based crack-band plastic dissipation across N = 8, 16, 32 (mesh-independent).
+    let rate = 2.5 * CM_YR;
+    let dmg = DamageParams::default();
+    let dt = 0.5 * MYR;
+    let eq_len = 2.0 * std::f64::consts::PI * R_EARTH;
+    let mut diss_kin = Vec::new();
+    for face_res in [8u32, 16, 32] {
+        let fx = KinematicFixture::equatorial_transform(face_res, R_EARTH, rate, 5).unwrap();
+        let mesh = fx.mesh();
+        let n = mesh.cell_count();
+        let eps = &fx.state().eps_ii_s;
+        let mut damage = vec![0.0; n];
+        for _ in 0..2 {
+            damage_step(mesh, &mut damage, eps, &dmg, dt).unwrap();
+        }
+        let s_y = vec![45e6 * 100_000.0; n];
+        let phi = plastic_dissipation_per_length(mesh, &s_y, &damage, eps, &dmg, eq_len);
+        diss_kin.push((face_res, phi));
+    }
+    let phi32 = diss_kin[2].1;
+    for &(res, phi) in &diss_kin {
+        let rel = (phi - phi32).abs() / phi32;
+        assert!(
+            rel < 0.06,
+            "kinematic plastic dissipation N={res} ({phi:.4e}) vs N=32 ({phi32:.4e}): rel={rel:.3}"
+        );
+    }
+
+    // Part B: Dynamic thin-sheet solve across N = 8, 16, 32 on the Earth snapshot geometry.
+    // Keeps tolerances crisp yet fast so N = 32 finishes well inside the < 4s crate test budget.
+    let col_model = earth_column_model();
+    let sea = ridge_sea_level(&col_model);
+    let mut dyn_results = Vec::new();
+    let mut prev_sol: Option<(CubedSphere, Vec<f64>)> = None;
+    for face_res in [8u32, 16, 32] {
+        let mesh = CubedSphere::new(face_res, R_EARTH).unwrap();
+        let n = mesh.cell_count();
+        let h = (4.0 * std::f64::consts::PI / n as f64).sqrt();
+        let grad = GradientOperator::new(&mesh).unwrap();
+        let mut cols = ocean_columns(n, 100.0);
+        let mut damage = vec![0.0; n];
+        let mut slab = SlabState::new(n);
+        let slab_line =
+            half_space_mass_deficit(3_300.0 * 3.0e-5 * 1_362.0, 1.0e-6, 120.0 * MYR) * 660_000.0;
+        let mut p_interior = Vec::new();
+        for c in 0..n {
+            let p = mesh.pos[c];
+            let (lat, lon) = lat_lon_deg(&mesh, c);
+            let bin = |age: f64| ((age / 10.0).round() * 10.0).clamp(10.0, 150.0);
+            if (0.0..90.0).contains(&lon) {
+                let dist = R_EARTH * (-p[2]).clamp(0.0, 1.0).asin();
+                cols.thermal_age_myr[c] = bin(dist / (5.0 * CM_YR) / MYR);
+                if lat.abs() < 45.0 && (25.0..65.0).contains(&lon) {
+                    p_interior.push(c);
+                }
+            } else if (-50.0..0.0).contains(&lon) {
+                let dist = R_EARTH * p[2].clamp(0.0, 1.0).asin();
+                cols.thermal_age_myr[c] = bin(dist / (2.5 * CM_YR) / MYR);
+            } else if lat.abs() < 70.0
+                && ((90.0..150.0).contains(&lon) || (-90.0..-50.0).contains(&lon))
+            {
+                set_continent(&mut cols, c);
+            }
+            if p[2].abs() < h && p[0] > 0.0 {
+                damage[c] = 1.0;
+            }
+            if p[0].abs() < h && p[2] < 0.0 {
+                damage[c] = 1.0;
+                slab.s_kg_m2[c] = slab_line / (2.0 * mesh.cell_spacing_m(c));
+                let t = mesh.tangent_from_3d(c, [-1.0, 0.0, 0.0]);
+                let p3 = mesh.tangent_to_3d(c, t);
+                let nn = (p3[0] * p3[0] + p3[1] * p3[1] + p3[2] * p3[2]).sqrt();
+                slab.polarity_dir[c] = [p3[0] / nn, p3[1] / nn, p3[2] / nn];
+            }
+        }
+        let fields = ColumnFields::evaluate(&col_model, &cols, sea).unwrap();
+        let mut params = SheetParams::earth_like(PlanetSpec::earthlike().yield_stress_pa);
+        if face_res == 32 {
+            params.linear_rel_tol = 1.0e-6;
+            params.picard_rel_tol = 1.0e-2;
+        }
+        // Nested prolongation from the previous 2x coarser converged velocity field.
+        let v0_buf = prev_sol.as_ref().map(|(cmesh, cv)| {
+            let nf = face_res as usize;
+            let nc = cmesh.face_res() as usize;
+            let mut out = Vec::with_capacity(2 * n);
+            for c in 0..n {
+                let face = c / (nf * nf);
+                let rem = c % (nf * nf);
+                let j = rem / nf;
+                let i = rem % nf;
+                let pc = face * nc * nc + (j / 2) * nc + (i / 2);
+                let v3 = cmesh.tangent_to_3d(pc, [cv[2 * pc], cv[2 * pc + 1]]);
+                let t = mesh.tangent_from_3d(c, v3);
+                out.extend_from_slice(&t);
+            }
+            out
+        });
+        let sol = solve_sheet(
+            &mesh,
+            &grad,
+            &params,
+            &fields,
+            &damage,
+            &slab,
+            v0_buf.as_deref(),
+        )
+        .unwrap();
+        let p_mean = p_interior.iter().map(|&c| sol.speed_m_s(c)).sum::<f64>()
+            / p_interior.len() as f64
+            / CM_YR;
+        let rms = sol.rms_speed_m_s(&mesh) / CM_YR;
+        let drag_diss = sol.forces.basal_drag_dissipation_w;
+        let plastic_diss = plastic_dissipation_per_length(
+            &mesh,
+            &sol.intact_yield_n_m,
+            &damage,
+            &sol.strain.eps_ii_s,
+            &params.damage,
+            std::f64::consts::PI * R_EARTH,
+        );
+        eprintln!(
+            "convergence N={face_res:2}: plate_P={p_mean:.2} cm/yr, rms={rms:.2} cm/yr, \
+             drag_diss={drag_diss:.3e} W, plastic_diss={plastic_diss:.3e} W/m, picard={}, pcg={}",
+            sol.picard_iters, sol.linear_iters
+        );
+        dyn_results.push((face_res, p_mean, rms, drag_diss, plastic_diss));
+        prev_sol = Some((mesh, sol.v));
+    }
+
+    let (_, p8, rms8, drag8, pl8) = dyn_results[0];
+    let (_, p16, rms16, drag16, pl16) = dyn_results[1];
+    let (_, p32, rms32, drag32, pl32) = dyn_results[2];
+    eprintln!(
+        "N=8/16/32 convergence total wall time: {:.2}s",
+        t0.elapsed().as_secs_f64()
+    );
+
+    // Plate P speed and global RMS speed stay consistent across N = 8 -> 16 -> 32, tightening from
+    // coarse (8 vs 32) to finer (16 vs 32).
+    assert!(
+        (p16 - p32).abs() / p32 < 0.25,
+        "plate P speed N=16 ({p16:.2}) vs N=32 ({p32:.2})"
+    );
+    assert!(
+        (p8 - p32).abs() / p32 < 0.45,
+        "plate P speed N=8 ({p8:.2}) vs N=32 ({p32:.2})"
+    );
+    assert!(
+        (rms16 - rms32).abs() / rms32 < 0.25,
+        "global RMS speed N=16 ({rms16:.2}) vs N=32 ({rms32:.2})"
+    );
+    assert!(
+        (rms8 - rms32).abs() / rms32 < 0.45,
+        "global RMS speed N=8 ({rms8:.2}) vs N=32 ({rms32:.2})"
+    );
+    // Basal drag dissipation and plastic dissipation per meter stay consistent across refinement.
+    assert!(
+        (drag16 - drag32).abs() / drag32 < 0.40 && (drag8 - drag32).abs() / drag32 < 0.65,
+        "basal drag dissipation N=8/16/32: {drag8:.3e} / {drag16:.3e} / {drag32:.3e}"
+    );
+    assert!(
+        (pl16 - pl32).abs() / pl32 < 0.45 && (pl8 - pl32).abs() / pl32 < 0.65,
+        "plastic dissipation N=8/16/32: {pl8:.3e} / {pl16:.3e} / {pl32:.3e}"
+    );
+}

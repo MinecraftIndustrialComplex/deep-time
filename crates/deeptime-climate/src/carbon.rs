@@ -26,9 +26,14 @@
 //! relative (checked, never repaired). There is no CO2 nudge, target or steering multiplier:
 //! atmospheric carbon changes only through this equation.
 
-use crate::ebm::OlrClosure;
+use crate::ebm::{
+    AnnualClimate, EbmForcing, EbmOperators, EbmParams, EbmState, EbmSurface, OlrClosure,
+    run_year_with_olr_table,
+};
+use crate::olr::{KopparapuOlrTable, OlrModel};
 use crate::orbit::InsolationCalendar;
-use crate::{KELVIN, smoothstep, smoothstep_slope};
+use crate::{KELVIN, PlanetClimate, check_field, smoothstep, smoothstep_slope};
+use deeptime_kernel::mesh::CubedSphere;
 use deeptime_model::{DeepTimeError, DeepTimeResult};
 
 /// Exchangeable atmosphere-ocean carbon reservoir.
@@ -530,6 +535,9 @@ pub fn implicit_carbon_step<C: WeatheringClimate>(
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ZonalEbmParams {
     pub olr: OlrClosure,
+    /// Selectable OLR closure model (defaults to `OlrModel::LinearLog`).
+    #[serde(default)]
+    pub olr_model: OlrModel,
     /// Meridional diffusion `D` (W m^-2 K^-1, North-Coakley convention).
     pub diffusion_w_m2_k: f64,
     /// TOA albedo of ice-free and fully glaciated bands.
@@ -557,6 +565,7 @@ impl ZonalEbmParams {
     pub fn earthlike() -> Self {
         Self {
             olr: OlrClosure::earthlike(),
+            olr_model: OlrModel::LinearLog,
             diffusion_w_m2_k: 0.55,
             albedo_warm: 0.30,
             albedo_ice: 0.62,
@@ -614,6 +623,7 @@ impl ZonalEbm {
             ));
         }
         params.olr.validate()?;
+        params.olr_model.validate(&params.olr)?;
         if !(params.heat_capacity_j_m2_k > 0.0 && params.step_s > 0.0 && params.horizon_yr > 0.0) {
             return Err(DeepTimeError::invalid_config(
                 "zonal EBM needs positive heat capacity, step and horizon",
@@ -671,9 +681,13 @@ impl ZonalEbm {
                 p.diffusion_w_m2_k * (1.0 - xf * xf) / (dx * dx)
             })
             .collect();
+        let kopparapu_tbl = match p.olr_model {
+            OlrModel::LinearLog => None,
+            OlrModel::Kopparapu(_) => Some(KopparapuOlrTable::cached_earthlike()?),
+        };
         let fco2 = p.olr.co2_forcing(pco2_ppm);
         let olr0 = p.olr.a0_w_m2 - p.olr.b_w_m2_k * KELVIN - fco2;
-        let b = p.olr.b_w_m2_k;
+        let b_lin = p.olr.b_w_m2_k;
         let cdt = p.heat_capacity_j_m2_k / p.step_s;
         let steps = (p.horizon_yr * crate::SECONDS_PER_YEAR / p.step_s).ceil() as usize;
         let mut t = start.t_k.clone();
@@ -697,8 +711,14 @@ impl ZonalEbm {
                     let dice = self.ice_slope(t[k]);
                     let alpha = p.albedo_warm + (p.albedo_ice - p.albedo_warm) * ice;
                     let q = self.insolation_w_m2[k];
-                    let s = (1.0 - alpha) * q - (olr0 + b * t[k] - p.snowball_cloud_w_m2 * ice);
-                    let ds = -(p.albedo_ice - p.albedo_warm) * dice * q - b
+                    let (olr_val, b_loc) = match p.olr_model {
+                        OlrModel::LinearLog => (olr0 + b_lin * t[k], b_lin),
+                        OlrModel::Kopparapu(kcfg) => {
+                            kcfg.evaluate(kopparapu_tbl.expect("validated"), t[k], pco2_ppm)?
+                        }
+                    };
+                    let s = (1.0 - alpha) * q - (olr_val - p.snowball_cloud_w_m2 * ice);
+                    let ds = -(p.albedo_ice - p.albedo_warm) * dice * q - b_loc
                         + p.snowball_cloud_w_m2 * dice;
                     let mut dflux = 0.0;
                     let mut dd = 0.0;
@@ -853,6 +873,339 @@ impl WeatheringClimate for ZonalEbm {
     }
 
     fn is_frozen(&self, state: &ZonalState) -> bool {
+        self.frozen(state)
+    }
+}
+
+// ---------------------------------------------------------------- 2D EBM WeatheringClimate
+
+/// Configuration for [`Ebm2dWeatheringClimate`].
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Ebm2dWeatheringConfig {
+    /// Maximum seasonal annual cycles per trial pCO2 evaluation (warm-started from `prior`).
+    pub max_years: usize,
+    /// Annual-mean convergence tolerance across cells (K).
+    pub tol_k: f64,
+    /// Thermal runoff sensitivity (1/K, Held-Soden ~0.03).
+    pub runoff_sensitivity_k: f64,
+    /// Lower temperature of the smooth land-ice weathering cutoff (K; <= lo is fully ice-covered).
+    pub ice_ramp_lo_k: f64,
+    /// Upper temperature of the smooth land-ice weathering cutoff (K; >= hi is ice-free).
+    pub ice_ramp_hi_k: f64,
+}
+
+impl Default for Ebm2dWeatheringConfig {
+    fn default() -> Self {
+        Self {
+            max_years: 12,
+            tol_k: 0.05,
+            runoff_sensitivity_k: 0.03,
+            ice_ramp_lo_k: KELVIN - 6.0,
+            ice_ramp_hi_k: KELVIN + 4.0,
+        }
+    }
+}
+
+impl Ebm2dWeatheringConfig {
+    pub fn validate(&self) -> DeepTimeResult<()> {
+        if self.max_years == 0 {
+            return Err(DeepTimeError::invalid_config(
+                "Ebm2dWeatheringConfig.max_years must be >= 1",
+            ));
+        }
+        if !(self.tol_k.is_finite()
+            && self.tol_k > 0.0
+            && self.runoff_sensitivity_k.is_finite()
+            && self.runoff_sensitivity_k >= 0.0
+            && self.ice_ramp_lo_k.is_finite()
+            && self.ice_ramp_hi_k.is_finite()
+            && self.ice_ramp_hi_k > self.ice_ramp_lo_k)
+        {
+            return Err(DeepTimeError::invalid_config(format!(
+                "invalid Ebm2dWeatheringConfig {self:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Climate state carried across implicit carbon steps for [`Ebm2dWeatheringClimate`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ebm2dClimateState {
+    pub ebm_state: EbmState,
+    /// Annual climatology of the last seasonal EBM equilibration (`None` before first solve).
+    pub annual: Option<AnnualClimate>,
+    pub equilibrated: bool,
+    pub years_run: usize,
+}
+
+impl Ebm2dClimateState {
+    pub fn from_ebm_state(ebm_state: EbmState) -> Self {
+        Self {
+            ebm_state,
+            annual: None,
+            equilibrated: false,
+            years_run: 0,
+        }
+    }
+}
+
+/// Real 2D seasonal EBM backing the [`WeatheringClimate`] seam of the implicit carbon ledger.
+///
+/// Drives [`implicit_carbon_step`] directly from the 2D cubed-sphere seasonal EBM (supporting
+/// both [`OlrModel::LinearLog`] and [`OlrModel::Kopparapu`]), lapsing each cell's annual-mean
+/// land temperature by surface elevation, computing per-cell silicate weathering with smooth
+/// kinetic/supply limitation, and preserving exact energy and carbon budgets.
+#[derive(Clone, Debug)]
+pub struct Ebm2dWeatheringClimate {
+    pub mesh: CubedSphere,
+    pub planet: PlanetClimate,
+    pub ebm_params: EbmParams,
+    pub surface: EbmSurface,
+    pub ops: EbmOperators,
+    pub calendar: InsolationCalendar,
+    pub year_s: f64,
+    pub law: WeatheringLaw,
+    pub lithology: Vec<f64>,
+    pub erosion_m_yr: Vec<f64>,
+    pub base_runoff_m_yr: Vec<f64>,
+    pub cation_mol_m3: f64,
+    pub config: Ebm2dWeatheringConfig,
+    pub olr_table: Option<KopparapuOlrTable>,
+}
+
+impl Ebm2dWeatheringClimate {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mesh: CubedSphere,
+        planet: PlanetClimate,
+        ebm_params: EbmParams,
+        surface: EbmSurface,
+        ops: EbmOperators,
+        calendar: InsolationCalendar,
+        year_s: f64,
+        law: WeatheringLaw,
+        lithology: Vec<f64>,
+        erosion_m_yr: Vec<f64>,
+        base_runoff_m_yr: Vec<f64>,
+        cation_mol_m3: f64,
+        config: Ebm2dWeatheringConfig,
+    ) -> DeepTimeResult<Self> {
+        planet.validate()?;
+        ebm_params.validate()?;
+        config.validate()?;
+        let n = mesh.cell_count();
+        check_field("lithology", &lithology, n)?;
+        check_field("erosion_m_yr", &erosion_m_yr, n)?;
+        check_field("base_runoff_m_yr", &base_runoff_m_yr, n)?;
+        if !(year_s.is_finite() && year_s > 0.0 && cation_mol_m3.is_finite() && cation_mol_m3 > 0.0)
+        {
+            return Err(DeepTimeError::invalid_config(
+                "Ebm2dWeatheringClimate needs finite positive year_s and cation_mol_m3",
+            ));
+        }
+        let expected_steps = 12 * ebm_params.steps_per_month;
+        if calendar.steps() != expected_steps {
+            return Err(DeepTimeError::invalid_config(format!(
+                "Ebm2dWeatheringClimate calendar has {} steps, expected {expected_steps}",
+                calendar.steps()
+            )));
+        }
+        Ok(Self {
+            mesh,
+            planet,
+            ebm_params,
+            surface,
+            ops,
+            calendar,
+            year_s,
+            law,
+            lithology,
+            erosion_m_yr,
+            base_runoff_m_yr,
+            cation_mol_m3,
+            config,
+            olr_table: None,
+        })
+    }
+
+    /// Attaches an explicit [`KopparapuOlrTable`] instead of the process-cached Earth-like table.
+    pub fn with_olr_table(mut self, table: KopparapuOlrTable) -> Self {
+        self.olr_table = Some(table);
+        self
+    }
+
+    /// Annual-mean lapsed land surface temperature (K) at cell `c`.
+    fn lapsed_land_temp_k(&self, state: &Ebm2dClimateState, c: usize) -> f64 {
+        let t_sl = match &state.annual {
+            Some(ann) => ann.monthly_t_land_k.iter().map(|m| m[c]).sum::<f64>() / 12.0,
+            None => state.ebm_state.t_land_k[c],
+        };
+        t_sl - self.ebm_params.lapse_rate_k_m * self.surface.land_elevation_m[c].max(0.0)
+    }
+
+    /// Smooth weatherable-land ice cover in `[0, 1]` (identically `1` below `ice_ramp_lo_k` or
+    /// under 100% land glaciers).
+    pub fn land_ice_cover(&self, cell: usize, t_surf_k: f64) -> f64 {
+        let g = self.surface.glacier_frac[cell];
+        let snow = 1.0
+            - smoothstep(
+                self.config.ice_ramp_lo_k,
+                self.config.ice_ramp_hi_k,
+                t_surf_k,
+            );
+        (g + (1.0 - g) * snow).clamp(0.0, 1.0)
+    }
+
+    /// Equilibrates the 2D seasonal EBM at `pco2_ppm` warm-started from `prior`.
+    pub fn equilibrate(
+        &self,
+        pco2_ppm: f64,
+        prior: &Ebm2dClimateState,
+    ) -> DeepTimeResult<Ebm2dClimateState> {
+        let mut st = prior.ebm_state.clone();
+        let forcing = EbmForcing {
+            calendar: &self.calendar,
+            pco2_ppm,
+            year_s: self.year_s,
+        };
+        let mut prev: Option<Vec<f64>> = None;
+        let mut last = None;
+        let mut converged = false;
+        let mut years_run = 0;
+        for y in 1..=self.config.max_years {
+            let clim = run_year_with_olr_table(
+                &self.mesh,
+                &self.planet,
+                &self.ebm_params,
+                &self.surface,
+                &self.ops,
+                &mut st,
+                &forcing,
+                self.olr_table.as_ref(),
+            )?;
+            let change = prev.as_ref().map_or(f64::INFINITY, |pv| {
+                pv.iter()
+                    .zip(&clim.annual_t_air_k)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max)
+            });
+            years_run = y;
+            converged = change < self.config.tol_k;
+            prev = Some(clim.annual_t_air_k.clone());
+            last = Some(clim);
+            if converged {
+                break;
+            }
+        }
+        Ok(Ebm2dClimateState {
+            ebm_state: st,
+            annual: last,
+            equilibrated: converged,
+            years_run,
+        })
+    }
+
+    /// Builds per-cell [`WeatheringPatch`]es from a 2D EBM climate state.
+    pub fn patches(&self, state: &Ebm2dClimateState) -> Vec<WeatheringPatch> {
+        (0..self.mesh.cell_count())
+            .map(|c| {
+                let t_surf = self.lapsed_land_temp_k(state, c);
+                let runoff = self.base_runoff_m_yr[c]
+                    * (self.config.runoff_sensitivity_k * (t_surf - self.law.t0_k)).exp();
+                WeatheringPatch {
+                    area_m2: self.mesh.area_m2[c],
+                    land_frac: state.ebm_state.land_frac[c],
+                    ice_frac: self.land_ice_cover(c, t_surf),
+                    lithology: self.lithology[c],
+                    runoff_m_yr: runoff,
+                    t_surf_k: t_surf,
+                    erosion_m_yr: self.erosion_m_yr[c],
+                    cation_mol_m3: self.cation_mol_m3,
+                }
+            })
+            .collect()
+    }
+
+    /// True when no land cell on the 2D mesh is ice-free for silicate weathering.
+    pub fn frozen(&self, state: &Ebm2dClimateState) -> bool {
+        (0..self.mesh.cell_count()).all(|c| {
+            state.ebm_state.land_frac[c] == 0.0
+                || self.land_ice_cover(c, self.lapsed_land_temp_k(state, c)) >= 1.0
+        })
+    }
+
+    /// Calibrates `law.kinetic_mol_m2_yr` so the 2D equilibrium at `pco2_ppm` weathers exactly
+    /// `target_mol_yr` (one-time physical normalization of `lambda`, matching [`ZonalEbm`]).
+    pub fn calibrate_kinetics(
+        &mut self,
+        pco2_ppm: f64,
+        warm_start: &Ebm2dClimateState,
+        target_mol_yr: f64,
+    ) -> DeepTimeResult<Ebm2dClimateState> {
+        let st = self.equilibrate(pco2_ppm, warm_start)?;
+        let patches = self.patches(&st);
+        let (mut lo, mut hi) = (-40.0f64, 20.0f64);
+        let eval_diff = |k: f64, law: &mut WeatheringLaw| {
+            law.kinetic_mol_m2_yr = k.exp();
+            silicate_weathering(law, &patches, pco2_ppm).total_mol_yr - target_mol_yr
+        };
+        let mut law = self.law;
+        if eval_diff(lo, &mut law) > 0.0 || eval_diff(hi, &mut law) < 0.0 {
+            return Err(DeepTimeError::invalid_config(format!(
+                "2D EBM weathering target {target_mol_yr:e} mol/yr unreachable (supply limited or frozen)"
+            )));
+        }
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if eval_diff(mid, &mut law) > 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        law.kinetic_mol_m2_yr = (0.5 * (lo + hi)).exp();
+        self.law = law;
+        Ok(st)
+    }
+}
+
+impl WeatheringClimate for Ebm2dWeatheringClimate {
+    type State = Ebm2dClimateState;
+
+    fn evaluate(
+        &self,
+        pco2_ppm: f64,
+        prior: &Ebm2dClimateState,
+    ) -> DeepTimeResult<ClimateEval<Ebm2dClimateState>> {
+        let state = self.equilibrate(pco2_ppm, prior)?;
+        let frozen = self.frozen(&state);
+        let silicate_mol_yr = if frozen {
+            0.0
+        } else {
+            silicate_weathering(&self.law, &self.patches(&state), pco2_ppm).total_mol_yr
+        };
+        let global_mean_t_k = match &state.annual {
+            Some(ann) => ann.global_mean_t_k,
+            None => {
+                let tb = state.ebm_state.cell_mean_air();
+                let a: f64 = self.mesh.area_m2.iter().sum();
+                tb.iter()
+                    .zip(&self.mesh.area_m2)
+                    .map(|(t, w)| t * w)
+                    .sum::<f64>()
+                    / a
+            }
+        };
+        Ok(ClimateEval {
+            state,
+            silicate_mol_yr,
+            frozen,
+            global_mean_t_k,
+        })
+    }
+
+    fn is_frozen(&self, state: &Ebm2dClimateState) -> bool {
         self.frozen(state)
     }
 }
