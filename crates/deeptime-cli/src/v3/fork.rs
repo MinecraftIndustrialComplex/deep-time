@@ -6,9 +6,11 @@
 //! The output store is `--out-store <dir>` or, equivalently, `--store <dir>` (the contract of
 //! Studio's child launcher, which appends `--store <runs_root>/<run_id>`); give exactly one.
 //! The overrides are the ones the checkpointed recipe carries: `--seed`, `--co2-ppm`,
-//! `--duration-myr` (a longer duration continues deep time) and `--solar-constant-scale`. A
-//! source built with spec or body overrides (`v3 run --spec-json`) cannot be forked, because the
-//! fork rebuilds the planet from the recipe alone; that is an explicit error. Live progress is
+//! `--duration-myr` (a longer duration continues deep time) and `--solar-constant-scale`. The
+//! fork rebuilds the planet from the checkpointed recipe, which carries the source's spec and
+//! body overrides (`v3 run --spec-json`, `RunRecipe::spec_overrides`), so an overridden source
+//! forks as itself. Only a legacy source, built with such overrides before the recipe carried
+//! them, is refused explicitly (`deeptime_studio::v3::spec::check_resumable`). Live progress is
 //! written to `<out store>/progress.json` like `v3 run`.
 
 use super::args::Args;
@@ -60,10 +62,6 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
     let executor = coupled::executor(a.parse_opt("--threads")?)?;
 
     let source = coupled::open_existing_store(&from)?;
-    let physical = spec::stored_physical_overrides(&from)?;
-    if !physical.is_empty() {
-        return Err(spec::physical_resume_error(&from, &physical, "v3 fork").into());
-    }
     let available = source.checkpoint_epochs()?;
     if !available.contains(&epoch) {
         return Err(CliError::with_details(
@@ -71,6 +69,7 @@ pub fn run(raw: &[String]) -> CliResult<Value> {
             json!({ "available_epochs": available }),
         ));
     }
+    spec::check_resumable(&from, &source, epoch, "v3 fork")?;
     coupled::require_fresh_store(&out_path, "pass a fresh --out-store path")?;
     let dest = RunStore::create(&out_path)?;
     let mut engine = fork_run(

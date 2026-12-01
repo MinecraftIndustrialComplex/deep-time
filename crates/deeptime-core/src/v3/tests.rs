@@ -299,6 +299,124 @@ fn thread_count_and_checkpoint_resume_are_bit_exact() {
     );
 }
 
+/// Spec and body overrides travel in the recipe: a physically overridden run resumes
+/// bit-identically (D-07) and forks as the same planet, and a recipe without overrides
+/// serializes exactly as before (no `spec_overrides` key, so existing run ids are unchanged).
+#[test]
+fn spec_overrides_in_the_recipe_resume_and_fork_as_the_same_planet() {
+    let plain = recipe(PresetKind::Earthlike, 7, 5.0, 1);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("spec_overrides").is_none(), "{json}");
+    assert_eq!(serde_json::from_value::<RunRecipe>(json).unwrap(), plain);
+
+    let mut r = plain.clone();
+    r.spec_overrides = Some(BTreeMap::from([
+        ("radius_m".to_string(), 6.5e6),
+        ("rotation_period_s".to_string(), 90_000.0),
+    ]));
+    let (spec, bodies, _, _, params) = r.build().unwrap();
+    assert_eq!(spec.radius_m, 6.5e6);
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.radius_m == 6.5e6 && b.rotation_period_s == 90_000.0)
+    );
+    assert_eq!(params.column.planet_radius_m, 6.5e6);
+    assert_eq!(params.recipe, r);
+    let (_, report) = r.build_with_report().unwrap();
+    assert_eq!(
+        report.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
+        ["radius_m", "rotation_period_s"]
+    );
+    let id = |r: &RunRecipe| context::EngineContext::from_recipe(r).unwrap().run_id;
+    assert_ne!(
+        id(&r),
+        id(&plain),
+        "an overridden planet has its own identity"
+    );
+    for (map, needle) in [
+        (BTreeMap::new(), "at least one"),
+        (
+            BTreeMap::from([("radius".to_string(), 6.5e6)]),
+            "not a spec or body value",
+        ),
+        (
+            BTreeMap::from([("co2_ppm".to_string(), 400.0)]),
+            "not a spec or body value",
+        ),
+        (
+            BTreeMap::from([("radius_m".to_string(), f64::INFINITY)]),
+            "finite",
+        ),
+    ] {
+        let mut bad = plain.clone();
+        bad.spec_overrides = Some(map);
+        let e = bad.build().unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidConfig);
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+    }
+
+    let (_whole_dir, whole_store) = fresh_store("spec-overrides-whole");
+    let (_dir, store) = fresh_store("spec-overrides-resume");
+    let (whole, resumed) = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            let mut e = CoupledEngine::new(
+                r.clone(),
+                rayon(2),
+                Arc::new(NoopObserver),
+                Some(whole_store.clone()),
+            )
+            .unwrap();
+            e.run_to_completion().unwrap()
+        });
+        let b = s.spawn(|| {
+            let mut e = CoupledEngine::new(
+                r.clone(),
+                rayon(2),
+                Arc::new(NoopObserver),
+                Some(store.clone()),
+            )
+            .unwrap();
+            assert!(e.run_until(Some(1)).unwrap().is_none());
+            drop(e);
+            // The checkpointed recipe carries the overrides, so the rebuilt planet passes the
+            // run-identity check.
+            let mut resumed =
+                CoupledEngine::resume(store.clone(), 1, rayon(2), Arc::new(NoopObserver)).unwrap();
+            assert_eq!(resumed.ctx.recipe.spec_overrides, r.spec_overrides);
+            assert_eq!(resumed.ctx.spec.radius_m, 6.5e6);
+            resumed.run_to_completion().unwrap()
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(whole.run_id, resumed.run_id);
+    assert_eq!(whole.final_planet_id, resumed.final_planet_id);
+    assert_eq!(whole.hashes, resumed.hashes);
+    assert!(bisect_first_divergence(&whole.hashes, &resumed.hashes).is_none());
+
+    let (_fork_dir, fork_store) = fresh_store("spec-overrides-fork");
+    let overrides = ForkOverrides {
+        seed: Some(8),
+        ..ForkOverrides::default()
+    };
+    let mut f = fork_run(
+        &store,
+        1,
+        fork_store,
+        overrides,
+        rayon(2),
+        Arc::new(NoopObserver),
+    )
+    .unwrap();
+    assert_eq!(f.ctx.recipe.spec_overrides, r.spec_overrides);
+    assert_eq!(f.ctx.spec.radius_m, 6.5e6);
+    assert!(f.ctx.bodies.iter().all(|b| b.rotation_period_s == 90_000.0));
+    let forked = f.run_to_completion().unwrap();
+    assert_ne!(forked.run_id, whole.run_id);
+    assert_eq!(forked.recipe.spec_overrides, r.spec_overrides);
+    assert_eq!(whole.milestones[0], forked.milestones[0]);
+}
+
 /// Fork at epoch 1 with modified seed and CO2: shared prefix, divergent deterministic epoch 2.
 #[test]
 fn fork_from_checkpoint_shares_prefix_and_diverges_deterministically() {
