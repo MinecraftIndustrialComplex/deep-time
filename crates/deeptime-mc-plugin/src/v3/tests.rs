@@ -201,6 +201,7 @@ fn mappings() -> (RegistryTable, RegistryTable, PaletteBindings) {
         biomes,
         PaletteBindings {
             rocks: BTreeMap::new(),
+            optional_rocks: BTreeMap::new(),
             default_rock: None,
             air: "air".into(),
             water: "water".into(),
@@ -211,6 +212,10 @@ fn mappings() -> (RegistryTable, RegistryTable, PaletteBindings) {
             outer_core_liquid: "outer_core".into(),
             inner_core_solid: "inner_core".into(),
             biome: "test:biome".into(),
+            ore_block: None,
+            surface_grass: None,
+            surface_dirt: None,
+            surface_sand: None,
         },
     )
 }

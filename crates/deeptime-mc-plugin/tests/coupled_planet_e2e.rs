@@ -262,6 +262,7 @@ fn build_palette(model: &ReadModel) -> (RegistryTable, RegistryTable, PaletteBin
     biomes.insert(42, "deeptime:coupled_biome").unwrap();
     let bindings = PaletteBindings {
         rocks: BTreeMap::new(),
+        optional_rocks: BTreeMap::new(),
         default_rock: None,
         air: "minecraft:air".into(),
         water: "minecraft:water".into(),
@@ -272,6 +273,10 @@ fn build_palette(model: &ReadModel) -> (RegistryTable, RegistryTable, PaletteBin
         outer_core_liquid: "deeptime:outer_core".into(),
         inner_core_solid: "deeptime:inner_core".into(),
         biome: "deeptime:coupled_biome".into(),
+        ore_block: None,
+        surface_grass: None,
+        surface_dirt: None,
+        surface_sand: None,
     };
     (blocks, biomes, bindings)
 }

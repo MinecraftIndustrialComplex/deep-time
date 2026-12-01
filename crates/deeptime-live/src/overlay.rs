@@ -604,34 +604,58 @@ impl LiveBaseline {
     }
 }
 
-/// Fine-to-coarse area-weighted restriction operator for one fine resolution.
+/// Area-weighted restriction (when `res >= grid.n_d`) or piecewise-constant upsampling (when
+/// `res < grid.n_d`) mapping a `ReadModel` plane of resolution `res` onto `grid`.
 struct Restriction {
-    map: Vec<u32>,
-    weight: Vec<f64>,
+    /// `(src_cell, dst_cell, weight)` entries.
+    links: Vec<(u32, u32, f64)>,
     wsum: Vec<f64>,
 }
 
 impl Restriction {
     fn build(res: u32, grid: &LiveGridSpec) -> Self {
         let r = res as usize;
-        let mut map = Vec::with_capacity(6 * r * r);
-        let mut weight = Vec::with_capacity(6 * r * r);
         let mut wsum = vec![0.0; grid.cell_count()];
-        let d = 2.0 / res as f64;
-        for face in 0..6 {
-            for j in 0..r {
-                for i in 0..r {
-                    let xi = -1.0 + (i as f64 + 0.5) * d;
-                    let eta = -1.0 + (j as f64 + 0.5) * d;
-                    let c = grid.locate(face_dir_unnorm(face, xi, eta));
-                    let w = LiveGridSpec::cell_area_unit_for(res, face, i, j);
-                    map.push(c as u32);
-                    weight.push(w);
-                    wsum[c] += w;
+        let mut links = Vec::new();
+        if res >= grid.n_d {
+            links.reserve(6 * r * r);
+            let d = 2.0 / res as f64;
+            for face in 0..6 {
+                for j in 0..r {
+                    for i in 0..r {
+                        let idx = (face * r + j) * r + i;
+                        let xi = -1.0 + (i as f64 + 0.5) * d;
+                        let eta = -1.0 + (j as f64 + 0.5) * d;
+                        let c = grid.locate(face_dir_unnorm(face, xi, eta));
+                        let w = LiveGridSpec::cell_area_unit_for(res, face, i, j);
+                        links.push((idx as u32, c as u32, w));
+                        wsum[c] += w;
+                    }
+                }
+            }
+        } else {
+            let gn = grid.n_d as usize;
+            links.reserve(grid.cell_count());
+            let d = 2.0 / grid.n_d as f64;
+            let rf = res as f64;
+            for face in 0..6 {
+                for j in 0..gn {
+                    for i in 0..gn {
+                        let c = (face * gn + j) * gn + i;
+                        let xi = -1.0 + (i as f64 + 0.5) * d;
+                        let eta = -1.0 + (j as f64 + 0.5) * d;
+                        let si = (((xi + 1.0) * 0.5 * rf).floor() as isize)
+                            .clamp(0, res as isize - 1) as usize;
+                        let sj = (((eta + 1.0) * 0.5 * rf).floor() as isize)
+                            .clamp(0, res as isize - 1) as usize;
+                        let idx = (face * r + sj) * r + si;
+                        links.push((idx as u32, c as u32, 1.0));
+                        wsum[c] = 1.0;
+                    }
                 }
             }
         }
-        Self { map, weight, wsum }
+        Self { links, wsum }
     }
 
     fn value(buf: &FieldBuffer, idx: usize) -> f64 {
@@ -643,17 +667,18 @@ impl Restriction {
         }
     }
 
-    /// Area-weighted coarse mean; every coarse cell must receive fine cells.
+    /// Area-weighted coarse mean (or nearest-enclosing upsample when `res < grid.n_d`).
     fn mean(&self, buf: &FieldBuffer, name: &str) -> DeepTimeResult<Vec<f64>> {
         let mut acc = vec![0.0; self.wsum.len()];
-        for (idx, (&c, &w)) in self.map.iter().zip(&self.weight).enumerate() {
+        for &(src, dst, w) in &self.links {
+            let idx = src as usize;
             let v = Self::value(buf, idx);
             if !v.is_finite() {
                 return Err(DeepTimeError::invalid_config(format!(
                     "field '{name}' has a non-finite value at fine cell {idx}"
                 )));
             }
-            acc[c as usize] += v * w;
+            acc[dst as usize] += v * w;
         }
         for (a, &w) in acc.iter_mut().zip(&self.wsum) {
             if w <= 0.0 {
@@ -678,7 +703,8 @@ impl Restriction {
         let r = res as usize;
         let d = 2.0 / res as f64;
         let mut acc = vec![[0.0f64; 3]; self.wsum.len()];
-        for (idx, (&c, &w)) in self.map.iter().zip(&self.weight).enumerate() {
+        for &(src, dst, w) in &self.links {
+            let idx = src as usize;
             let (face, i, j) = (idx / (r * r), (idx % (r * r)) % r, (idx % (r * r)) / r);
             let dir = unit(face_dir_unnorm(
                 face,
@@ -693,7 +719,7 @@ impl Restriction {
                 )));
             }
             for k in 0..3 {
-                acc[c as usize][k] += (u * e[k] + v * n[k]) * w;
+                acc[dst as usize][k] += (u * e[k] + v * n[k]) * w;
             }
         }
         let mut we = Vec::with_capacity(acc.len());
@@ -708,9 +734,9 @@ impl Restriction {
 
     fn land_fraction(&self, buf: &FieldBuffer) -> Vec<f64> {
         let mut acc = vec![0.0; self.wsum.len()];
-        for (idx, (&c, &w)) in self.map.iter().zip(&self.weight).enumerate() {
-            if Self::value(buf, idx) > SEA_LEVEL_M as f64 {
-                acc[c as usize] += w;
+        for &(src, dst, w) in &self.links {
+            if Self::value(buf, src as usize) > SEA_LEVEL_M as f64 {
+                acc[dst as usize] += w;
             }
         }
         for (a, &w) in acc.iter_mut().zip(&self.wsum) {

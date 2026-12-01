@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::registry::LeasedPlanetView;
-use deeptime_model::{CatalogDigest, DeepTimeError, DeepTimeResult, ReadModel};
-use deeptime_synth::v3::{SectionContent, VoxelKind, VoxelMaterial};
+use deeptime_model::{CatalogDigest, DeepTimeError, DeepTimeResult, FieldBuffer, ReadModel};
+use deeptime_synth::v3::{
+    SectionContent, VoxelKind, VoxelMaterial, projection::dir_to_face_xi_eta,
+};
 use mic_native_bridge::{
     BridgeError, CHUNK_COLUMNS, ChunkColumnWriter, ChunkHeader, DecodedBiomes, KIND_BIOME,
     KIND_BLOCK_STATE, RegistryTable, SECTION_BLOCKS,
@@ -16,6 +18,11 @@ use std::collections::BTreeMap;
 pub struct PaletteBindings {
     #[serde(default)]
     pub rocks: BTreeMap<String, String>,
+    /// Optional rock bindings keyed by canonical catalog key. Unlike `rocks`, keys absent
+    /// from the loaded planet's catalog are ignored (so one mapping covers Earth, Mars,
+    /// Venus, Europa and Aether), while every referenced MNR1 block name is still validated.
+    #[serde(default)]
+    pub optional_rocks: BTreeMap<String, String>,
     pub default_rock: Option<String>,
     pub air: String,
     pub water: String,
@@ -26,6 +33,18 @@ pub struct PaletteBindings {
     pub outer_core_liquid: String,
     pub inner_core_solid: String,
     pub biome: String,
+    /// Optional block used for crustal voxels with positive anchored `ore_grade`.
+    #[serde(default)]
+    pub ore_block: Option<String>,
+    /// Optional climate-driven top surface block (warm non-arid non-snow dry land).
+    #[serde(default)]
+    pub surface_grass: Option<String>,
+    /// Optional 2-block subsoil directly under `surface_grass`.
+    #[serde(default)]
+    pub surface_dirt: Option<String>,
+    /// Optional surface block for arid deserts (`BWh`/`BWk`) and low coastal beaches.
+    #[serde(default)]
+    pub surface_sand: Option<String>,
 }
 
 #[derive(Debug)]
@@ -42,6 +61,10 @@ pub struct PinnedPalette {
     outer_core: u16,
     inner_core: u16,
     biome: u16,
+    ore_block: Option<u16>,
+    surface_grass: Option<u16>,
+    surface_dirt: Option<u16>,
+    surface_sand: Option<u16>,
 }
 
 pub(super) fn bridge_error(e: BridgeError) -> DeepTimeError {
@@ -73,18 +96,29 @@ impl PinnedPalette {
                 ));
             }
         }
+        let mut optional_by_id: BTreeMap<u16, u16> = BTreeMap::new();
+        for (key, name) in &config.optional_rocks {
+            let block_id = block(name)?;
+            if let Ok(id) = model.material_catalog.resolve(key) {
+                optional_by_id.insert(id.0, block_id);
+            }
+        }
         let rocks = model
             .material_catalog
             .materials
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(idx, m)| {
                 if let Some(name) = config.rocks.get(&m.key) {
                     return block(name);
                 }
-                blocks
-                    .id_of(&m.key)
-                    .or(default)
-                    .ok_or_else(|| DeepTimeError::unknown_material(&m.key))
+                if let Some(id) = blocks.id_of(&m.key) {
+                    return Ok(id);
+                }
+                if let Some(&id) = optional_by_id.get(&(idx as u16)) {
+                    return Ok(id);
+                }
+                default.ok_or_else(|| DeepTimeError::unknown_material(&m.key))
             })
             .collect::<DeepTimeResult<_>>()?;
         Ok(Self {
@@ -102,6 +136,10 @@ impl PinnedPalette {
             biome: biomes
                 .id_of(&config.biome)
                 .ok_or_else(|| DeepTimeError::unknown_material(&config.biome))?,
+            ore_block: config.ore_block.as_deref().map(block).transpose()?,
+            surface_grass: config.surface_grass.as_deref().map(block).transpose()?,
+            surface_dirt: config.surface_dirt.as_deref().map(block).transpose()?,
+            surface_sand: config.surface_sand.as_deref().map(block).transpose()?,
         })
     }
 
@@ -118,8 +156,17 @@ impl PinnedPalette {
         size_of::<Self>() + self.rocks.capacity() * size_of::<u16>()
     }
 
+    fn has_surface_cover(&self) -> bool {
+        self.surface_grass.is_some() || self.surface_dirt.is_some() || self.surface_sand.is_some()
+    }
+
     fn block(&self, v: &VoxelMaterial) -> DeepTimeResult<u16> {
         if let Some(id) = v.material_id {
+            if v.ore_grade > 0.0
+                && let Some(ore) = self.ore_block
+            {
+                return Ok(ore);
+            }
             // A geological ice stratum has a catalog key; frozen surface water does not.
             return self
                 .rocks
@@ -137,6 +184,123 @@ impl PinnedPalette {
             VoxelKind::InnerCoreSolid => self.inner_core,
             VoxelKind::Bedrock => self.basement,
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceCover {
+    None,
+    Grass,
+    Sand,
+}
+
+fn column_surface_covers(
+    view: &LeasedPlanetView,
+    cx: i64,
+    cz: i64,
+    surface_y: &[i32; CHUNK_COLUMNS],
+    ocean_floor_y: &[i32; CHUNK_COLUMNS],
+) -> [SurfaceCover; CHUNK_COLUMNS] {
+    let mut out = [SurfaceCover::None; CHUNK_COLUMNS];
+    let vb = view.evaluator.projection().vertical();
+    let sea_y = vb.sea_level_y;
+    let alpine_blocks = ((2200.0 / vb.land_m_per_unit.max(1.0)).round() as i32).max(24);
+    let koppen_plane = view
+        .model
+        .field_catalog
+        .get_by_name("climate.koppen_class")
+        .ok()
+        .and_then(|desc| view.model.fields.get(&desc.id))
+        .and_then(|f| match &f.buffer {
+            FieldBuffer::U16(v) => Some(v.as_slice()),
+            _ => None,
+        });
+    let n = view.model.face_res as usize;
+    let nf = n as f64;
+
+    for lz in 0..16usize {
+        for lx in 0..16usize {
+            let idx = lx + 16 * lz;
+            let top = surface_y[idx];
+            if top != ocean_floor_y[idx] || top < sea_y {
+                continue;
+            }
+            // Keep steep cliff faces exposed as real geological strata.
+            let mut max_drop = 0i32;
+            for (dx, dz) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let nx = lx as isize + dx;
+                let nz = lz as isize + dz;
+                if (0..16).contains(&nx) && (0..16).contains(&nz) {
+                    let nidx = nx as usize + 16 * nz as usize;
+                    max_drop = max_drop.max((top - surface_y[nidx]).abs());
+                }
+            }
+            if max_drop >= 4 {
+                continue;
+            }
+            let koppen = koppen_plane.and_then(|plane| {
+                let bx = cx * 16 + lx as i64;
+                let bz = cz * 16 + lz as i64;
+                let pt = view.evaluator.projection().block_to_sphere(bx, bz).ok()?;
+                let (face, xi, eta) = dir_to_face_xi_eta(pt.dir_unit);
+                let ix =
+                    (((xi + 1.0) * 0.5 * nf).floor() as isize).clamp(0, n as isize - 1) as usize;
+                let iy =
+                    (((eta + 1.0) * 0.5 * nf).floor() as isize).clamp(0, n as isize - 1) as usize;
+                plane.get((face * n + iy) * n + ix).copied()
+            });
+            out[idx] = match koppen {
+                // BWh (3), BWk (4): arid desert
+                Some(3 | 4) => SurfaceCover::Sand,
+                // ET (28), EF (29), Ocean (30): polar/ice/bare
+                Some(28..=30) => SurfaceCover::None,
+                // Warm/temperate/boreal/steppe land (or models without Koppen plane)
+                _ => {
+                    if top <= sea_y + 2 {
+                        SurfaceCover::Sand
+                    } else if top - sea_y < alpine_blocks {
+                        SurfaceCover::Grass
+                    } else {
+                        SurfaceCover::None
+                    }
+                }
+            };
+        }
+    }
+    out
+}
+
+fn apply_surface_cover_voxel(
+    palette: &PinnedPalette,
+    cover: SurfaceCover,
+    depth: i32,
+    voxel: &VoxelMaterial,
+    base_id: u16,
+) -> u16 {
+    if voxel.kind != VoxelKind::Bedrock || voxel.is_cave || voxel.ore_grade > 0.0 {
+        return base_id;
+    }
+    if !(274.15..=328.0).contains(&voxel.temperature_k) {
+        return base_id;
+    }
+    match cover {
+        SurfaceCover::Grass => {
+            if depth == 0 {
+                palette.surface_grass.unwrap_or(base_id)
+            } else if depth <= 2 {
+                palette.surface_dirt.unwrap_or(base_id)
+            } else {
+                base_id
+            }
+        }
+        SurfaceCover::Sand => {
+            if depth <= 2 {
+                palette.surface_sand.unwrap_or(base_id)
+            } else {
+                base_id
+            }
+        }
+        SurfaceCover::None => base_id,
     }
 }
 
@@ -194,7 +358,22 @@ pub fn encode_chunk_mnc1(
         surface[i] = wire(chunk.surface_y[i])?;
         ocean[i] = wire(chunk.ocean_floor_y[i])?;
     }
-    // Reserve the worst-case payload only for genuinely mixed sections.
+    let covers = palette
+        .has_surface_cover()
+        .then(|| column_surface_covers(view, cx, cz, &chunk.surface_y, &chunk.ocean_floor_y));
+    let section_needs_cover = |y_base: i32| -> bool {
+        let Some(ref covers) = covers else {
+            return false;
+        };
+        let y_hi = y_base + 15;
+        covers.iter().enumerate().any(|(idx, &c)| {
+            c != SurfaceCover::None && {
+                let top = chunk.surface_y[idx];
+                top >= y_base && top - 2 <= y_hi
+            }
+        })
+    };
+    // Reserve the worst-case payload only for genuinely mixed sections (or sections touched by cover).
     let capacity = frame_size::HEADER
         + frame_size::HEIGHTMAPS
         + chunk
@@ -202,8 +381,12 @@ pub fn encode_chunk_mnc1(
             .iter()
             .map(|s| match s.content {
                 SectionContent::EmptyAir => frame_size::EMPTY_AIR_SECTION,
-                SectionContent::SingleValue(_) => frame_size::SINGLE_VALUE_SECTION,
-                SectionContent::Mixed(_) => frame_size::MIXED_SECTION_MAX,
+                SectionContent::SingleValue(_) if !section_needs_cover(s.y_base) => {
+                    frame_size::SINGLE_VALUE_SECTION
+                }
+                SectionContent::SingleValue(_) | SectionContent::Mixed(_) => {
+                    frame_size::MIXED_SECTION_MAX
+                }
             })
             .sum::<usize>();
     let biome = DecodedBiomes::Single(palette.biome);
@@ -212,9 +395,11 @@ pub fn encode_chunk_mnc1(
         ChunkColumnWriter::begin(&mut frame, header, &surface, &ocean).map_err(bridge_error)?;
     let mut blocks = [0u16; SECTION_BLOCKS];
     for section in chunk.sections {
+        let y_base = section.y_base;
+        let touched = section_needs_cover(y_base);
         match section.content {
             SectionContent::EmptyAir => writer.write_empty_air_section(&biome),
-            SectionContent::SingleValue(v) => {
+            SectionContent::SingleValue(v) if !touched => {
                 let id = palette.block(&v)?;
                 if id == palette.air {
                     writer.write_empty_air_section(&biome)
@@ -222,9 +407,45 @@ pub fn encode_chunk_mnc1(
                     writer.write_single_value_section(id, &biome)
                 }
             }
+            SectionContent::SingleValue(v) => {
+                let base_id = palette.block(&v)?;
+                let covers = covers.as_ref().expect("touched implies covers");
+                for ly in 0..16usize {
+                    let y = y_base + ly as i32;
+                    let row = ly * 256;
+                    for (col, &c) in covers.iter().enumerate() {
+                        let depth = chunk.surface_y[col] - y;
+                        blocks[row + col] = if (0..=2).contains(&depth) {
+                            apply_surface_cover_voxel(palette, c, depth, &v, base_id)
+                        } else {
+                            base_id
+                        };
+                    }
+                }
+                writer.write_blocks_auto(&blocks, palette.air, &biome)
+            }
             SectionContent::Mixed(voxels) => {
                 for (slot, voxel) in blocks.iter_mut().zip(voxels.iter()) {
                     *slot = palette.block(voxel)?;
+                }
+                if touched {
+                    let covers = covers.as_ref().expect("touched implies covers");
+                    for ly in 0..16usize {
+                        let y = y_base + ly as i32;
+                        let row = ly * 256;
+                        for (col, &c) in covers.iter().enumerate() {
+                            if c == SurfaceCover::None {
+                                continue;
+                            }
+                            let depth = chunk.surface_y[col] - y;
+                            if (0..=2).contains(&depth) {
+                                let i = row + col;
+                                blocks[i] = apply_surface_cover_voxel(
+                                    palette, c, depth, &voxels[i], blocks[i],
+                                );
+                            }
+                        }
+                    }
                 }
                 writer.write_blocks_auto(&blocks, palette.air, &biome)
             }
@@ -281,5 +502,88 @@ mod tests {
             frame_len(1, |w| w.write_blocks_auto(&distinct, u16::MAX, &biome)),
             base + frame_size::MIXED_SECTION_MAX
         );
+    }
+
+    #[test]
+    fn optional_rocks_and_ore_and_surface_cover_validate_and_resolve() {
+        let model = deeptime_synth::v3::two_age_specimen(1).unwrap();
+        let mut blocks = RegistryTable::new(KIND_BLOCK_STATE);
+        for name in [
+            "air",
+            "water",
+            "ice",
+            "snow",
+            "basement",
+            "mantle",
+            "outer_core",
+            "inner_core",
+            "mc:granite",
+            "mc:grass",
+            "mc:dirt",
+            "mc:sand",
+            "mc:iron_ore",
+        ] {
+            blocks.intern(name).unwrap();
+        }
+        let mut biomes = RegistryTable::new(KIND_BIOME);
+        biomes.insert(0, "mc:plains").unwrap();
+        let mut optional = BTreeMap::new();
+        optional.insert("granite".into(), "mc:granite".into());
+        optional.insert("nonexistent_alien_rock".into(), "mc:granite".into());
+        let mut cfg = PaletteBindings {
+            rocks: BTreeMap::new(),
+            optional_rocks: optional,
+            default_rock: Some("basement".into()),
+            air: "air".into(),
+            water: "water".into(),
+            ice: "ice".into(),
+            snow: "snow".into(),
+            basement: "basement".into(),
+            mantle: "mantle".into(),
+            outer_core_liquid: "outer_core".into(),
+            inner_core_solid: "inner_core".into(),
+            biome: "mc:plains".into(),
+            ore_block: Some("mc:iron_ore".into()),
+            surface_grass: Some("mc:grass".into()),
+            surface_dirt: Some("mc:dirt".into()),
+            surface_sand: Some("mc:sand".into()),
+        };
+        let pal = PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &cfg).unwrap();
+        let granite_id = model.material_catalog.resolve("granite").unwrap();
+        let rock_voxel = VoxelMaterial {
+            kind: VoxelKind::Bedrock,
+            material_id: Some(granite_id),
+            formation_id: deeptime_model::StableId(1),
+            ore_grade: 0.0,
+            is_cave: false,
+            temperature_k: 290.0,
+            fallout_kg_m2: 0.0,
+        };
+        assert_eq!(
+            pal.block(&rock_voxel).unwrap(),
+            blocks.id_of("mc:granite").unwrap()
+        );
+        let mut ore_voxel = rock_voxel;
+        ore_voxel.ore_grade = 0.5;
+        assert_eq!(
+            pal.block(&ore_voxel).unwrap(),
+            blocks.id_of("mc:iron_ore").unwrap()
+        );
+        assert_eq!(
+            apply_surface_cover_voxel(&pal, SurfaceCover::Grass, 0, &rock_voxel, 99),
+            blocks.id_of("mc:grass").unwrap()
+        );
+        assert_eq!(
+            apply_surface_cover_voxel(&pal, SurfaceCover::Grass, 1, &rock_voxel, 99),
+            blocks.id_of("mc:dirt").unwrap()
+        );
+        assert_eq!(
+            apply_surface_cover_voxel(&pal, SurfaceCover::Sand, 0, &rock_voxel, 99),
+            blocks.id_of("mc:sand").unwrap()
+        );
+        // Invalid target block name in optional_rocks must still fail strictly (D-04).
+        cfg.optional_rocks
+            .insert("basalt".into(), "mc:does_not_exist".into());
+        assert!(PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &cfg).is_err());
     }
 }

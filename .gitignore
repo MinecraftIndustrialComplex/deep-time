@@ -14,6 +14,7 @@ build/
 /smoke/
 /libs/
 /review/out/
+/worlds/
 
 # spacesheep writes this into every deployed folder; space ids live in
 # tools/review/spaces.json instead.
