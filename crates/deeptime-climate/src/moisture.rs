@@ -752,6 +752,12 @@ impl MoistureSystem<'_> {
         let mut d = vec![0.0; 2 * n];
         let mut gm = Gmres::new(2 * n);
         let (mut xt, mut yt) = (vec![0.0; n], vec![0.0; n]);
+        for v in x.iter_mut() {
+            *v = v.max(0.0);
+        }
+        for v in y.iter_mut() {
+            *v = v.max(0.0);
+        }
         loop {
             if rep.sweeps() >= max_sweeps {
                 return Err(DeepTimeError::numerical_divergence(
@@ -796,8 +802,8 @@ impl MoistureSystem<'_> {
             let mut halvings = 0;
             loop {
                 for c in 0..n {
-                    xt[c] = x[c] + lam * d[c];
-                    yt[c] = y[c] + lam * d[n + c];
+                    xt[c] = (x[c] + lam * d[c]).max(0.0);
+                    yt[c] = (y[c] + lam * d[n + c]).max(0.0);
                 }
                 let (nt, ..) = self.residual(&xt, &yt, &mut r_trial);
                 if nt <= (1.0 - ARMIJO_C * lam) * norm {

@@ -570,3 +570,24 @@ fn composite_returns_class_and_packed_rgb_per_cell() {
     let land_kinds = seen[..11].iter().filter(|&&k| k > 0).count();
     assert!(land_kinds >= 3, "{seen:?}");
 }
+
+#[test]
+fn snowball_frozen_planet_keeps_moisture_iterates_non_negative() {
+    let mut p = steep_peak_planet(16, 8_000.0);
+    // Deep Snowball Earth: all sea-level temperatures well below freezing and full sea ice.
+    for m in 0..12 {
+        for c in 0..p.mesh.cell_count() {
+            p.monthly_t_sl_k[m][c] = 215.0;
+            p.monthly_sea_ice[m][c] = 1.0;
+        }
+    }
+    let s = p.sweep();
+    for m in 0..12 {
+        let rep = &s.solver_reports[m];
+        assert!(
+            rep.min_vapour_kg_m2 >= 0.0 && rep.min_cloud_kg_m2 >= 0.0,
+            "month {m}: negative moisture state {rep:?}"
+        );
+        assert!(rep.rel_residual <= 1e-10, "month {m}: {rep:?}");
+    }
+}
