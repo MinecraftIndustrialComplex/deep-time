@@ -8,12 +8,13 @@
 //!
 //! Every `GET` endpoint is a read over immutable store snapshots: [`StudioStoreService`] for
 //! epochs, [`MaterialEvaluator`] for columns and voxels, and [`LayerCatalog::canonical_58`] for
-//! layers. The only state-changing endpoints are the job endpoints (`POST /api/v3/jobs`,
-//! `/api/v3/jobs/resume`, `/api/v3/jobs/fork` and `/api/v3/jobs/{job_id}/cancel`); they exist
-//! only on a server started with a [`JobService`] and only ever spawn or signal isolated
-//! `deeptime-cli` child processes. The pure editor `POST`s (`/api/v3/estimate` and
-//! `/api/v3/share-code/encode|decode`) share that body-reading path, so they too are served only
-//! by an interactive server.
+//! layers. Surface tiles (`.../tiles/{layer}/{z}/{x}/{y}.png`, see the `tiles` module) are
+//! rendered from [`MaterialEvaluator`] base columns and cached by the store service. The only
+//! state-changing endpoints are the job endpoints (`POST /api/v3/jobs`, `/api/v3/jobs/resume`,
+//! `/api/v3/jobs/fork` and `/api/v3/jobs/{job_id}/cancel`); they exist only on a server started
+//! with a [`JobService`] and only ever spawn or signal isolated `deeptime-cli` child processes.
+//! The pure editor `POST`s (`/api/v3/estimate` and `/api/v3/share-code/encode|decode`) share that
+//! body-reading path, so they too are served only by an interactive server.
 //! Hashes and stable IDs are hex strings so 64-bit and 256-bit identities survive JavaScript.
 
 use super::jobs::JobService;
@@ -70,6 +71,7 @@ macro_rules! api_struct {
 
 mod editor;
 mod geology;
+mod tiles;
 pub use editor::{
     CategoryDto, EditorCatalog, EstimateRequest, EstimateResponse, ForkJobRequest, ParamDto,
     PresetDefaultsDto, ResumeJobRequest, ShareCodeDecodeRequest, ShareCodeResponse, ShareCodeSpec,
@@ -80,6 +82,11 @@ pub use geology::{
     EventRecordDto, EventsResponse, LINK_ROLES, MAX_SECTION_SAMPLES, RockAtDepthResponse,
     RockClassDto, SectionColumnDto, SectionFeatureDto, SectionResponse, SectionUnitDto,
     anchored_kind, payload_links,
+};
+pub use tiles::{
+    HYPSO as TILE_HYPSO, MAX_TILE_ZOOM, ROCK_COLOURS, ROCK_FAMILY_COLOURS, ROCK_UNKNOWN,
+    TILE_CIRCUMFERENCE, TILE_LAYERS, TILE_SIZE, TileLayer, TileRequest, parse_tile_path,
+    render_tile, render_tile_with, tile_evaluator,
 };
 
 api_struct! {
@@ -542,6 +549,9 @@ api_struct! {
     pub struct EndpointDoc {
         pub method: String,
         pub path: String,
+        /// Documented domains of the `{...}` path segments (listed only where a segment has a
+        /// domain beyond "a run" and "an epoch", e.g. the tile pyramid).
+        pub path_params: Vec<ParamDoc>,
         pub query: Vec<ParamDoc>,
         /// JSON request body type (`POST` only), `null` for bodiless requests.
         pub request_type: Option<String>,
@@ -690,6 +700,7 @@ fn endpoint(path: &str, query: Vec<ParamDoc>, content_type: &str, response: &str
     EndpointDoc {
         method: "GET".to_string(),
         path: path.to_string(),
+        path_params: Vec::new(),
         query,
         request_type: None,
         content_type: content_type.to_string(),
@@ -866,6 +877,15 @@ pub fn schema() -> ApiSchema {
                 JSON,
                 RockAtDepthResponse::NAME,
             ),
+            EndpointDoc {
+                path_params: tiles::tile_path_params(),
+                ..endpoint(
+                    &format!("{epoch_path}/tiles/{{layer}}/{{z}}/{{x}}/{{y}}.png"),
+                    vec![],
+                    tiles::PNG,
+                    "PNG 256x256",
+                )
+            },
             endpoint(
                 "/api/v3/diff",
                 vec![
@@ -1942,6 +1962,25 @@ fn route(
             200,
             &geology::rock_at_depth(svc, run, parse_epoch(epoch)?, q)?,
         )),
+        [
+            "api",
+            "v3",
+            "runs",
+            run,
+            "epochs",
+            epoch,
+            "tiles",
+            layer,
+            z,
+            x,
+            y,
+        ] => tiles::tile(
+            svc,
+            run,
+            parse_epoch(epoch)?,
+            parse_tile_path(layer, z, x, y)?,
+            q,
+        ),
         ["api", "v3", "diff"] => Ok(json_response(200, &diff(svc, q)?)),
         ["api", "v3", "editor"] => {
             no_query(q)?;

@@ -2,7 +2,8 @@
 //! Store-mediated v3 Studio back end (Decision D-10, Round 2 P1-10). The v2 server at the crate
 //! root stays intact until the front end moves (strangler cutover).
 //!
-//! * [`store`]: read-only multi-run viewer over v3 containers with a bounded LRU snapshot cache.
+//! * [`store`]: read-only multi-run viewer over v3 containers with a bounded LRU snapshot cache
+//!   and a bounded LRU cache of rendered surface tiles.
 //! * [`launcher`]: simulation runs as isolated `deeptime-cli` child processes.
 //! * [`jobs`]: validated interactive run launching, resuming and forking on top of the launcher,
 //!   with live progress read from each child's `progress.json`.
@@ -33,5 +34,6 @@ pub use launcher::{
 };
 pub use server::{StudioServerConfig, StudioV3Server};
 pub use store::{
-    CacheStats, Discovery, RunListing, StudioStoreConfig, StudioStoreService, validate_run_id,
+    CacheStats, DEFAULT_TILE_CACHE_BYTES, Discovery, RunListing, StudioStoreConfig,
+    StudioStoreService, TileCacheStats, TileKey, validate_run_id,
 };

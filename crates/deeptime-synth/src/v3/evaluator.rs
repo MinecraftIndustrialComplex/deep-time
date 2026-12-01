@@ -1172,6 +1172,39 @@ impl MaterialEvaluator {
         self.base_column_with_candidates(p, None, 0.0)
     }
 
+    /// Indices of every anchored feature whose support may reach a block centred within
+    /// `angular_radius` (rad) of the planet-frame unit direction `center` (sorted, unique), from
+    /// the same spatial index the chunk compiler uses. Pass them to
+    /// [`Self::evaluate_base_column_among`] for blocks inside that cap.
+    pub fn feature_candidates_in_cap(&self, center: [f64; 3], angular_radius: f64) -> Vec<usize> {
+        let vb = self.projection.vertical();
+        let mut hits = Vec::new();
+        self.feature_bvh.append_cap_hits(
+            &self.projection,
+            center,
+            angular_radius,
+            [vb.min_y, vb.max_y],
+            &mut hits,
+        );
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+
+    /// [`Self::evaluate_base_column`] restricted to the features in `candidates`. Equal to it
+    /// whenever `candidates` came from [`Self::feature_candidates_in_cap`] over a cap that
+    /// contains the block's centre; that is how many-column readers (map tiles) skip the
+    /// features far from the block.
+    pub fn evaluate_base_column_among(
+        &self,
+        bx: i64,
+        bz: i64,
+        candidates: &[usize],
+    ) -> DeepTimeResult<BaseColumnSample> {
+        let p = self.projection.block_to_sphere(bx, bz)?;
+        self.base_column_with_candidates(&p, Some(candidates), 0.0)
+    }
+
     /// Climate at block `(bx, y, bz)` (see [`super::climate`]).
     pub fn climate_at(&self, bx: i64, y: i32, bz: i64) -> DeepTimeResult<ClimateSample> {
         let base = self.evaluate_base_column(bx, bz)?;

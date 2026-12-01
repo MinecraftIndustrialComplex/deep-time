@@ -390,3 +390,19 @@ canvas.section { width: 100%; height: 300px; border: 1px solid var(--line-2); di
 .modal.help { width: min(520px, 94vw); }
 .modal.help table.kv th { font-family: var(--mono); color: var(--accent); }
 .tabs button { padding: 8px 2px; font-size: 12px; }
+
+/* World Map: the zoomable surface tile pyramid replaces the cell map and its HUD. */
+.view.worldmap-on > :not(#worldmap) { display: none !important; }
+.worldmap { position: absolute; inset: 0; background: #0c0f14; }
+.worldmap[hidden] { display: none; }
+.wm-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.wm-canvas:active { cursor: grabbing; }
+.wm-bar {
+  position: absolute; top: 10px; left: 12px; right: 12px; display: flex; align-items: center; gap: 8px;
+  flex-wrap: wrap; pointer-events: none;
+}
+.wm-bar > * { pointer-events: auto; }
+.wm-bar b, .wm-readout, .wm-status {
+  background: rgba(10, 13, 18, 0.82); border: 1px solid var(--line); padding: 3px 8px; border-radius: 4px;
+}
+.wm-status:empty { display: none; }
