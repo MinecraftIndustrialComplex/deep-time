@@ -26,6 +26,7 @@ pub mod state;
 pub mod store_io;
 pub mod surface;
 
+pub use deeptime_runtime::{Executor, RayonExecutor, SerialExecutor};
 pub use engine::{
     CoupledEngine, CoupledRunReport, FinisherSummary, ForkOverrides, LiveHandoffReport,
     MilestoneRecord, StepOutcome, run_recipe,
