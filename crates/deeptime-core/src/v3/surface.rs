@@ -33,6 +33,7 @@ use deeptime_physics::hydrology::{
     KnickpointCause, KnickpointStore, NO_CELL, ReachNetwork, RoutingInputs, SeaLevelBaseline,
     route, solve_and_book,
 };
+use deeptime_physics::mantle::MYR_S;
 use deeptime_physics::structure::{DatedEvent, StructuralEvent, Surface};
 use deeptime_physics::tectonics::BoundaryClass;
 use deeptime_runtime::CarrierStore;
@@ -681,12 +682,44 @@ fn band_land(ctx: &EngineContext, land_frac: &[f64], bands: usize) -> Vec<f64> {
         .collect()
 }
 
-fn ridge_activity(st: &CoupledState) -> f64 {
-    let b = &st.tectonics.boundaries;
-    (0..b.class.len())
-        .filter(|&c| matches!(b.class[c], BoundaryClass::Ridge | BoundaryClass::Rift))
-        .map(|c| b.line_length_m[c] * (-b.convergence_m_s[c]).max(0.0))
+/// Global kinematic spreading rate `sum_c A_c max(div v, 0)` (m^2/s): the area of new ridge
+/// and rift lithosphere produced per second. Unlike a sum over classified boundary cells it is
+/// smooth in time and resolution, so tectonic degassing does not jump when a cell crosses the
+/// boundary classifier threshold.
+fn spreading_rate_m2_s(ctx: &EngineContext, st: &CoupledState) -> f64 {
+    st.tectonics
+        .div_v_s
+        .iter()
+        .zip(&ctx.mesh.area_m2)
+        .map(|(d, a)| a * d.max(0.0))
         .sum()
+}
+
+/// Background denudation rate of low-relief cratons (m/yr).
+pub const CRATON_EROSION_M_YR: f64 = 1.0e-4;
+/// Elevation scale of relief-driven erosion (m): denudation grows as
+/// `E0 (1 + (h / h_e)^2)` with land elevation `h` above sea level, so a 3 km range erodes about
+/// 5x and a 5 km range about 12x faster than a craton (Montgomery and Brandon 2002: denudation
+/// rises steeply with mean relief).
+pub const EROSION_RELIEF_SCALE_M: f64 = 1_500.0;
+
+/// Land-area-weighted denudation rate of each equal-area zonal band (m/yr), from the current
+/// land elevation. Mountain building raises the supply limit of silicate weathering.
+fn band_erosion(ctx: &EngineContext, st: &CoupledState, bands: usize) -> Vec<f64> {
+    let mut num = vec![0.0; bands];
+    let mut den = vec![0.0; bands];
+    let dx = 2.0 / bands as f64;
+    for (c, p) in ctx.mesh.pos.iter().enumerate() {
+        let k = (((p[1] + 1.0) / dx) as usize).min(bands - 1);
+        let w = st.climate.land_frac[c] * ctx.mesh.area_m2[c];
+        let h = st.surface.elevation_m[c].max(0.0) / EROSION_RELIEF_SCALE_M;
+        num[k] += w * CRATON_EROSION_M_YR * (1.0 + h * h);
+        den[k] += w;
+    }
+    num.iter()
+        .zip(&den)
+        .map(|(n, d)| if *d > 0.0 { n / d } else { CRATON_EROSION_M_YR })
+        .collect()
 }
 
 fn zonal(
@@ -706,13 +739,15 @@ fn zonal(
         ctx.spec.radius_m,
         band_land(ctx, &st.climate.land_frac, bands),
         vec![1.0; bands],
-        vec![1.0e-4; bands],
+        band_erosion(ctx, st, bands),
         cfg.cation_mol_m3,
     )
 }
 
 /// Calibrates the weathering kinetics so silicate weathering balances the reference degassing
-/// at the initial CO2 (steady state at epoch 0).
+/// at the initial CO2 and the current land relief. Ridge degassing scales with the kinetic
+/// spreading rate relative to the preset reference rate, so a planet whose lid has not yet
+/// organized degasses less than the reference until its plates speed up.
 pub fn init_carbon(
     ctx: &EngineContext,
     st: &CoupledState,
@@ -725,13 +760,20 @@ pub fn init_carbon(
     let mut z = zonal(ctx, st, cal, cfg.law)?;
     let warm = z.uniform_state(ctx.params.climate.initial_surface_temp_k);
     let eq = z.calibrate_kinetics(pco2, &warm, cfg.reference_degassing_mol_yr)?;
-    let ridge = ridge_activity(st);
+    let area: f64 = ctx.mesh.area_m2.iter().sum();
+    let ridge = cfg.reference_spreading_per_myr * area / MYR_S;
     let arc = st.tectonics.last_arc_m3_s;
-    if ridge.is_nan() || ridge <= 0.0 {
-        return Err(DeepTimeError::invalid_config(
-            "carbon calibration needs active ridges at epoch 0 (no ridge degassing reference)",
+    let ridge_share = if arc > 0.0 { cfg.ridge_fraction } else { 1.0 };
+    let spreading = spreading_rate_m2_s(ctx, st);
+    if !(spreading.is_finite() && spreading >= 0.0) {
+        return Err(DeepTimeError::numerical_divergence(
+            "climate.carbon",
+            0,
+            format!("non-physical epoch-0 spreading rate {spreading} m^2/s"),
         ));
     }
+    let degassing =
+        cfg.reference_degassing_mol_yr * (ridge_share * spreading / ridge + (1.0 - ridge_share));
     Ok(Some(CarbonCarried {
         inventory_mol: cfg.reservoir.inventory_mol(pco2),
         pco2_ppm: pco2,
@@ -740,8 +782,8 @@ pub fn init_carbon(
         law: z.law,
         reference_ridge_m2_s: ridge,
         reference_arc_m3_s: arc,
-        ridge_share: if arc > 0.0 { cfg.ridge_fraction } else { 1.0 },
-        last_degassing_mol_yr: cfg.reference_degassing_mol_yr,
+        ridge_share,
+        last_degassing_mol_yr: degassing,
         last_silicate_mol_yr: cfg.reference_degassing_mol_yr,
     }))
 }
@@ -764,7 +806,7 @@ pub fn carbon_stage(
     };
     let dt_yr = yr(ctx.dt_s());
     let f0 = cfg.reference_degassing_mol_yr;
-    let ridge = ridge_activity(st) / carbon.reference_ridge_m2_s;
+    let ridge = spreading_rate_m2_s(ctx, st) / carbon.reference_ridge_m2_s;
     let arc = if carbon.ridge_share < 1.0 {
         st.tectonics.last_arc_m3_s / carbon.reference_arc_m3_s
     } else {
@@ -793,12 +835,16 @@ pub fn carbon_stage(
     .map_err(|e| e.with_context("climate.carbon", log.epoch))?;
     let mut silicate = 0.0;
     for e in &r.ledger {
-        log.budget(
+        log.flux_budget(
             "climate.carbon",
             "carbon_mol",
             e.inventory_before_mol,
             e.inventory_after_mol,
-            e.dt_yr * (e.degassing_mol_yr - e.organic_net_mol_yr - e.silicate_mol_yr),
+            &[
+                e.dt_yr * e.degassing_mol_yr,
+                -e.dt_yr * e.organic_net_mol_yr,
+                -e.dt_yr * e.silicate_mol_yr,
+            ],
             cfg.step.closure_tol,
         )?;
         silicate = e.silicate_mol_yr;

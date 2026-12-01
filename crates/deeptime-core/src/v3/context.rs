@@ -330,6 +330,50 @@ impl EpochLog {
         Ok(())
     }
 
+    /// Records a flux ledger `after = before + sum(fluxes)` (signed fluxes integrated over the
+    /// step) with the residual relative to the largest of the inventories and the gross
+    /// throughput `sum |flux|`, as the slab and trench ledgers do. A net-flux scale would
+    /// measure the error of a large two-way exchange against its small difference.
+    pub fn flux_budget(
+        &mut self,
+        stage: &str,
+        budget: &str,
+        before: f64,
+        after: f64,
+        fluxes: &[f64],
+        tolerance_rel: f64,
+    ) -> DeepTimeResult<()> {
+        if !(before.is_finite() && after.is_finite() && fluxes.iter().all(|x| x.is_finite())) {
+            return Err(DeepTimeError::numerical_divergence(
+                stage,
+                self.epoch,
+                format!("non-finite {budget} budget"),
+            ));
+        }
+        let expected_delta: f64 = fluxes.iter().sum();
+        let gross: f64 = fluxes.iter().map(|f| f.abs()).sum();
+        let residual_abs = ((after - before) - expected_delta).abs();
+        let scale = before.abs().max(after.abs()).max(gross);
+        let residual_rel = if scale == 0.0 {
+            0.0
+        } else {
+            residual_abs / scale
+        };
+        self.conservation.push(ConservationRecord {
+            epoch: self.epoch,
+            stage: stage.to_string(),
+            budget_name: budget.to_string(),
+            before_si: before,
+            after_si: after,
+            expected_delta_si: expected_delta,
+            residual_abs,
+            residual_rel,
+            tolerance_rel,
+            passed: residual_rel <= tolerance_rel,
+        });
+        Ok(())
+    }
+
     /// Records a closure measured by a stage crate (already relative).
     pub fn closure(
         &mut self,

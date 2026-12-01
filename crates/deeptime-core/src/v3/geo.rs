@@ -6,7 +6,7 @@
 use super::context::{EngineContext, EpochLog};
 use super::presets::{CrustScheme, YEAR_S};
 use super::state::{CarrierStructure, MantleCarried, RockBudget, SegmentTracker, TectonicCarried};
-use deeptime_kernel::column::{ColumnInput, ColumnOutput, FlexureSolver, mean_elevation};
+use deeptime_kernel::column::{ColumnInput, ColumnOutput, FlexureSolver};
 use deeptime_kernel::mesh::{cross3, dot3};
 use deeptime_model::{
     CausalEvent, DeepTimeError, DeepTimeResult, FieldId, InteriorProfile, MaterialId,
@@ -21,7 +21,7 @@ use deeptime_physics::structure::{
 };
 use deeptime_physics::tectonics::{
     BoundaryClass, ColumnFields, SheetColumns, SlabState, TrenchLedger, classify_boundaries,
-    damage_step, slab_forcing, solve_sheet, trench_inputs_from_boundaries,
+    damage_step, slab_forcing, solve_sheet_with_executor, trench_inputs_from_boundaries,
 };
 use deeptime_runtime::{
     AnchoredStore, CancelToken, CarrierStore, ColumnValues, Executor, Philox4x64, RegisteredColumn,
@@ -34,6 +34,9 @@ pub const FIELD_CARRIER_AGE: FieldId = FieldId(5);
 /// Convective temperature scale converting extension-channel basal heat flux into a buoyancy
 /// swell anomaly relative to the mean convective flux (K).
 pub const EXTENSION_SWELL_SCALE_K: f64 = 100.0;
+/// RMS lateral temperature anomaly of the initial convective planform as a fraction of the
+/// mantle-to-surface temperature contrast (about 95 K for an Earth-like 1,640 K contrast).
+pub const CONVECTIVE_SEED_CONTRAST_FRACTION: f64 = 0.07;
 
 fn unit(v: [f64; 3]) -> DeepTimeResult<[f64; 3]> {
     let n = dot3(v, v).sqrt();
@@ -86,81 +89,343 @@ fn age_column_mut(c: &mut CarrierStore) -> DeepTimeResult<&mut Vec<f64>> {
 /// Initial per-cell crust: `(continental, sed_m, felsic_m, mafic_m, age_s)`.
 pub type InitialColumn = (bool, f64, f64, f64, f64);
 
-/// Initial crust of every cell.
-pub fn initial_crust(ctx: &EngineContext) -> DeepTimeResult<Vec<InitialColumn>> {
+/// Initial crust and the inherited lithospheric weakness of a new planet.
+pub struct InitialCrust {
+    /// Per-cell crust (cell order).
+    pub columns: Vec<InitialColumn>,
+    /// Inherited slip damage in `[0, 1]`: hot young lithosphere along the ridge network and the
+    /// rifted passive margins of the continents (zero on one-plate worlds).
+    pub inherited_damage: Vec<f64>,
+}
+
+/// Keyed unit vector `k` of `stream`.
+fn keyed_unit(seed: u64, stream: &str, k: u64) -> DeepTimeResult<[f64; 3]> {
+    let rng = Philox4x64::new(seed, stream, k, 0);
+    unit([
+        rng.standard_normal(0),
+        rng.standard_normal(1),
+        rng.standard_normal(2),
+    ])
+}
+
+/// Legendre polynomial `P_l(x)` by the Bonnet recurrence.
+fn legendre(l: u32, x: f64) -> f64 {
+    let (mut p0, mut p1) = (1.0, x);
+    if l == 0 {
+        return p0;
+    }
+    for k in 1..l {
+        let kf = f64::from(k);
+        let p2 = ((2.0 * kf + 1.0) * x * p1 - kf * p0) / (kf + 1.0);
+        p0 = p1;
+        p1 = p2;
+    }
+    p1
+}
+
+/// A keyed sum of zonal spherical harmonics `a P_l(u . x)` (each an exact degree-`l` harmonic
+/// about a keyed axis `u`) with a red `l^-slope` amplitude spectrum, normalized to unit expected
+/// variance over the sphere (`<P_l^2> = 1 / (2 l + 1)`). It is a function of the unit position
+/// only, so every resolution samples the same field.
+struct HarmonicField {
+    modes: Vec<(u32, [f64; 3], f64)>,
+}
+
+impl HarmonicField {
+    fn new(
+        seed: u64,
+        stream: &str,
+        degrees: std::ops::RangeInclusive<u32>,
+        axes_per_degree: u64,
+        slope: f64,
+    ) -> DeepTimeResult<Self> {
+        let mut modes = Vec::new();
+        let mut var = 0.0;
+        for l in degrees {
+            for k in 0..axes_per_degree {
+                let key = u64::from(l) * 64 + k;
+                let axis = keyed_unit(seed, stream, key)?;
+                let rng = Philox4x64::new(seed, stream, key, 1);
+                let a = rng.standard_normal(0) / f64::from(l).powf(slope);
+                var += a * a / (2.0 * f64::from(l) + 1.0);
+                modes.push((l, axis, a));
+            }
+        }
+        if !(var.is_finite() && var > 0.0) {
+            return Err(DeepTimeError::numerical_divergence(
+                "core.v3.crust",
+                0,
+                format!("degenerate harmonic field {stream}"),
+            ));
+        }
+        let s = var.sqrt().recip();
+        for m in &mut modes {
+            m.2 *= s;
+        }
+        Ok(Self { modes })
+    }
+
+    fn eval(&self, p: [f64; 3]) -> f64 {
+        self.modes
+            .iter()
+            .map(|&(l, u, a)| a * legendre(l, dot3(u, p)))
+            .sum()
+    }
+}
+
+fn area_mean_of(ctx: &EngineContext, cells: &[usize], v: impl Fn(usize) -> f64) -> f64 {
+    let (mut s, mut a) = (0.0, 0.0);
+    for &c in cells {
+        s += v(c) * ctx.mesh.area_m2[c];
+        a += ctx.mesh.area_m2[c];
+    }
+    if a > 0.0 { s / a } else { 0.0 }
+}
+
+/// Angular radius of a spherical cap covering `fraction` of the sphere.
+fn cap_angle(fraction: f64) -> f64 {
+    (1.0 - 2.0 * fraction).clamp(-1.0, 1.0).acos()
+}
+
+/// Felsic thickness of the initial continental shelves at the coast as a fraction of the mean.
+pub const SHELF_FELSIC_FRACTION: f64 = 0.4;
+/// Interior-depth scale (in continent-score standard deviations) over which the felsic crust
+/// thickens from shelf to craton.
+const SHELF_WIDTH_SIGMA: f64 = 0.15;
+/// Age-fraction scale of the inherited weakness of young ridge lithosphere.
+const RIDGE_WEAKNESS_AGE_FRACTION: f64 = 0.1;
+/// Continent-score scale (standard deviations) of the inherited weakness of rifted margins.
+const MARGIN_WEAKNESS_SIGMA: f64 = 0.2;
+/// Amplitude of the multi-scale noise added to the cratonic lobes of the continent score.
+const CONTINENT_NOISE: f64 = 0.45;
+/// Domain-warp amplitude of the continent score (unit-sphere displacement, about 15 degrees).
+const CONTINENT_WARP: f64 = 0.25;
+/// Relative relief of crustal thickness on a one-plate (stagnant or ice) world.
+const ONE_PLATE_RELIEF: f64 = 0.2;
+
+/// Initial crust of every cell (cell order), with the keyed convective mantle anomaly
+/// `mantle_dt_k` (K) setting where the young ridge crust sits.
+///
+/// Planets with continents (`continent_caps > 0` and a positive felsic fraction): a continent
+/// score of `caps` domain-warped, elongated cratonic lobes plus red-spectrum zonal harmonics
+/// (`l = 2..=12`) is thresholded by bisection so the continental area fraction equals
+/// `initial_felsic_fraction`. Continental felsic crust thickens smoothly from submerged shelves
+/// at the coast to cratonic interiors, with keyed basin and shield blocks, normalized to the
+/// preset mean; sediment is thicker on shelves and basins. Oceanic crust ages from `a0` along
+/// the ridge network over the upwellings of the convective planform to `a1` over the
+/// downwellings, so ridge push, slab pull and basal traction start out aligned (an age field
+/// independent of the mantle flow leaves the lid stalled for tens of Myr). The ridge network and
+/// the rifted continental margins inherit slip damage. One-plate planets: crustal thickness
+/// relief of keyed `l = 1..=6` harmonics (hemispheric dichotomy, basins, rises) around the
+/// preset mean.
+///
+/// Every field is a function of the unit position and the seed only, so all resolutions share
+/// one macro-geography.
+pub fn initial_crust(ctx: &EngineContext, mantle_dt_k: &[f64]) -> DeepTimeResult<InitialCrust> {
     let p = &ctx.params.crust;
     let n = ctx.n();
-    let caps = p.continent_caps as u64;
+    let seed = ctx.params.seed();
+    let caps = u64::from(p.continent_caps);
     let f = ctx.spec.initial_felsic_fraction;
-    let mut centers = Vec::new();
-    if caps > 0 && f > 0.0 {
-        for k in 0..caps {
-            let rng = Philox4x64::new(ctx.params.seed(), "core.v3.continents", k, 0);
-            centers.push(unit([
-                rng.standard_normal(0),
-                rng.standard_normal(1),
-                rng.standard_normal(2),
-            ])?);
-        }
-    }
-    let cos_cap = (1.0 - 2.0 * f / caps.max(1) as f64).clamp(-1.0, 1.0);
-    let cap_angle = cos_cap.acos();
-    let ocean_dir = {
-        let rng = Philox4x64::new(ctx.params.seed(), "core.v3.ocean_age", 0, 0);
-        unit([
-            rng.standard_normal(0),
-            rng.standard_normal(1),
-            rng.standard_normal(2),
-        ])?
-    };
-    let mut dist = vec![0.0; n];
-    let mut cont = vec![false; n];
-    for c in 0..n {
-        let pos = ctx.mesh.pos[c];
-        let mut best = f64::INFINITY;
-        for ctr in &centers {
-            let ang = dot3(pos, *ctr).clamp(-1.0, 1.0).acos();
-            best = best.min(ang - cap_angle);
-        }
-        cont[c] = best <= 0.0;
-        dist[c] = best;
-    }
-    let max_d = dist
-        .iter()
-        .zip(&cont)
-        .filter(|(_, c)| !**c)
-        .map(|(d, _)| *d)
-        .fold(0.0, f64::max);
     let [a0, a1] = p.oceanic_age_myr;
-    let mut out = Vec::with_capacity(n);
-    for c in 0..n {
-        if cont[c] {
-            out.push((
-                true,
-                p.continental_sediment_m,
-                p.continental_felsic_m,
-                p.continental_mafic_m,
-                p.continental_age_myr * MYR_S,
-            ));
+    let all: Vec<usize> = (0..n).collect();
+    if mantle_dt_k.len() != n {
+        return Err(DeepTimeError::invalid_config(
+            "initial crust needs one mantle anomaly per cell",
+        ));
+    }
+    // Mantle coldness in (0, 1): ridges over upwellings, old floor over downwellings.
+    let dt_rms = area_mean_of(ctx, &all, |c| mantle_dt_k[c] * mantle_dt_k[c]).sqrt();
+    let coldness = |c: usize| {
+        if dt_rms > 0.0 {
+            0.5 * (1.0 - (mantle_dt_k[c] / dt_rms).tanh())
         } else {
-            let frac = if centers.is_empty() {
-                0.5 * (1.0 + dot3(ctx.mesh.pos[c], ocean_dir))
-            } else if max_d > 0.0 {
-                1.0 - dist[c] / max_d
-            } else {
-                0.0
-            };
-            let age_myr = a0 + (a1 - a0) * frac;
-            out.push((
-                false,
-                p.oceanic_sediment_m,
-                0.0,
-                p.oceanic_mafic_m,
-                age_myr * MYR_S,
-            ));
+            0.5
+        }
+    };
+
+    if caps == 0 || f <= 0.0 {
+        // One-plate world: thickness relief and smoothly varying age.
+        let relief = HarmonicField::new(seed, "core.v3.crust.relief", 1..=6, 2, 1.0)?;
+        let age_field = HarmonicField::new(seed, "core.v3.crust.age", 1..=4, 2, 1.0)?;
+        let y: Vec<f64> = ctx
+            .mesh
+            .pos
+            .iter()
+            .map(|&q| relief.eval(q).tanh())
+            .collect();
+        let y_mean = area_mean_of(ctx, &all, |c| y[c]);
+        // `y - y_mean` lies in `(-1 - |y_mean|, 1 + |y_mean|)`: the scale keeps every column
+        // within `ONE_PLATE_RELIEF` of the mean and preserves the area mean exactly.
+        let scale = ONE_PLATE_RELIEF / (1.0 + y_mean.abs());
+        let columns = (0..n)
+            .map(|c| {
+                let maf = p.oceanic_mafic_m * (1.0 + scale * (y[c] - y_mean));
+                let frac = 0.5 * (1.0 + age_field.eval(ctx.mesh.pos[c]).tanh());
+                (
+                    false,
+                    p.oceanic_sediment_m,
+                    0.0,
+                    maf,
+                    (a0 + (a1 - a0) * frac) * MYR_S,
+                )
+            })
+            .collect();
+        return Ok(InitialCrust {
+            columns,
+            inherited_damage: vec![0.0; n],
+        });
+    }
+
+    // Continent score: domain-warped elongated cratonic lobes plus multi-scale noise.
+    let warp = [
+        HarmonicField::new(seed, "core.v3.crust.warp_x", 2..=6, 1, 1.0)?,
+        HarmonicField::new(seed, "core.v3.crust.warp_y", 2..=6, 1, 1.0)?,
+        HarmonicField::new(seed, "core.v3.crust.warp_z", 2..=6, 1, 1.0)?,
+    ];
+    let noise = HarmonicField::new(seed, "core.v3.crust.coast", 2..=12, 3, 1.0)?;
+    let blocks = HarmonicField::new(seed, "core.v3.crust.blocks", 4..=12, 2, 0.5)?;
+    let lobe_angle = cap_angle(f / caps as f64);
+    let mut lobes = Vec::new();
+    for k in 0..caps {
+        let centre = keyed_unit(seed, "core.v3.continents", k)?;
+        let along = keyed_unit(seed, "core.v3.continents.axis", k)?;
+        let t = unit(cross3(centre, along))?;
+        let rng = Philox4x64::new(seed, "core.v3.continents.shape", k, 0);
+        let size = 1.0 + 0.2 * rng.standard_normal(0).tanh();
+        let aspect = 1.0 + 0.6 * rng.f64(1);
+        lobes.push((centre, t, lobe_angle * size * aspect.sqrt(), aspect));
+    }
+    let warped = |q: [f64; 3]| -> DeepTimeResult<[f64; 3]> {
+        unit([
+            q[0] + CONTINENT_WARP * warp[0].eval(q),
+            q[1] + CONTINENT_WARP * warp[1].eval(q),
+            q[2] + CONTINENT_WARP * warp[2].eval(q),
+        ])
+    };
+    let mut pw = Vec::with_capacity(n);
+    let mut score = Vec::with_capacity(n);
+    for c in 0..n {
+        let q = warped(ctx.mesh.pos[c])?;
+        let mut s = 0.0;
+        for &(centre, t, rad, aspect) in &lobes {
+            let ang = dot3(q, centre).clamp(-1.0, 1.0).acos();
+            // Elongation along `t`: the across-axis component is stretched by `aspect`.
+            let across = dot3(q, t).clamp(-1.0, 1.0).asin();
+            let along = (ang * ang - across * across).max(0.0).sqrt();
+            let d2 = (along / rad).powi(2) + (across * aspect / rad).powi(2);
+            s += (-d2).exp();
+        }
+        score.push(s + CONTINENT_NOISE * noise.eval(q));
+        pw.push(q);
+    }
+    // Bisect the threshold so the continental area fraction equals `f`.
+    let total: f64 = ctx.mesh.area_m2.iter().sum();
+    let above = |tau: f64| -> f64 {
+        score
+            .iter()
+            .zip(&ctx.mesh.area_m2)
+            .filter(|(s, _)| **s > tau)
+            .map(|(_, a)| a)
+            .sum::<f64>()
+            / total
+    };
+    let (mut lo, mut hi) = score
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &s| {
+            (l.min(s), h.max(s))
+        });
+    lo -= 1.0;
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if above(mid) > f {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    Ok(out)
+    let tau = hi;
+    let cont: Vec<bool> = score.iter().map(|&s| s > tau).collect();
+    let sigma = area_mean_of(ctx, &all, |c| (score[c] - tau).powi(2)).sqrt();
+    if !(sigma.is_finite() && sigma > 0.0) {
+        return Err(DeepTimeError::numerical_divergence(
+            "core.v3.crust",
+            0,
+            "degenerate continent score",
+        ));
+    }
+    let cont_cells: Vec<usize> = (0..n).filter(|&c| cont[c]).collect();
+    let ocean_cells: Vec<usize> = (0..n).filter(|&c| !cont[c]).collect();
+
+    // Continental interior depth in [0, 1.3): shelves at the coast, cratons inland, with keyed
+    // shield (thick) and basin (thin) blocks inland.
+    let interior = |c: usize| {
+        let xi = (score[c] - tau) / sigma;
+        let s = 1.0 - (-xi / SHELF_WIDTH_SIGMA).exp();
+        s * (1.0 + 0.3 * blocks.eval(pw[c]).tanh())
+    };
+    let mean_interior = area_mean_of(ctx, &cont_cells, interior);
+    let floor = SHELF_FELSIC_FRACTION * p.continental_felsic_m;
+    if !(mean_interior > 0.0 && p.continental_felsic_m > floor) && !cont_cells.is_empty() {
+        return Err(DeepTimeError::invalid_config(
+            "initial continents need positive felsic thickness and interior relief",
+        ));
+    }
+    let felsic_gain = (p.continental_felsic_m - floor) / mean_interior;
+    let sed_raw = |c: usize| 1.5 - interior(c) / 1.3;
+    let mean_sed = area_mean_of(ctx, &cont_cells, sed_raw);
+
+    // Seafloor age fraction: young over mantle upwellings (the ridge network), old over the
+    // downwellings.
+    let age_frac = coldness;
+    let mean_ocean_sed = area_mean_of(ctx, &ocean_cells, |c| 0.5 + age_frac(c));
+    let inherited_damage = (0..n)
+        .map(|c| {
+            let margin = (-(score[c] - tau).abs() / (MARGIN_WEAKNESS_SIGMA * sigma)).exp();
+            let ridge = if cont[c] {
+                0.0
+            } else {
+                (-age_frac(c) / RIDGE_WEAKNESS_AGE_FRACTION).exp()
+            };
+            margin.max(ridge)
+        })
+        .collect();
+    let columns = (0..n)
+        .map(|c| {
+            if cont[c] {
+                let sed = if mean_sed > 0.0 {
+                    p.continental_sediment_m * sed_raw(c) / mean_sed
+                } else {
+                    0.0
+                };
+                (
+                    true,
+                    sed,
+                    floor + felsic_gain * interior(c),
+                    p.continental_mafic_m,
+                    p.continental_age_myr * MYR_S,
+                )
+            } else {
+                let frac = age_frac(c);
+                let sed = if mean_ocean_sed > 0.0 {
+                    p.oceanic_sediment_m * (0.5 + frac) / mean_ocean_sed
+                } else {
+                    0.0
+                };
+                (
+                    false,
+                    sed,
+                    0.0,
+                    p.oceanic_mafic_m,
+                    (a0 + (a1 - a0) * frac) * MYR_S,
+                )
+            }
+        })
+        .collect();
+    Ok(InitialCrust {
+        columns,
+        inherited_damage,
+    })
 }
 
 /// Builds the material-frame strata (bottom to top) and the matching chronological structural
@@ -298,8 +563,8 @@ pub fn initial_column_record(
 /// One carrier per cell at cell centres with the initial crust.
 pub fn init_carriers(
     ctx: &EngineContext,
+    crust: &[InitialColumn],
 ) -> DeepTimeResult<(CarrierStore, BTreeMap<StableId, CarrierStructure>)> {
-    let crust = initial_crust(ctx)?;
     let mut store = CarrierStore::default();
     let mut structure = BTreeMap::new();
     let mut ages = Vec::with_capacity(ctx.n());
@@ -382,7 +647,16 @@ pub fn init_mantle(
         lunar_tidal_heat_w: body.lunar_tidal_heat_w + extension_heat_w(ctx, ext_values),
     };
     let diag = ctx.thermal.diagnose(&thermal, &forcing)?;
-    let shell = MantleShell::new(&ctx.mesh, ctx.params.shell.clone())?;
+    // Convective planform seed scaled to the mantle-to-surface temperature contrast, so
+    // dynamic topography and basal traction are live from the first epoch.
+    let rms_anomaly_k =
+        CONVECTIVE_SEED_CONTRAST_FRACTION * (ctx.spec.initial_mantle_temp_k - t_surface_k).max(0.0);
+    let shell = MantleShell::with_convective_seed(
+        &ctx.mesh,
+        ctx.params.shell.clone(),
+        ctx.params.seed(),
+        rms_anomaly_k,
+    )?;
     Ok(MantleCarried {
         thermal,
         diag,
@@ -518,20 +792,28 @@ pub fn mantle_stage<E: Executor>(
 // ---------------------------------------------------------------------------------------------
 
 /// Epoch-0 sheet solve, classification and segment identities.
-pub fn init_tectonics(
+pub fn init_tectonics<E: Executor>(
     ctx: &EngineContext,
     carriers: &CarrierStore,
     shell: &MantleShell,
     sea_level_m: f64,
     airy: &[f64],
+    inherited_damage: Vec<f64>,
+    exec: &E,
+    cancel: &CancelToken,
 ) -> DeepTimeResult<(TectonicCarried, Vec<CausalEvent>)> {
     let n = ctx.n();
+    if inherited_damage.len() != n {
+        return Err(DeepTimeError::invalid_config(
+            "inherited damage needs one value per cell",
+        ));
+    }
     let cols = sheet_columns(carriers, shell)?;
     let sea = sheet_sea_level(ctx, sea_level_m, airy);
     let fields = ColumnFields::evaluate(&ctx.sheet_column, &cols, sea)?;
     let slab = SlabState::new(n);
-    let damage = vec![0.0; n];
-    let sol = solve_sheet(
+    let damage = inherited_damage;
+    let sol = solve_sheet_with_executor(
         &ctx.mesh,
         &ctx.grad,
         &ctx.params.sheet,
@@ -539,6 +821,8 @@ pub fn init_tectonics(
         &damage,
         &slab,
         None,
+        exec,
+        cancel,
     )?;
     let mut boundaries = classify_boundaries(
         &ctx.mesh,
@@ -557,6 +841,7 @@ pub fn init_tectonics(
             damage,
             v: sol.v.clone(),
             eps_ii_s: sol.strain.eps_ii_s.clone(),
+            plastic_strain_rate_s: sol.plastic_strain_rate_s.clone(),
             div_v_s: sol.strain.div_v_s.clone(),
             compressive_stress_n_m: sol.compressive_stress_n_m.clone(),
             intact_yield_n_m: sol.intact_yield_n_m.clone(),
@@ -577,7 +862,7 @@ pub fn init_tectonics(
 /// damage, slab state `S(x)`, warm-started Picard sheet solve, classification, persistent
 /// segment identities, and the Stern-Scholl trench ledger.
 #[allow(clippy::too_many_arguments)]
-pub fn tectonics_stage(
+pub fn tectonics_stage<E: Executor>(
     ctx: &EngineContext,
     tect: &mut TectonicCarried,
     carriers: &CarrierStore,
@@ -587,6 +872,7 @@ pub fn tectonics_stage(
     sediment_delivery_m3_s: &[f64],
     epoch: u64,
     t1: f64,
+    exec: &E,
     cancel: &CancelToken,
     log: &mut EpochLog,
 ) -> DeepTimeResult<Vec<CausalEvent>> {
@@ -611,7 +897,7 @@ pub fn tectonics_stage(
     damage_step(
         &ctx.mesh,
         &mut tect.damage,
-        &tect.eps_ii_s,
+        &tect.plastic_strain_rate_s,
         &p.sheet.damage,
         dt,
     )
@@ -628,7 +914,7 @@ pub fn tectonics_stage(
         slab_rep.fed_kg + slab_rep.nucleated_kg - slab_rep.sunk_kg,
         1e-12,
     )?;
-    let sol = solve_sheet(
+    let sol = solve_sheet_with_executor(
         &ctx.mesh,
         &ctx.grad,
         &p.sheet,
@@ -636,6 +922,8 @@ pub fn tectonics_stage(
         &tect.damage,
         &tect.slab,
         Some(&tect.v),
+        exec,
+        cancel,
     )
     .map_err(|e| e.with_context("tectonics.sheet", epoch))?;
     let mut boundaries = classify_boundaries(
@@ -681,6 +969,7 @@ pub fn tectonics_stage(
     let outputs = tect.slab.outputs(&ctx.mesh, &p.sheet.slab)?;
     tect.v = sol.v.clone();
     tect.eps_ii_s = sol.strain.eps_ii_s.clone();
+    tect.plastic_strain_rate_s = sol.plastic_strain_rate_s.clone();
     tect.div_v_s = sol.strain.div_v_s.clone();
     tect.compressive_stress_n_m = sol.compressive_stress_n_m.clone();
     tect.intact_yield_n_m = sol.intact_yield_n_m.clone();
@@ -772,17 +1061,118 @@ pub fn carrier_stage(
             ));
         }
     };
+    let felsic_of = |i: usize| carriers.vol_felsic_m3[i] / carriers.area_m2[i];
+    // Survivor: most felsic, then youngest, then smallest id.
+    let survivor_of = |members: &[usize]| -> Option<usize> {
+        members.iter().copied().max_by(|&a, &b| {
+            felsic_of(a)
+                .total_cmp(&felsic_of(b))
+                .then(ages[b].total_cmp(&ages[a]))
+                .then(carriers.stable_id[b].cmp(&carriers.stable_id[a]))
+        })
+    };
+
+    // Sampling gaps. Point carriers moving a sizeable fraction of a cell (or more) per epoch
+    // leave some cells empty while nearby cells hold two carriers of the same plate. Only a
+    // divergent boundary (ridge or rift opening) creates new surface; any other empty cell is
+    // filled by the nearest spare carrier of an overloaded cell within this epoch's carrier
+    // displacement (plus one cell), which moves with its whole rock volume, strata and anchored
+    // records (snapped to the cell centre so the store stays cell-ordered). A divergent gap
+    // takes only a spare continental carrier (a continent that slid across the cell edge);
+    // otherwise it accretes new ridge crust.
+    let max_speed = (0..n)
+        .map(|c| tect.v[2 * c].hypot(tect.v[2 * c + 1]))
+        .fold(0.0, f64::max);
+    let reach = max_speed * dt / mesh.radius_m();
+    let mut snapped = vec![false; n];
+    for c in 0..n {
+        if !in_cell[c].is_empty() {
+            continue;
+        }
+        let divergent = tect.div_v_s[c] > 0.0
+            && matches!(
+                tect.boundaries.class[c],
+                BoundaryClass::Ridge | BoundaryClass::Rift
+            );
+        let radius = reach + mesh.cell_spacing_m(c) / mesh.radius_m();
+        let mut best: Option<(f64, StableId, usize, usize)> = None;
+        for s in cells_within(mesh, c, radius) {
+            if in_cell[s].len() < 2 {
+                continue;
+            }
+            let sv = survivor_of(&in_cell[s]);
+            for &i in &in_cell[s] {
+                if Some(i) == sv || (divergent && felsic_of(i) < thr) {
+                    continue;
+                }
+                let d = 1.0 - dot3(carriers.pos_unit[i], mesh.pos[c]);
+                let id = carriers.stable_id[i];
+                if best.is_none_or(|(bd, bid, ..)| d < bd || (d == bd && id < bid)) {
+                    best = Some((d, id, s, i));
+                }
+            }
+        }
+        if let Some((_, _, s, i)) = best {
+            in_cell[s].retain(|&j| j != i);
+            in_cell[c].push(i);
+            snapped[c] = true;
+        }
+    }
+
+    // Continental overflow. Two continental carriers in one cell away from a collision
+    // boundary are one plate sampled twice: the spare one moves into the nearest stencil cell
+    // that holds no continental carrier (overriding its ocean floor) instead of stacking, so
+    // continents keep their area as they move. Only a collision orogen stacks continents.
+    for c in 0..n {
+        if in_cell[c].len() < 2 || tect.boundaries.class[c] == BoundaryClass::CollisionOrogen {
+            continue;
+        }
+        let Some(sv) = survivor_of(&in_cell[c]) else {
+            continue;
+        };
+        let mut spares: Vec<usize> = in_cell[c]
+            .iter()
+            .copied()
+            .filter(|&i| i != sv && felsic_of(i) >= thr)
+            .collect();
+        spares.sort_by_key(|&i| carriers.stable_id[i]);
+        for i in spares {
+            let mut best: Option<(f64, u32)> = None;
+            for &s in &mesh.stencil_of(c)[1..] {
+                if in_cell[s as usize].iter().any(|&j| felsic_of(j) >= thr) {
+                    continue;
+                }
+                let d = 1.0 - dot3(carriers.pos_unit[i], mesh.pos[s as usize]);
+                if best.is_none_or(|(bd, bs)| d < bd || (d == bd && s < bs)) {
+                    best = Some((d, s));
+                }
+            }
+            if let Some((_, s)) = best {
+                let s = s as usize;
+                in_cell[c].retain(|&j| j != i);
+                in_cell[s].push(i);
+                snapped[s] = true;
+            }
+        }
+    }
+
     let mut rec = Reconciliation::default();
     let mut out = CarrierStore::default();
     let mut out_age = Vec::with_capacity(n);
     let mut accreted = 0.0;
     let mut subducted = 0.0;
+    // Merged (absorbed) rock volume `[sed, felsic, mafic]` per cell, spread regionally below.
+    let mut absorbed: Vec<(usize, [f64; 3])> = Vec::new();
+    let mut filled_gaps = 0usize;
     for (c, members) in in_cell.iter().enumerate() {
         if members.is_empty() {
             let id = StableId::derive_u64("core.v3.carrier", ctx.params.seed(), epoch, c as u64);
             let a = mesh.area_m2[c];
             let maf = ctx.params.crust.oceanic_mafic_m;
-            let (stack, srec) = initial_column_record(ctx, id, false, 0.0, 0.0, maf, 0.0, t1)?;
+            // Ridge crust accretes continuously through the epoch: its mean age at `t1` is
+            // `dt / 2` (an age of zero would give the cell the singular heat flow of a ridge axis).
+            let new_age = 0.5 * dt;
+            let (stack, srec) = initial_column_record(ctx, id, false, 0.0, 0.0, maf, new_age, t1)?;
             out.stable_id.push(id);
             out.pos_unit.push(mesh.pos[c]);
             out.tangent_east.push(mesh.east[c]);
@@ -791,23 +1181,13 @@ pub fn carrier_stage(
             out.vol_felsic_m3.push(0.0);
             out.vol_mafic_m3.push(maf * a);
             out.strata.push(stack);
-            out_age.push(0.0);
+            out_age.push(new_age);
             structure.insert(id, srec);
             accreted += maf * a;
             rec.accreted_cells.push(c as u32);
             continue;
         }
-        // Survivor: most felsic, then youngest, then smallest id.
-        let survivor = *members
-            .iter()
-            .max_by(|&&a, &&b| {
-                let fa = carriers.vol_felsic_m3[a] / carriers.area_m2[a];
-                let fb = carriers.vol_felsic_m3[b] / carriers.area_m2[b];
-                fa.total_cmp(&fb)
-                    .then(ages[b].total_cmp(&ages[a]))
-                    .then(carriers.stable_id[b].cmp(&carriers.stable_id[a]))
-            })
-            .expect("non-empty");
+        let survivor = survivor_of(members).expect("non-empty");
         let convergent = tect.div_v_s[c] < 0.0
             || matches!(
                 tect.boundaries.class[c],
@@ -823,6 +1203,7 @@ pub fn carrier_stage(
         let mut age_area = ages[survivor] * area;
         let mut stack = carriers.strata[survivor].clone();
         let mut merged_any = false;
+        let mut merged_vol = [0.0; 3];
         for &o in members.iter().filter(|&&o| o != survivor) {
             let oid = carriers.stable_id[o];
             let o_felsic = carriers.vol_felsic_m3[o] / carriers.area_m2[o];
@@ -836,6 +1217,9 @@ pub fn carrier_stage(
                 vol[0] += carriers.vol_sed_m3[o];
                 vol[1] += carriers.vol_felsic_m3[o];
                 vol[2] += carriers.vol_mafic_m3[o];
+                merged_vol[0] += carriers.vol_sed_m3[o];
+                merged_vol[1] += carriers.vol_felsic_m3[o];
+                merged_vol[2] += carriers.vol_mafic_m3[o];
                 area += carriers.area_m2[o];
                 age_area += ages[o] * carriers.area_m2[o];
                 // Collisional stacking: the absorbed column is emplaced over the survivor.
@@ -881,10 +1265,17 @@ pub fn carrier_stage(
                 rec.collision_cells.push(c as u32);
                 add_collision_structure(ctx, structure, sid, &stack, epoch, t1)?;
             }
+            absorbed.push((c, merged_vol));
         }
         out.stable_id.push(sid);
-        out.pos_unit.push(carriers.pos_unit[survivor]);
-        out.tangent_east.push(carriers.tangent_east[survivor]);
+        if snapped[c] {
+            filled_gaps += 1;
+            out.pos_unit.push(mesh.pos[c]);
+            out.tangent_east.push(mesh.east[c]);
+        } else {
+            out.pos_unit.push(carriers.pos_unit[survivor]);
+            out.tangent_east.push(carriers.tangent_east[survivor]);
+        }
         out.area_m2.push(area);
         out.vol_sed_m3.push(vol[0]);
         out.vol_felsic_m3.push(vol[1]);
@@ -905,6 +1296,38 @@ pub fn carrier_stage(
         },
     );
     out.columns = cols;
+
+    // Regional thickening: the rock a cell absorbed (collisional stacking, or two carriers of
+    // one plate in a cell) is shared area-weighted with the cell and its stencil neighbours of
+    // the same crust type (continental or oceanic), so a collision builds a mountain belt
+    // instead of a single-cell spike. Pure transfer between carriers: the rock volume is
+    // unchanged.
+    let is_cont = |out: &CarrierStore, j: usize| out.vol_felsic_m3[j] / out.area_m2[j] >= thr;
+    for &(c, vol) in &absorbed {
+        let cont_c = is_cont(&out, c);
+        let mut cells = vec![c];
+        cells.extend(
+            mesh.stencil_of(c)[1..]
+                .iter()
+                .map(|&j| j as usize)
+                .filter(|&j| is_cont(&out, j) == cont_c),
+        );
+        let total_a: f64 = cells.iter().map(|&j| out.area_m2[j]).sum();
+        for &j in &cells[1..] {
+            let w = out.area_m2[j] / total_a;
+            for (field, v) in [
+                &mut out.vol_sed_m3,
+                &mut out.vol_felsic_m3,
+                &mut out.vol_mafic_m3,
+            ]
+            .into_iter()
+            .zip(vol)
+            {
+                field[j] += v * w;
+                field[c] -= v * w;
+            }
+        }
+    }
 
     // Arc magmatism from the trench ledger: added as felsic crust along the arc line.
     let arc_m3 = tect.last_arc_m3_s * dt;
@@ -956,6 +1379,7 @@ pub fn carrier_stage(
         "1",
     );
     log.metric("carriers", "merged_carriers", rec.merged.len() as f64, "1");
+    log.metric("carriers", "filled_gaps", filled_gaps as f64, "1");
     log.metric(
         "carriers",
         "accreted_cells",
@@ -973,6 +1397,26 @@ pub fn carrier_stage(
         ),
     )?;
     Ok(rec)
+}
+
+/// Cells (other than `c`) whose centres lie within `max_angle` radians of the centre of `c`,
+/// found by a breadth-first walk over the stencil, in ascending cell order.
+fn cells_within(mesh: &deeptime_kernel::mesh::CubedSphere, c: usize, max_angle: f64) -> Vec<usize> {
+    let cos_max = max_angle.min(std::f64::consts::PI).cos();
+    let mut seen = BTreeSet::from([c]);
+    let mut frontier = vec![c];
+    let mut out = Vec::new();
+    while let Some(k) = frontier.pop() {
+        for &s in &mesh.stencil_of(k)[1..] {
+            let s = s as usize;
+            if dot3(mesh.pos[s], mesh.pos[c]) >= cos_max && seen.insert(s) {
+                out.push(s);
+                frontier.push(s);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Collision structures: a buckle fold of the most competent cover layer when the stack holds a
@@ -1056,8 +1500,8 @@ fn add_collision_structure(
 // ---------------------------------------------------------------------------------------------
 
 /// Per-cell surface column evaluation (with extension couplings) and flexural isostasy:
-/// `(D_op + K) w = q`, `bed = T_s - w + h_dyn` with `K = rho_m g` (dry columns; the ocean and
-/// ice loads are applied by the sea-level solve).
+/// `(D_op + K) h = K h_airy`, `bed = h + h_dyn` with `K = rho_m g` and `h_airy` the local Airy
+/// elevation (dry columns; the ocean and ice loads are applied by the sea-level solve).
 #[allow(clippy::too_many_arguments)]
 pub fn column_stage<E: Executor>(
     ctx: &EngineContext,
@@ -1099,12 +1543,9 @@ pub fn column_stage<E: Executor>(
     let p = ctx.surface_column.params();
     let k = vec![p.mantle_density_kg_m3 * p.gravity_m_s2; n];
     let d: Vec<f64> = outs.iter().map(|o| o.flexural_rigidity_n_m).collect();
-    let q: Vec<f64> = outs.iter().map(|o| o.load_q_pa).collect();
-    let ts: Vec<f64> = outs.iter().map(|o| o.solid_thickness_m).collect();
-    let w = FlexureSolver::new()
-        .solve_deflection_increment(&ctx.mesh, &d, &k, &q)
+    let airy: Vec<f64> = outs.iter().map(|o| o.airy_elev_m).collect();
+    let bed = flexural_bed(&ctx.mesh, &d, &k, &airy, &shell.h_dyn_m)
         .map_err(|e| e.with_context("column.flexure", epoch))?;
-    let bed = mean_elevation(&ts, &w, &shell.h_dyn_m)?;
     let r = ctx.spec.radius_m;
     let cmb = r - ctx.thermal.core_radius_m();
     let icb = if inner_core_radius_m > 0.0 {
@@ -1124,6 +1565,33 @@ pub fn column_stage<E: Executor>(
         })
         .collect();
     Ok((outs, bed, interior))
+}
+
+/// Flexural isostasy of dry columns: the unloaded bed `h + h_dyn` where
+/// `(D_op + K) h = K h_airy`.
+///
+/// Flexure carries the buoyancy relief of each column relative to the free-mantle datum, its
+/// local Airy elevation `h_airy = T_s - q / K`. The Airy limit is exact for `D = 0`, a uniform
+/// `h_airy` stays flat (the bending operator annihilates constants), and the area-weighted
+/// buoyancy `sum A K h` equals `sum A K h_airy`. Flexing the total column weight `q` and
+/// subtracting the deflection from the solid thickness `T_s` instead smooths `q` but not `T_s`,
+/// so every lithosphere-asthenosphere step rings by kilometres along the coast.
+pub fn flexural_bed(
+    mesh: &deeptime_kernel::mesh::CubedSphere,
+    rigidity_n_m: &[f64],
+    k_pa_m: &[f64],
+    airy_m: &[f64],
+    h_dyn_m: &[f64],
+) -> DeepTimeResult<Vec<f64>> {
+    let n = mesh.cell_count();
+    if airy_m.len() != n || h_dyn_m.len() != n || k_pa_m.len() != n {
+        return Err(DeepTimeError::invalid_config(
+            "flexural_bed: field lengths do not match the mesh",
+        ));
+    }
+    let kh: Vec<f64> = k_pa_m.iter().zip(airy_m).map(|(k, h)| k * h).collect();
+    let h = FlexureSolver::new().solve_deflection_increment(mesh, rigidity_n_m, k_pa_m, &kh)?;
+    Ok(h.iter().zip(h_dyn_m).map(|(h, d)| h + d).collect())
 }
 
 /// Keyed extension-channel pattern (non-negative, wavelength from the channel spec).

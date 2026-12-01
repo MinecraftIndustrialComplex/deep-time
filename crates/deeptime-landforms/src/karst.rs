@@ -182,7 +182,9 @@ impl KarstForcing {
 
     pub fn classify(&self) -> KarstClass {
         let q = self.runoff_mm();
-        if q < 50.0 || self.carbonate_fraction < 0.3 || self.ice_covered {
+        // Ice cover or frozen ground (mean annual temperature below 0 degC, permafrost) leaves
+        // no liquid groundwater to dissolve carbonate.
+        if q < 50.0 || self.carbonate_fraction < 0.3 || self.ice_covered || self.temp_c < 0.0 {
             return KarstClass::None;
         }
         if self.precip_mm > 1_300.0 && q > 700.0 && self.temp_c > 15.0 && self.thickness_m >= 200.0
@@ -372,7 +374,13 @@ impl KarstField {
         self.class = forcing.classify();
         let q = forcing.runoff_mm() / 1_000.0;
         self.soil_pco2_atm = soil_pco2_atm(forcing.aet_mm)?;
-        self.c_eq_mmol_l = calcite_equilibrium_mmol_l(forcing.temp_c, self.soil_pco2_atm)?;
+        // Dormant fields (no liquid groundwater) hold no dissolved calcite; the equilibrium fit
+        // only covers liquid water.
+        self.c_eq_mmol_l = if self.class == KarstClass::None {
+            0.0
+        } else {
+            calcite_equilibrium_mmol_l(forcing.temp_c, self.soil_pco2_atm)?
+        };
         let active = self.class != KarstClass::None && self.carbonate_remaining_m > 0.0;
         let dk = if active {
             denudation_m_yr(q, self.c_eq_mmol_l, forcing.f_sat)? * forcing.f_lith

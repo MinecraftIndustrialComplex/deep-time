@@ -6,6 +6,7 @@
 use super::engine::{CoupledEngine, ForkOverrides, MilestoneRecord};
 use super::presets::RunRecipe;
 use super::state::CoupledState;
+use super::strict_json::to_vec_finite;
 use deeptime_format::v3::{ContainerProfile, ContainerStore, FailureBundle};
 use deeptime_model::{
     ContentHash, DeepTimeError, DeepTimeResult, FailureBundleHeader, MetricSample, Observer,
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Current checkpoint envelope version.
-pub const CHECKPOINT_VERSION: u32 = 1;
+pub const CHECKPOINT_VERSION: u32 = 2;
 
 /// Everything needed to resume a run bit-identically.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,14 +65,9 @@ impl RunStore {
     }
 
     pub fn save_checkpoint(&self, env: &CheckpointEnvelope) -> DeepTimeResult<ContentHash> {
-        let bytes = serde_json::to_vec(env)?;
-        // Reject lossy encodings (non-finite floats) before they become a resume point.
-        let back: CheckpointEnvelope = serde_json::from_slice(&bytes)?;
-        if serde_json::to_vec(&back)? != bytes {
-            return Err(DeepTimeError::invalid_config(
-                "checkpoint state is not losslessly representable",
-            ));
-        }
+        // One pass: a non-finite float would encode as `null` and break bit-exact resume, so it
+        // is rejected while encoding, before it can become a resume point.
+        let bytes = to_vec_finite(env, "checkpoint state is not losslessly representable")?;
         self.store.save_checkpoint(env.state.epoch, &bytes)
     }
 

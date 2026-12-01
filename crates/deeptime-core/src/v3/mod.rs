@@ -24,6 +24,7 @@ pub mod presets;
 pub mod scorecard;
 pub mod state;
 pub mod store_io;
+mod strict_json;
 pub mod surface;
 
 pub use deeptime_runtime::{Executor, RayonExecutor, SerialExecutor};

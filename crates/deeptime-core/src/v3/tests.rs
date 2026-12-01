@@ -699,3 +699,156 @@ fn checkpoint_roundtrips_infinite_polar_aridity_losslessly() {
     );
     let _ = eng;
 }
+
+/// Flexure carries the Airy buoyancy relief: no ringing across a sharp continental LAB step at
+/// any resolution, the exact Airy limit for `D = 0`, a flat sphere for uniform relief, and
+/// conserved area-weighted buoyancy.
+#[test]
+fn flexure_carries_airy_relief_without_lab_ringing() {
+    use deeptime_kernel::column::{ColumnModel, ColumnParams, FlexureSolver};
+    use deeptime_kernel::mesh::CubedSphere;
+    use deeptime_model::PlanetSpec;
+    let spec = PlanetSpec::earthlike();
+    let model = ColumnModel::new(
+        ColumnParams::silicate_from_spec(&spec, 288.0).unwrap(),
+        vec![],
+    )
+    .unwrap();
+    let p = model.params().clone();
+    let kv = p.mantle_density_kg_m3 * p.gravity_m_s2;
+    for face_res in [8u32, 16, 32, 64] {
+        let mesh = CubedSphere::new(face_res, spec.radius_m).unwrap();
+        let n = mesh.cell_count();
+        // A sharp hemispheric step: 600 Myr craton (35 km felsic) against 80 Myr ocean floor.
+        let outs: Vec<_> = mesh
+            .pos
+            .iter()
+            .map(|q| {
+                let cont = q[0] > 0.1;
+                model
+                    .evaluate(&ColumnInput {
+                        sediment_thickness_m: if cont { 1_000.0 } else { 300.0 },
+                        felsic_thickness_m: if cont { 35_000.0 } else { 0.0 },
+                        mafic_thickness_m: if cont { 8_000.0 } else { 7_000.0 },
+                        thermal_age_myr: if cont { 600.0 } else { 80.0 },
+                        mantle_delta_t_k: 0.0,
+                        ice_thickness_m: 0.0,
+                        water_depth_m: 0.0,
+                        extension_channels: BTreeMap::new(),
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let d: Vec<f64> = outs.iter().map(|o| o.flexural_rigidity_n_m).collect();
+        let k = vec![kv; n];
+        let airy: Vec<f64> = outs.iter().map(|o| o.airy_elev_m).collect();
+        let zero = vec![0.0; n];
+        let bed = super::geo::flexural_bed(&mesh, &d, &k, &airy, &zero).unwrap();
+        let lo = airy.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = airy.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (bmin, bmax) = bed
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| {
+                (a.min(x), b.max(x))
+            });
+        // The former `T_s - w` with `(D_op + K) w = q` rings along the lithosphere step.
+        let q: Vec<f64> = outs.iter().map(|o| o.load_q_pa).collect();
+        let w = FlexureSolver::new()
+            .solve_deflection_increment(&mesh, &d, &k, &q)
+            .unwrap();
+        let old: Vec<f64> = outs
+            .iter()
+            .zip(&w)
+            .map(|(o, w)| o.solid_thickness_m - w)
+            .collect();
+        let ring = |v: &[f64]| {
+            v.iter()
+                .map(|x| (lo - x).max(x - hi).max(0.0))
+                .fold(0.0, f64::max)
+        };
+        eprintln!(
+            "N={face_res}: airy [{lo:.0}, {hi:.0}] m, flexed [{bmin:.0}, {bmax:.0}] m, former \
+             overshoot {:.0} m",
+            ring(&old)
+        );
+        let relief = hi - lo;
+        assert!(
+            ring(&bed) < 0.05 * relief,
+            "N={face_res}: flexed bed overshoots the Airy range by {} m",
+            ring(&bed)
+        );
+        // Area-weighted buoyancy `sum A K h` is conserved.
+        let buoy =
+            |v: &[f64]| -> f64 { v.iter().zip(&mesh.area_m2).map(|(h, a)| kv * h * a).sum() };
+        let scale: f64 = airy
+            .iter()
+            .zip(&mesh.area_m2)
+            .map(|(h, a)| kv * h.abs() * a)
+            .sum();
+        assert!(
+            (buoy(&bed) - buoy(&airy)).abs() < 1e-8 * scale,
+            "N={face_res}: buoyancy {} vs {}",
+            buoy(&bed),
+            buoy(&airy)
+        );
+        // Exact Airy limit without rigidity, flat for uniform relief, and `h_dyn` is additive.
+        let airy_only = super::geo::flexural_bed(&mesh, &zero, &k, &airy, &zero).unwrap();
+        for (a, b) in airy_only.iter().zip(&airy) {
+            assert!((a - b).abs() <= 1e-6 * (1.0 + b.abs()), "{a} vs {b}");
+        }
+        let flat = super::geo::flexural_bed(&mesh, &d, &k, &vec![-2_500.0; n], &zero).unwrap();
+        assert!(flat.iter().all(|h| (h + 2_500.0).abs() < 1e-3), "{flat:?}");
+        let lifted = super::geo::flexural_bed(&mesh, &d, &k, &airy, &vec![100.0; n]).unwrap();
+        for (l, b) in lifted.iter().zip(&bed) {
+            assert!((l - b - 100.0).abs() < 1e-6);
+        }
+    }
+}
+
+/// The single-pass checkpoint encoder rejects any raw non-finite `f64` / `f32` (which JSON
+/// would write as a lossy `null`) without publishing, while lossless string-encoded
+/// infinities (`aridity = +inf`) round-trip.
+#[test]
+fn checkpoint_rejects_raw_non_finite_floats_and_keeps_encoded_infinities() {
+    let (_dir, store) = fresh_store("ckpt-nonfinite");
+    let _eng = CoupledEngine::new(
+        recipe(PresetKind::Earthlike, 11, 5.0, 1),
+        SerialExecutor,
+        Arc::new(NoopObserver),
+        Some(store.clone()),
+    )
+    .unwrap();
+    let base = store.load_checkpoint(0).unwrap();
+    for (k, poison) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+        .into_iter()
+        .enumerate()
+    {
+        let mut env = base.clone();
+        env.state.surface.bed_m[3] = poison;
+        env.state.epoch = 10 + k as u64;
+        let err = store.save_checkpoint(&env).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidConfig, "{err}");
+        assert!(
+            err.to_string().contains("losslessly representable"),
+            "{err}"
+        );
+        assert!(store.checkpoint_hash(env.state.epoch).is_err());
+    }
+    let mut env = base.clone();
+    env.state.surface.interior[0].mantle_temp_k = f32::NAN;
+    env.state.epoch = 20;
+    assert_eq!(
+        store.save_checkpoint(&env).unwrap_err().code,
+        ErrorCode::InvalidConfig
+    );
+    let mut env = base.clone();
+    env.state.climate.aridity[0] = f64::INFINITY;
+    env.state.epoch = 21;
+    store.save_checkpoint(&env).unwrap();
+    let back = store.load_checkpoint(21).unwrap();
+    assert!(back.state.climate.aridity[0].is_infinite() && back.state.climate.aridity[0] > 0.0);
+    assert_eq!(
+        serde_json::to_vec(&back.state).unwrap(),
+        serde_json::to_vec(&env.state).unwrap()
+    );
+}

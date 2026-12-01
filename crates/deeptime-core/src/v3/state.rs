@@ -173,6 +173,9 @@ pub struct TectonicCarried {
     pub slab: SlabState,
     pub v: Vec<f64>,
     pub eps_ii_s: Vec<f64>,
+    /// Plastic (frictional slip) part of the strain rate of the last solve (s^-1); the damage
+    /// law's slip rate.
+    pub plastic_strain_rate_s: Vec<f64>,
     pub div_v_s: Vec<f64>,
     pub compressive_stress_n_m: Vec<f64>,
     pub intact_yield_n_m: Vec<f64>,
@@ -313,7 +316,8 @@ pub struct CarbonCarried {
     pub zonal_equilibrated: bool,
     /// Weathering law with the kinetic constant calibrated at epoch 0.
     pub law: WeatheringLaw,
-    /// Epoch-0 ridge and arc activity used to scale degassing.
+    /// Reference seafloor spreading rate (m^2/s) and epoch-0 arc activity used to scale
+    /// degassing.
     pub reference_ridge_m2_s: f64,
     pub reference_arc_m3_s: f64,
     /// Share of the reference degassing carried by ridges (the rest by arcs), fixed at

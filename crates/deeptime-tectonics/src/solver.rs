@@ -109,8 +109,20 @@ pub fn damage_step(
     let heal = (-dt_s / params.heal_time_s).exp();
     for c in 0..n {
         let slip = eps_ii_s[c] * mesh.cell_spacing_m(c) * dt_s;
-        let d = (damage[c] + slip / params.critical_slip_m) * heal;
-        if !(d.is_finite() && d >= 0.0) {
+        if !(0.0..=1.0).contains(&damage[c]) {
+            return Err(DeepTimeError::numerical_divergence(
+                "tectonics.damage",
+                0,
+                format!("damage at cell {c} is {} outside [0, 1]", damage[c]),
+            ));
+        }
+        // Damage is the weakened fraction of the band: each critical slip `D_c` destroys the
+        // same fraction of the remaining intact strength, so `D` saturates smoothly at 1 and a
+        // band that stops slipping heals over `heal_time_s`. (Linear accumulation without
+        // saturation reached `D` of order 1e3 at plate speeds, which never heals and leaves the
+        // whole lid permanently weak.)
+        let d = (1.0 - (1.0 - damage[c]) * (-slip / params.critical_slip_m).exp()) * heal;
+        if !(d.is_finite() && (0.0..=1.0).contains(&d)) {
             return Err(DeepTimeError::numerical_divergence(
                 "tectonics.damage",
                 0,

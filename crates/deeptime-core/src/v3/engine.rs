@@ -14,7 +14,7 @@ use super::features::{
 };
 use super::geo::{
     carrier_stage, column_stage, extension_values, init_carriers, init_mantle, init_tectonics,
-    mantle_stage, tectonics_stage,
+    initial_crust, mantle_stage, tectonics_stage,
 };
 use super::presets::{RunRecipe, YEAR_S};
 use super::state::{CoupledState, RockBudget, SurfaceCarried};
@@ -771,9 +771,10 @@ fn init_state<E: Executor>(
     let n = ctx.n();
     let body0 = &ctx.bodies[0];
     let ext = extension_values(ctx)?;
-    let (carriers, structure) = init_carriers(ctx)?;
     let t0 = ctx.params.climate.initial_surface_temp_k;
     let mantle = init_mantle(ctx, t0, body0, &ext)?;
+    let crust = initial_crust(ctx, &mantle.shell.delta_t_k)?;
+    let (carriers, structure) = init_carriers(ctx, &crust.columns)?;
     let (outs, bed, interior) = column_stage(
         ctx,
         &carriers,
@@ -812,6 +813,9 @@ fn init_state<E: Executor>(
         &mantle.shell,
         surface.sea_level_m,
         &surface.airy_m,
+        crust.inherited_damage,
+        exec,
+        cancel,
     )?;
     let mut st = CoupledState {
         epoch: 0,
@@ -907,6 +911,7 @@ fn deep_time_epoch<E: Executor>(
         &delivery,
         epoch,
         t1,
+        exec,
         cancel,
         log,
     )?;

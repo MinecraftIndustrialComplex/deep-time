@@ -250,6 +250,10 @@ pub struct CarbonConfig {
     pub zonal_bands: usize,
     /// Present-day reference degassing calibrated to balance weathering at epoch 0 (mol/yr).
     pub reference_degassing_mol_yr: f64,
+    /// Seafloor spreading rate at which ridge degassing equals its share of the reference, as
+    /// the fraction of the planet surface created per Myr (present Earth: about 3.4 km^2/yr of
+    /// new ocean floor over 5.1e8 km^2, 0.0067 per Myr).
+    pub reference_spreading_per_myr: f64,
     pub ridge_fraction: f64,
     /// CO2 released per cubic metre of erupted flood basalt (mol/m^3).
     pub lip_co2_mol_m3: f64,
@@ -395,6 +399,11 @@ impl CoupledParams {
             if c.zonal_bands < 4 || !(0.0..=1.0).contains(&c.ridge_fraction) {
                 return Err(DeepTimeError::invalid_config(
                     "carbon config needs >= 4 zonal bands and ridge_fraction in [0, 1]",
+                ));
+            }
+            if !(c.reference_spreading_per_myr.is_finite() && c.reference_spreading_per_myr > 0.0) {
+                return Err(DeepTimeError::invalid_config(
+                    "carbon config needs a finite positive reference_spreading_per_myr",
                 ));
             }
         }
@@ -857,6 +866,7 @@ fn carbon_earth() -> CarbonConfig {
         step: CarbonStepConfig::default(),
         zonal_bands: 24,
         reference_degassing_mol_yr: 6.65e12,
+        reference_spreading_per_myr: 0.0067,
         ridge_fraction: 0.8,
         lip_co2_mol_m3: 330.0,
         cation_mol_m3: 2_700.0,
