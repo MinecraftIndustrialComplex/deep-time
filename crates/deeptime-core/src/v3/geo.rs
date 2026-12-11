@@ -13,7 +13,7 @@ use deeptime_model::{
     PlanetBodyParams, SimEra, StableId, StrataStack, StrataUnit,
 };
 use deeptime_physics::mantle::ThermalForcing;
-use deeptime_physics::mantle::{MYR_S, MantleShell, PlumePopulation, PlumeStep, ShellForcing};
+use deeptime_physics::mantle::{MYR_S, MantleShell, PlumeStep, ShellForcing};
 use deeptime_physics::structure::Detachment;
 use deeptime_physics::structure::{
     CrustColumn, CrustLayer, DatedEvent, FaultEvent, FaultKind, FoldEvent, MantleTectonite,
@@ -210,7 +210,7 @@ const RIDGE_WEAKNESS_AGE_FRACTION: f64 = 0.1;
 /// Continent-score scale (standard deviations) of the inherited weakness of rifted margins.
 const MARGIN_WEAKNESS_SIGMA: f64 = 0.2;
 /// Amplitude of the multi-scale noise added to the cratonic lobes of the continent score.
-const CONTINENT_NOISE: f64 = 0.45;
+const CONTINENT_NOISE: f64 = 0.52;
 /// Domain-warp amplitude of the continent score (unit-sphere displacement, about 15 degrees).
 const CONTINENT_WARP: f64 = 0.25;
 /// Relative relief of crustal thickness on a one-plate (stagnant or ice) world.
@@ -307,17 +307,46 @@ pub fn initial_crust(
         HarmonicField::new(seed, "core.v3.crust.warp_y", 2..=6, 1, 1.0)?,
         HarmonicField::new(seed, "core.v3.crust.warp_z", 2..=6, 1, 1.0)?,
     ];
-    let noise = HarmonicField::new(seed, "core.v3.crust.coast", 2..=12, 3, 1.0)?;
+    let noise = HarmonicField::new(seed, "core.v3.crust.coast", 2..=14, 3, 1.0)?;
     let blocks = HarmonicField::new(seed, "core.v3.crust.blocks", 4..=12, 2, 0.5)?;
     let lobe_angle = cap_angle(f / caps as f64);
-    let mut lobes = Vec::new();
+    let mut lobes: Vec<([f64; 3], [f64; 3], f64, f64)> = Vec::new();
     for k in 0..caps {
-        let centre = keyed_unit(seed, "core.v3.continents", k)?;
+        // Pick each craton centre by best-of-24 farthest-point sampling on the sphere so
+        // continents distribute across both hemispheres instead of clumping into 1-2 blobs.
+        let mut centre = keyed_unit(seed, "core.v3.continents", k * 32)?;
+        if !lobes.is_empty() {
+            let mut best_min_ang = -1.0_f64;
+            for cand_idx in 0..24u64 {
+                let cand = keyed_unit(seed, "core.v3.continents", k * 32 + cand_idx)?;
+                let min_ang = lobes
+                    .iter()
+                    .map(|(c, ..)| dot3(cand, *c).clamp(-1.0, 1.0).acos())
+                    .fold(f64::INFINITY, f64::min);
+                if min_ang > best_min_ang {
+                    best_min_ang = min_ang;
+                    centre = cand;
+                }
+            }
+        }
         let along = keyed_unit(seed, "core.v3.continents.axis", k)?;
         let t = unit(cross3(centre, along))?;
         let rng = Philox4x64::new(seed, "core.v3.continents.shape", k, 0);
-        let size = 1.0 + 0.2 * rng.standard_normal(0).tanh();
-        let aspect = 1.0 + 0.6 * rng.f64(1);
+        // Varied craton hierarchy (large continents, medium continents, and smaller microcontinents)
+        // normalized around the cap radius.
+        let hierarchy = if caps >= 5 {
+            match k % 5 {
+                0 => 1.25,
+                1 => 1.12,
+                2 => 0.96,
+                3 => 0.85,
+                _ => 0.68,
+            }
+        } else {
+            1.0
+        };
+        let size = hierarchy * (1.0 + 0.18 * rng.standard_normal(0).tanh());
+        let aspect = 1.0 + 0.65 * rng.f64(1);
         lobes.push((centre, t, lobe_angle * size * aspect.sqrt(), aspect));
     }
     let warped = |q: [f64; 3]| -> DeepTimeResult<[f64; 3]> {
@@ -1152,11 +1181,16 @@ pub fn init_mantle(
         ctx.params.seed(),
         rms_anomaly_k,
     )?;
+    let plumes = ctx.plume_engine.initial_population(
+        &ctx.mesh,
+        diag.q_cmb_w.max(0.0),
+        &shell.delta_t_k,
+    )?;
     Ok(MantleCarried {
         thermal,
         diag,
         shell,
-        plumes: PlumePopulation::default(),
+        plumes,
     })
 }
 
@@ -1619,19 +1653,38 @@ pub fn carrier_stage(
         .map(|c| mesh.tangent_to_3d(c, [tect.v[2 * c], tect.v[2 * c + 1]]))
         .collect();
     let rock_before = carriers.rock_volume();
-    advect_carriers_and_anchored(
-        carriers,
-        anchored,
-        mesh.radius_m(),
-        dt,
-        t1,
-        &BTreeSet::new(),
-        |p| {
-            let c = mesh.locate(p)? as usize;
-            Ok(cross3(p, v3[c]))
-        },
-    )
-    .map_err(|e| e.with_context("carriers.advect", epoch))?;
+    let max_speed = (0..n)
+        .map(|c| tect.v[2 * c].hypot(tect.v[2 * c + 1]))
+        .fold(0.0, f64::max);
+    let min_h = (0..n)
+        .map(|c| mesh.cell_spacing_m(c))
+        .fold(f64::INFINITY, f64::min)
+        .max(1.0);
+    // Sub-step carrier advection to CFL <= 0.45 so moving plates track curved trajectories cleanly
+    // instead of leaping multiple cells diagonally across margins in a single step.
+    let advect_steps = ((max_speed * dt / (0.45 * min_h)).ceil() as usize).clamp(1, 6);
+    let sub_dt = dt / advect_steps as f64;
+    let t0 = t1 - dt;
+    for step_idx in 1..=advect_steps {
+        let t_sub = if step_idx == advect_steps {
+            t1
+        } else {
+            t0 + sub_dt * step_idx as f64
+        };
+        advect_carriers_and_anchored(
+            carriers,
+            anchored,
+            mesh.radius_m(),
+            sub_dt,
+            t_sub,
+            &BTreeSet::new(),
+            |p| {
+                let c = mesh.locate(p)? as usize;
+                Ok(cross3(p, v3[c]))
+            },
+        )
+        .map_err(|e| e.with_context("carriers.advect", epoch))?;
+    }
     for a in age_column_mut(carriers)?.iter_mut() {
         *a += dt;
     }
@@ -1651,11 +1704,14 @@ pub fn carrier_stage(
         }
     };
     let felsic_of = |i: usize| carriers.vol_felsic_m3[i] / carriers.area_m2[i];
-    // Survivor: most felsic, then youngest, then smallest id.
+    let mafic_of = |i: usize| carriers.vol_mafic_m3[i] / carriers.area_m2[i];
+    // Survivor: most felsic, then thickest mafic edifice (preserving oceanic volcanic islands and
+    // island arcs over normal 7 km seafloor), then youngest, then smallest id.
     let survivor_of = |members: &[usize]| -> Option<usize> {
         members.iter().copied().max_by(|&a, &b| {
             felsic_of(a)
                 .total_cmp(&felsic_of(b))
+                .then(mafic_of(a).total_cmp(&mafic_of(b)))
                 .then(ages[b].total_cmp(&ages[a]))
                 .then(carriers.stable_id[b].cmp(&carriers.stable_id[a]))
         })
@@ -1686,9 +1742,6 @@ pub fn carrier_stage(
         let (cont, ocean) = cont_neighbours(in_cell, c);
         cont >= CONTINENTAL_STRETCH_MIN_NEIGHBOURS && cont > ocean
     };
-    let max_speed = (0..n)
-        .map(|c| tect.v[2 * c].hypot(tect.v[2 * c + 1]))
-        .fold(0.0, f64::max);
     let reach = max_speed * dt / mesh.radius_m();
     let mut snapped = vec![false; n];
     for c in 0..n {
@@ -1730,10 +1783,10 @@ pub fn carrier_stage(
     }
 
     // Continental overflow. Two continental carriers in one cell away from a convergent
-    // boundary are one plate sampled twice: the spare one moves into the nearest stencil cell
-    // that holds no continental carrier (overriding its ocean floor) instead of stacking, so
-    // continents keep their area as they move. At a shortening convergent boundary (collision
-    // orogen or trench) the continents stack and thicken instead.
+    // boundary are one plate sampled twice: shift the spare carrier along the shortest stencil
+    // path (up to 6 rings) to an empty cell or a non-continental margin cell instead of stacking,
+    // so translating continents preserve their area and thickness. At a shortening convergent
+    // boundary (collision orogen or trench) the continents stack and thicken into mountain belts.
     let shortening_boundary = |c: usize| {
         tect.div_v_s[c] < 0.0
             && matches!(
@@ -1755,21 +1808,69 @@ pub fn carrier_stage(
             .collect();
         spares.sort_by_key(|&i| carriers.stable_id[i]);
         for i in spares {
-            let mut best: Option<(f64, u32)> = None;
-            for &s in &mesh.stencil_of(c)[1..] {
-                if in_cell[s as usize].iter().any(|&j| felsic_of(j) >= thr) {
-                    continue;
+            // Bounded BFS for nearest cell without a continental carrier (preferring empty gaps
+            // at the same ring depth so interior gaps fill before pushing out margins).
+            let mut parent = BTreeMap::from([(c, c)]);
+            let mut level = vec![c];
+            let mut target: Option<usize> = None;
+            for _depth in 0..6 {
+                let mut next = BTreeSet::new();
+                let mut best_empty: Option<(f64, usize)> = None;
+                let mut best_ocean: Option<(f64, usize)> = None;
+                for &k in &level {
+                    for &s in &mesh.stencil_of(k)[1..] {
+                        let s = s as usize;
+                        if parent.contains_key(&s) {
+                            continue;
+                        }
+                        let has_cont = in_cell[s].iter().any(|&j| felsic_of(j) >= thr);
+                        if !has_cont {
+                            parent.insert(s, k);
+                            let d = 1.0 - dot3(carriers.pos_unit[i], mesh.pos[s]);
+                            if in_cell[s].is_empty() {
+                                if best_empty.is_none_or(|(bd, bs)| d < bd || (d == bd && s < bs)) {
+                                    best_empty = Some((d, s));
+                                }
+                            } else if best_ocean.is_none_or(|(bd, bs)| d < bd || (d == bd && s < bs)) {
+                                best_ocean = Some((d, s));
+                            }
+                        } else if !shortening_boundary(s) {
+                            parent.insert(s, k);
+                            next.insert(s);
+                        }
+                    }
                 }
-                let d = 1.0 - dot3(carriers.pos_unit[i], mesh.pos[s as usize]);
-                if best.is_none_or(|(bd, bs)| d < bd || (d == bd && s < bs)) {
-                    best = Some((d, s));
+                if let Some((_, t)) = best_empty.or(best_ocean) {
+                    target = Some(t);
+                    break;
                 }
+                if next.is_empty() {
+                    break;
+                }
+                level = next.into_iter().collect();
             }
-            if let Some((_, s)) = best {
-                let s = s as usize;
-                in_cell[c].retain(|&j| j != i);
-                in_cell[s].push(i);
-                snapped[s] = true;
+            if let Some(mut dst) = target {
+                // Reconstruct path c = p[0] -> p[1] -> ... -> p[L] = dst and shift outward.
+                let mut path = vec![dst];
+                while dst != c {
+                    dst = parent[&dst];
+                    path.push(dst);
+                }
+                path.reverse();
+                for w in path.windows(2).rev() {
+                    let (from, to) = (w[0], w[1]);
+                    let moved = if from == c {
+                        i
+                    } else {
+                        match survivor_of(&in_cell[from]) {
+                            Some(m) if felsic_of(m) >= thr => m,
+                            _ => break,
+                        }
+                    };
+                    in_cell[from].retain(|&j| j != moved);
+                    in_cell[to].push(moved);
+                    snapped[to] = true;
+                }
             }
         }
     }
@@ -1918,10 +2019,12 @@ pub fn carrier_stage(
             let o_felsic = carriers.vol_felsic_m3[o] / carriers.area_m2[o];
             let o_vol =
                 carriers.vol_sed_m3[o] + carriers.vol_felsic_m3[o] + carriers.vol_mafic_m3[o];
-            if convergent && o_felsic < thr {
-                // An oceanic plate subducting under a continent leaves the offscraped share of
-                // its trench sediment on the overriding margin as an accretionary wedge.
-                let wedge = if felsic_of(survivor) >= thr {
+            if o_felsic < thr {
+                // Dense oceanic lithosphere overridden by a continent (or a duplicate oceanic
+                // carrier coinciding in the same cell) returns to the mantle budget rather than
+                // stacking 7 km basalt slabs onto continental crust. At convergent continental
+                // margins, offscrape the accretionary sediment wedge onto the overriding plate.
+                let wedge = if convergent && felsic_of(survivor) >= thr {
                     (1.0 - ctx.params.trench.accretionary_subduction_fraction)
                         * carriers.vol_sed_m3[o]
                 } else {
@@ -2112,16 +2215,25 @@ pub fn carrier_stage(
     );
     out.columns = cols;
 
-    // Arc magmatism from the trench ledger: added as felsic crust along the arc line.
+    // Arc magmatism from the trench ledger: concentrated quadratically along the volcanic arc
+    // front so oceanic trenches build emergent volcanic island arcs (55% differentiated felsic
+    // arc crust + 45% mafic root) and continental margins grow focused Andean cordilleras.
     let arc_m3 = tect.last_arc_m3_s * dt;
-    let line_sum: f64 = tect.arc_volcanic_line.iter().sum();
+    let line_sum: f64 = tect.arc_volcanic_line.iter().map(|&v| v * v).sum();
     let mut arc_added = 0.0;
     if arc_m3 > 0.0 && line_sum > 0.0 {
         for c in 0..n {
-            let w = tect.arc_volcanic_line[c] / line_sum;
+            let v = tect.arc_volcanic_line[c];
+            let w = (v * v) / line_sum;
             if w > 0.0 {
-                out.vol_felsic_m3[c] += arc_m3 * w;
-                arc_added += arc_m3 * w;
+                let add = arc_m3 * w;
+                if is_cont(&out, c) {
+                    out.vol_felsic_m3[c] += add;
+                } else {
+                    out.vol_felsic_m3[c] += 0.55 * add;
+                    out.vol_mafic_m3[c] += 0.45 * add;
+                }
+                arc_added += add;
             }
         }
     }
@@ -2379,12 +2491,30 @@ fn lower_crustal_flow(
     };
     let continental = |out: &CarrierStore, c: usize| out.vol_felsic_m3[c] / out.area_m2[c] >= thr;
     // Edge diffusivities (one per ordered pair c < j) at the start of the step.
+    // Thickened continental crust spreads within the continent and, when over-thickened along
+    // a margin (`H > 1.35 * H_0`), relaxes laterally onto adjacent shallow shelf cells so
+    // collisional orogens relax into realistic plateaus + coastal plains instead of trapping
+    // entire continents at 45 km thickness.
     let edge_kappa = |out: &CarrierStore, c: usize, j: usize| -> f64 {
-        if !(continental(out, c) && continental(out, j)) {
+        let cc = continental(out, c);
+        let cj = continental(out, j);
+        if !cc && !cj {
             return 0.0;
         }
-        let ch = 0.5 * ((thickness(out, c) - h0).max(0.0) + (thickness(out, j) - h0).max(0.0));
-        k0 * ch * ch * ch
+        let tc = thickness(out, c);
+        let tj = thickness(out, j);
+        if cc && cj {
+            let ch = 0.5 * ((tc - h0).max(0.0) + (tj - h0).max(0.0));
+            k0 * ch * ch * ch
+        } else {
+            let thick = if cc { tc } else { tj };
+            let excess = (thick - 1.35 * h0).max(0.0);
+            if excess <= 0.0 {
+                0.0
+            } else {
+                0.25 * k0 * excess * excess * excess
+            }
+        }
     };
     let mut k_max: f64 = 0.0;
     for c in 0..n {

@@ -76,18 +76,21 @@ pub struct PlumeParams {
 impl PlumeParams {
     pub fn earth_like() -> Self {
         Self {
-            cmb_heat_fraction: 0.3,
-            mean_plume_heat_w: 0.3e12,
-            lifetime_s: [60.0 * MYR_S, 180.0 * MYR_S],
+            // Sleep (1990) and Courtillot et al. (2003): Earth sustains ~15-35 active mantle
+            // plumes carrying ~40-45% of CMB heat flux, with deep-mantle lifetimes of 120-240 Myr
+            // and Hawaiian-scale tail fluxes up to ~4 m^3/s extrusive lava.
+            cmb_heat_fraction: 0.45,
+            mean_plume_heat_w: 0.16e12,
+            lifetime_s: [120.0 * MYR_S, 240.0 * MYR_S],
             excess_temperature_k: [150.0, 300.0],
             head_radius_m: [500.0e3, 1_000.0e3],
             ascent_time_s: [20.0 * MYR_S, 40.0 * MYR_S],
             lip_volume_m3: [2.0e14, 3.0e15],
             burst_duration_s: [MYR_S, 5.0 * MYR_S],
-            tail_volume_flux_m3_s: [0.3, 3.0],
+            tail_volume_flux_m3_s: [0.5, 4.0],
             drift_speed_m_s: [0.0, 1.0e-2 / 3.155_76e7],
             hot_anomaly_scale_k: 100.0,
-            tail_swell_fraction: 0.4,
+            tail_swell_fraction: 0.45,
         }
     }
 
@@ -250,6 +253,132 @@ impl PlumeEngine {
 
     pub fn params(&self) -> &PlumeParams {
         &self.params
+    }
+
+    /// Seeds the equilibrium steady-state plume population at epoch 0 from the CMB heat flow
+    /// `q_cmb_w` and thermal anomaly field `cmb_anomaly_k`.
+    ///
+    /// A mature planet already hosts active hotspot tails and rising heads at `t = 0`, rather than
+    /// starting empty and waiting 20-40 Myr for the first plume to ascend. Ages are distributed
+    /// across `[0, lifetime_s)` with keyed deterministic draws so the steady-state mix of
+    /// ascending heads, bursts, and active tails is immediately present.
+    pub fn initial_population(
+        &self,
+        mesh: &CubedSphere,
+        q_cmb_w: f64,
+        cmb_anomaly_k: &[f64],
+    ) -> DeepTimeResult<PlumePopulation> {
+        let n = mesh.cell_count();
+        if cmb_anomaly_k.len() != n || self.cell_keys.len() != n {
+            return Err(DeepTimeError::invalid_config(format!(
+                "initial plume population: cmb_anomaly_k has {} values, engine {} keys, mesh {n} cells",
+                cmb_anomaly_k.len(),
+                self.cell_keys.len()
+            )));
+        }
+        if !(q_cmb_w.is_finite() && q_cmb_w >= 0.0) {
+            return Err(DeepTimeError::invalid_config(
+                "initial plume population needs finite q_cmb_w >= 0",
+            ));
+        }
+        let p = &self.params;
+        let n_target = p.cmb_heat_fraction * q_cmb_w / p.mean_plume_heat_w;
+        if !(n_target.is_finite() && n_target > 0.0) {
+            return Ok(PlumePopulation::default());
+        }
+        let a_max = cmb_anomaly_k
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &a| m.max(a));
+        let weights: Vec<f64> = cmb_anomaly_k
+            .iter()
+            .zip(&mesh.area_m2)
+            .map(|(&a, &area)| area * ((a - a_max) / p.hot_anomaly_scale_k).exp())
+            .collect();
+        let norm: f64 = weights.iter().sum();
+        if !(norm.is_finite() && norm > 0.0) {
+            return Ok(PlumePopulation::default());
+        }
+        let target_count = (n_target.round() as usize).min(n);
+        // Keyed weighted sampling without replacement (Efraimidis-Spirakis priority keys) so
+        // plumes are distributed across hot CMB upwellings deterministically at any resolution.
+        let mut ranked: Vec<(f64, usize)> = (0..n)
+            .filter_map(|c| {
+                let w = weights[c] / norm;
+                if w <= 0.0 {
+                    return None;
+                }
+                let rng = Philox4x64::new(
+                    self.world_seed,
+                    "mantle.plume.init",
+                    self.cell_keys[c],
+                    0,
+                );
+                let u = rng.f64(DRAW_HAZARD).clamp(1e-15, 1.0 - 1e-15);
+                let key = -u.ln() / w;
+                Some((key, c))
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let mut pop = PlumePopulation::default();
+        // Enforce a gentle angular spacing (~12 deg) between initial plumes so multiple tails do
+        // not stack on the exact same cell at t = 0.
+        let min_cos = (12.0_f64.to_radians()).cos();
+        for &(_, c) in &ranked {
+            if pop.plumes.len() >= target_count {
+                break;
+            }
+            if pop
+                .plumes
+                .iter()
+                .any(|existing| dot3(existing.pos_unit, mesh.pos[c]) > min_cos)
+            {
+                continue;
+            }
+            let rng = Philox4x64::new(self.world_seed, "mantle.plume.init", self.cell_keys[c], 1);
+            let ang = mesh.cell_spacing_m(c) / mesh.radius_m();
+            let jitter = add3(
+                scale3(mesh.east[c], (rng.f64(DRAW_JITTER_X) - 0.5) * ang),
+                scale3(mesh.north[c], (rng.f64(DRAW_JITTER_Y) - 0.5) * ang),
+            );
+            let pos_unit = try_normalize3(add3(mesh.pos[c], jitter)).unwrap_or(mesh.pos[c]);
+            let axis = try_normalize3([
+                rng.standard_normal(DRAW_AXIS_X),
+                rng.standard_normal(DRAW_AXIS_Y),
+                rng.standard_normal(DRAW_AXIS_Z),
+            ])
+            .unwrap_or([0.0, 1.0, 0.0]);
+            let lifetime_s = lerp(p.lifetime_s, rng.f64(DRAW_LIFETIME));
+            let ascent_time_s = lerp(p.ascent_time_s, rng.f64(DRAW_ASCENT));
+            let burst_duration_s = lerp(p.burst_duration_s, rng.f64(DRAW_BURST));
+            // Sample an existing age across [0.05, 0.85] of lifetime so most initial plumes are
+            // mature active hotspot tails while some are still ascending.
+            let age_frac = 0.05 + 0.80 * rng.f64(DRAW_BIRTH_OFFSET);
+            let age_s = age_frac * lifetime_s;
+            let lip_erupted = age_s >= ascent_time_s;
+            let plume = MantlePlume {
+                id: StableId::derive_u64("mantle.plume.init", self.world_seed, 0, self.cell_keys[c]),
+                pos_unit,
+                birth_time_s: -age_s,
+                lifetime_s,
+                ascent_time_s,
+                head_radius_m: lerp(p.head_radius_m, rng.f64(DRAW_HEAD_RADIUS)),
+                delta_t_plume_k: lerp(p.excess_temperature_k, rng.f64(DRAW_EXCESS_T)),
+                lip_volume_m3: lerp(p.lip_volume_m3, rng.f64(DRAW_LIP_VOLUME)),
+                burst_duration_s,
+                tail_volume_flux_m3_s: lerp(p.tail_volume_flux_m3_s, rng.f64(DRAW_TAIL_FLUX)),
+                drift_axis: axis,
+                drift_rate_rad_s: lerp(p.drift_speed_m_s, rng.f64(DRAW_DRIFT_SPEED))
+                    / mesh.radius_m(),
+                lip_erupted,
+            };
+            pop.total_born += 1;
+            if lip_erupted {
+                pop.total_lips += 1;
+            }
+            pop.plumes.push(plume);
+        }
+        Ok(pop)
     }
 
     /// Advances the population over `[t_start, t_start + dt]`: drift, LIP arrivals, deaths, then

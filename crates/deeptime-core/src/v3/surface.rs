@@ -43,7 +43,8 @@ use std::collections::BTreeMap;
 // Material-frame bookkeeping.
 // ---------------------------------------------------------------------------------------------
 
-/// Adds a deposited unit to carrier `i`: volume, strata unit, and a structural deposition record.
+/// Adds a deposited sedimentary unit to carrier `i`: volume, strata unit, and a structural
+/// deposition record.
 #[allow(clippy::too_many_arguments)]
 pub fn deposit_unit(
     ctx: &EngineContext,
@@ -56,6 +57,40 @@ pub fn deposit_unit(
     epoch: u64,
     tag: u8,
 ) -> DeepTimeResult<StableId> {
+    deposit_typed_unit(ctx, carriers, structure, i, material, thickness_m, t_s, epoch, tag, false)
+}
+
+/// Adds an emplaced mafic volcanic/intrusive unit (flood basalt, hotspot shield, seamount) to
+/// carrier `i`: books volume into `vol_mafic_m3` rather than `vol_sed_m3`, plus strata and
+/// structural deposition records.
+#[allow(clippy::too_many_arguments)]
+pub fn deposit_mafic_unit(
+    ctx: &EngineContext,
+    carriers: &mut CarrierStore,
+    structure: &mut BTreeMap<StableId, CarrierStructure>,
+    i: usize,
+    material: MaterialId,
+    thickness_m: f64,
+    t_s: f64,
+    epoch: u64,
+    tag: u8,
+) -> DeepTimeResult<StableId> {
+    deposit_typed_unit(ctx, carriers, structure, i, material, thickness_m, t_s, epoch, tag, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deposit_typed_unit(
+    ctx: &EngineContext,
+    carriers: &mut CarrierStore,
+    structure: &mut BTreeMap<StableId, CarrierStructure>,
+    i: usize,
+    material: MaterialId,
+    thickness_m: f64,
+    t_s: f64,
+    epoch: u64,
+    tag: u8,
+    mafic: bool,
+) -> DeepTimeResult<StableId> {
     if !(thickness_m.is_finite() && thickness_m > 0.0) {
         return Err(DeepTimeError::numerical_divergence(
             "carriers.deposit",
@@ -64,7 +99,11 @@ pub fn deposit_unit(
         ));
     }
     let a = carriers.area_m2[i];
-    carriers.vol_sed_m3[i] += thickness_m * a;
+    if mafic {
+        carriers.vol_mafic_m3[i] += thickness_m * a;
+    } else {
+        carriers.vol_sed_m3[i] += thickness_m * a;
+    }
     let cid = carriers.stable_id[i];
     let mut key = cid.0.to_le_bytes().to_vec();
     key.push(tag);
@@ -782,8 +821,10 @@ pub const CRATON_EROSION_M_YR: f64 = 1.0e-4;
 /// rises steeply with mean relief).
 pub const EROSION_RELIEF_SCALE_M: f64 = 1_500.0;
 
-/// Land-area-weighted denudation rate of each equal-area zonal band (m/yr), from the current
-/// land elevation. Mountain building raises the supply limit of silicate weathering.
+/// Land-area-weighted denudation rate of each equal-area zonal band (m/yr), from local
+/// topographic relief and supply-limited elevation (West et al. 2005; Montgomery & Brandon 2002).
+/// Ice-covered land (`ice_m > 10 m`) is shielded from open-air silicate weathering, providing the
+/// physical Walker-Kasting-Hays negative feedback that prevents runaway snowball collapse.
 fn band_erosion(ctx: &EngineContext, st: &CoupledState, bands: usize) -> Vec<f64> {
     let mut num = vec![0.0; bands];
     let mut den = vec![0.0; bands];
@@ -791,8 +832,24 @@ fn band_erosion(ctx: &EngineContext, st: &CoupledState, bands: usize) -> Vec<f64
     for (c, p) in ctx.mesh.pos.iter().enumerate() {
         let k = (((p[1] + 1.0) / dx) as usize).min(bands - 1);
         let w = st.climate.land_frac[c] * ctx.mesh.area_m2[c];
-        let h = st.surface.elevation_m[c].max(0.0) / EROSION_RELIEF_SCALE_M;
-        num[k] += w * CRATON_EROSION_M_YR * (1.0 + h * h);
+        if w <= 0.0 {
+            continue;
+        }
+        // Ice sheets shield bedrock from chemical weathering.
+        let ice_shield = 1.0 - (st.surface.ice_m[c] / 100.0).clamp(0.0, 0.95);
+        let z = st.surface.elevation_m[c].max(0.0);
+        let relief = ctx
+            .mesh
+            .stencil_of(c)[1..]
+            .iter()
+            .map(|&j| (st.surface.elevation_m[j as usize] - z).abs())
+            .fold(0.0_f64, f64::max);
+        let r_norm = relief / EROSION_RELIEF_SCALE_M;
+        let h_norm = z / EROSION_RELIEF_SCALE_M;
+        // Supply-limited kinetic + relief boost: steep active mountain belts boost weathering
+        // ~4-6x while elevated flat cratons saturate cleanly instead of diverging quadratically.
+        let boost = 1.0 + 3.0 * (r_norm / (1.0 + 0.5 * r_norm)) + 1.2 * (h_norm / (1.0 + 0.5 * h_norm));
+        num[k] += w * CRATON_EROSION_M_YR * boost * ice_shield;
         den[k] += w;
     }
     num.iter()

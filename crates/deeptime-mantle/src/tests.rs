@@ -583,3 +583,33 @@ fn plume_step_rejects_bad_inputs() {
     bad.lifetime_s = [MYR_S, 2.0 * MYR_S];
     assert!(PlumeEngine::new(&mesh, 1, bad).is_err());
 }
+
+#[test]
+fn initial_plume_population_seeds_equilibrium_tails_at_epoch_zero() {
+    let mesh = CubedSphere::new(16, 6.371e6).unwrap();
+    let engine = PlumeEngine::new(&mesh, 42, PlumeParams::earth_like()).unwrap();
+    let anomaly: Vec<f64> = mesh
+        .pos
+        .iter()
+        .map(|p| 150.0 * p[0] + 80.0 * p[2])
+        .collect();
+    let a = engine.initial_population(&mesh, 5.4e12, &anomaly).unwrap();
+    let b = engine.initial_population(&mesh, 5.4e12, &anomaly).unwrap();
+    assert_eq!(a, b);
+    assert!(
+        a.plumes.len() >= 10,
+        "expected steady-state plume population, got {}",
+        a.plumes.len()
+    );
+    let active_tails = a
+        .surface_expression(0.0)
+        .iter()
+        .filter(|f| f.phase == PlumePhase::Tail && f.magma_flux_m3_s > 0.0)
+        .count();
+    assert!(
+        active_tails >= 6,
+        "expected mature active hotspot tails at t=0, got {active_tails}"
+    );
+    let cold = engine.initial_population(&mesh, 0.0, &anomaly).unwrap();
+    assert!(cold.plumes.is_empty());
+}

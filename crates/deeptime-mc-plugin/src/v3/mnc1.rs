@@ -268,11 +268,16 @@ enum SurfaceCover {
     None,
     Grass,
     Sand,
+    Snow,
 }
 
 /// Climate surface cover of every column. `columns` are the chunk's compiled base columns
 /// (`x + 16 * z`); each carries its categorical climate cell, the same one the biome classifier
 /// reads, so cover and biome borders coincide.
+///
+/// Gentle and moderate slopes (`max_drop <= 3`) keep coherent grass/dirt, desert/coastal sand,
+/// or alpine/polar snow cover so rolling terrain never strips to blotchy raw rock; sheer cliffs
+/// (`max_drop >= 4`, or `>= 3` above alpine treeline) expose authentic geological strata.
 fn column_surface_covers(
     view: &LeasedPlanetView,
     columns: &[BaseColumnSample],
@@ -282,7 +287,6 @@ fn column_surface_covers(
     let mut out = [SurfaceCover::None; CHUNK_COLUMNS];
     let vb = view.evaluator.projection().vertical();
     let sea_y = vb.sea_level_y;
-    let alpine_blocks = ((2200.0 / vb.land_m_per_unit.max(1.0)).round() as i32).max(24);
 
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -291,30 +295,67 @@ fn column_surface_covers(
             if top != ocean_floor_y[idx] || top < sea_y {
                 continue;
             }
-            // Keep steep cliff faces exposed as real geological strata.
             let mut max_drop = 0i32;
+            let mut near_sea = false;
             for (dx, dz) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
                 let nx = lx as isize + dx;
                 let nz = lz as isize + dz;
                 if (0..16).contains(&nx) && (0..16).contains(&nz) {
                     let nidx = nx as usize + 16 * nz as usize;
                     max_drop = max_drop.max((top - surface_y[nidx]).abs());
+                    if ocean_floor_y[nidx] < sea_y {
+                        near_sea = true;
+                    }
                 }
             }
-            if max_drop >= 4 {
+            let col = &columns[idx];
+            let elev_m = col.elevation_m;
+            let temp_k = f64::from(col.surface_temp_k);
+            // Expose raw rock on sheer cliff walls; slightly lower threshold on high alpine crags.
+            let cliff_drop = if elev_m >= 2_400.0 { 3 } else { 4 };
+            if max_drop >= cliff_drop {
                 continue;
             }
-            out[idx] = match view.evaluator.koppen_at(&columns[idx]) {
+            out[idx] = match view.evaluator.koppen_at(col) {
                 // BWh (3), BWk (4): arid desert
                 Some(3 | 4) => SurfaceCover::Sand,
-                // ET (28), EF (29), Ocean (30): polar/ice/bare
-                Some(28..=30) => SurfaceCover::None,
+                // ET (28), EF (29): polar / alpine tundra & ice cap -> snow on gentle slopes
+                Some(28 | 29) => {
+                    if temp_k < 273.15 && max_drop <= 2 {
+                        SurfaceCover::Snow
+                    } else {
+                        SurfaceCover::None
+                    }
+                }
+                // Ocean (30) fallback on dry land edge
+                Some(30) => {
+                    if top <= sea_y + 2 && max_drop <= 1 && temp_k >= 274.15 {
+                        SurfaceCover::Sand
+                    } else if temp_k >= 271.15 && elev_m < 2_400.0 {
+                        SurfaceCover::Grass
+                    } else if temp_k < 272.15 && max_drop <= 2 {
+                        SurfaceCover::Snow
+                    } else {
+                        SurfaceCover::None
+                    }
+                }
                 // Warm/temperate/boreal/steppe land (or models without Koppen plane)
                 _ => {
-                    if top <= sea_y + 2 {
+                    if (top <= sea_y + 2 && (near_sea || elev_m <= 2.2 * vb.land_m_per_unit))
+                        && max_drop <= 1
+                        && temp_k >= 274.15
+                    {
                         SurfaceCover::Sand
-                    } else if top - sea_y < alpine_blocks {
+                    } else if temp_k < 270.15 || elev_m >= 2_800.0 {
+                        if temp_k < 273.15 && max_drop <= 2 {
+                            SurfaceCover::Snow
+                        } else {
+                            SurfaceCover::None
+                        }
+                    } else if elev_m < 2_400.0 {
                         SurfaceCover::Grass
+                    } else if temp_k < 273.15 && max_drop <= 2 {
+                        SurfaceCover::Snow
                     } else {
                         SurfaceCover::None
                     }
@@ -335,22 +376,32 @@ fn apply_surface_cover_voxel(
     if voxel.kind != VoxelKind::Bedrock || voxel.is_cave || voxel.ore_grade > 0.0 {
         return base_id;
     }
-    if !(274.15..=328.0).contains(&voxel.temperature_k) {
-        return base_id;
-    }
     match cover {
         SurfaceCover::Grass => {
+            if !(269.15..=328.0).contains(&voxel.temperature_k) {
+                return base_id;
+            }
             if depth == 0 {
                 palette.surface_grass.unwrap_or(base_id)
-            } else if depth <= 2 {
+            } else if depth <= 3 {
                 palette.surface_dirt.unwrap_or(base_id)
             } else {
                 base_id
             }
         }
         SurfaceCover::Sand => {
+            if !(268.15..=340.0).contains(&voxel.temperature_k) {
+                return base_id;
+            }
             if depth <= 2 {
                 palette.surface_sand.unwrap_or(base_id)
+            } else {
+                base_id
+            }
+        }
+        SurfaceCover::Snow => {
+            if depth == 0 && voxel.temperature_k < 274.15 {
+                palette.snow
             } else {
                 base_id
             }
@@ -414,23 +465,38 @@ fn chunk_biome_columns(
     out.try_into().expect("sixteen biome cells")
 }
 
-/// Dense 4x4x4 biome IDs of the section at `y_base`.
+/// Dense 4x4x4 biome IDs of the section at `y_base`, collapsing uniform sections (such as high
+/// sky or deep mantle on 64-section tall overworlds) to `DecodedBiomes::Single` for speed and
+/// smaller wire frames.
 fn section_biomes(
     palette: &PinnedPalette,
     columns: &[(BiomeColumn, BiomeKey); 16],
     y_base: i32,
 ) -> DecodedBiomes {
     let mut ids = [0u16; SECTION_BIOMES];
+    let mut first = 0u16;
+    let mut uniform = true;
     for qy in 0..4 {
         let y = y_base + 4 * qy as i32 + 2;
         for qz in 0..4 {
             for qx in 0..4 {
                 let (column, surface) = &columns[qx + 4 * qz];
-                ids[biome_index(qx, qy, qz)] = palette.biome_id(column.key_at(y, *surface));
+                let id = palette.biome_id(column.key_at(y, *surface));
+                let idx = biome_index(qx, qy, qz);
+                if idx == 0 {
+                    first = id;
+                } else if id != first {
+                    uniform = false;
+                }
+                ids[idx] = id;
             }
         }
     }
-    DecodedBiomes::Dense(ids)
+    if uniform {
+        DecodedBiomes::Single(first)
+    } else {
+        DecodedBiomes::Dense(ids)
+    }
 }
 
 /// Converts a coordinate or count to its MNC1 wire integer type, or fails explicitly.
@@ -474,23 +540,36 @@ pub fn encode_chunk_mnc1(
     let covers = palette
         .has_surface_cover()
         .then(|| column_surface_covers(view, &columns, &chunk.surface_y, &chunk.ocean_floor_y));
-    let section_needs_cover = |y_base: i32| -> bool {
-        let Some(ref covers) = covers else {
-            return false;
-        };
-        let y_hi = y_base + 15;
-        covers.iter().enumerate().any(|(idx, &c)| {
-            c != SurfaceCover::None && {
-                let top = chunk.surface_y[idx];
-                top >= y_base && top - 2 <= y_hi
+    // Precompute which sections are touched by surface cover in one O(256) pass instead of
+    // rescanning all 256 columns per section (important for 64-section / 1024-tall worlds).
+    let section_count = chunk.sections.len();
+    let min_section_y = vb.min_y / 16;
+    let mut section_touched = vec![false; section_count];
+    if let Some(ref covers) = covers {
+        for (idx, &c) in covers.iter().enumerate() {
+            if c == SurfaceCover::None {
+                continue;
             }
-        })
-    };
+            let top = chunk.surface_y[idx];
+            let s_lo = ((top - 3).div_euclid(16) - min_section_y).max(0) as usize;
+            let s_hi = (top.div_euclid(16) - min_section_y)
+                .min(section_count as i32 - 1);
+            if s_hi >= 0 {
+                for slot in section_touched
+                    .iter_mut()
+                    .take(s_hi as usize + 1)
+                    .skip(s_lo)
+                {
+                    *slot = true;
+                }
+            }
+        }
+    }
     let biome_columns = palette
         .dense_biomes()
         .then(|| chunk_biome_columns(view, &columns, &chunk));
     let dense_extra = if biome_columns.is_some() {
-        frame_size::DENSE_BIOME_EXTRA * chunk.sections.len()
+        frame_size::DENSE_BIOME_EXTRA * section_count
     } else {
         0
     };
@@ -501,9 +580,10 @@ pub fn encode_chunk_mnc1(
         + chunk
             .sections
             .iter()
-            .map(|s| match s.content {
+            .enumerate()
+            .map(|(si, s)| match s.content {
                 SectionContent::EmptyAir => frame_size::EMPTY_AIR_SECTION,
-                SectionContent::SingleValue(_) if !section_needs_cover(s.y_base) => {
+                SectionContent::SingleValue(_) if !section_touched[si] => {
                     frame_size::SINGLE_VALUE_SECTION
                 }
                 SectionContent::SingleValue(_) | SectionContent::Mixed(_) => {
@@ -516,9 +596,9 @@ pub fn encode_chunk_mnc1(
     let mut writer =
         ChunkColumnWriter::begin(&mut frame, header, &surface, &ocean).map_err(bridge_error)?;
     let mut blocks = [0u16; SECTION_BLOCKS];
-    for section in chunk.sections {
+    for (si, section) in chunk.sections.into_iter().enumerate() {
         let y_base = section.y_base;
-        let touched = section_needs_cover(y_base);
+        let touched = section_touched[si];
         let dense = biome_columns
             .as_ref()
             .map(|columns| section_biomes(palette, columns, y_base));
@@ -541,7 +621,7 @@ pub fn encode_chunk_mnc1(
                     let row = ly * 256;
                     for (col, &c) in covers.iter().enumerate() {
                         let depth = chunk.surface_y[col] - y;
-                        blocks[row + col] = if (0..=2).contains(&depth) {
+                        blocks[row + col] = if (0..=3).contains(&depth) {
                             apply_surface_cover_voxel(palette, c, depth, &v, base_id)
                         } else {
                             base_id
@@ -564,7 +644,7 @@ pub fn encode_chunk_mnc1(
                                 continue;
                             }
                             let depth = chunk.surface_y[col] - y;
-                            if (0..=2).contains(&depth) {
+                            if (0..=3).contains(&depth) {
                                 let i = row + col;
                                 blocks[i] = apply_surface_cover_voxel(
                                     palette, c, depth, &voxels[i], blocks[i],
@@ -754,5 +834,75 @@ mod tests {
         cfg.optional_rocks
             .insert("basalt".into(), "mc:does_not_exist".into());
         assert!(PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &cfg).is_err());
+    }
+
+    #[test]
+    fn surface_cover_handles_grass_sand_and_cold_snow_cleanly() {
+        let model = deeptime_synth::v3::two_age_specimen(1).unwrap();
+        let mut blocks = RegistryTable::new(KIND_BLOCK_STATE);
+        for name in [
+            "air",
+            "water",
+            "ice",
+            "snow",
+            "basement",
+            "mantle",
+            "outer_core",
+            "inner_core",
+            "mc:grass",
+            "mc:dirt",
+            "mc:sand",
+        ] {
+            blocks.intern(name).unwrap();
+        }
+        let mut biomes = RegistryTable::new(KIND_BIOME);
+        biomes.insert(0, "mc:plains").unwrap();
+        let cfg = PaletteBindings {
+            rocks: BTreeMap::new(),
+            optional_rocks: BTreeMap::new(),
+            default_rock: Some("basement".into()),
+            air: "air".into(),
+            water: "water".into(),
+            ice: "ice".into(),
+            snow: "snow".into(),
+            basement: "basement".into(),
+            mantle: "mantle".into(),
+            outer_core_liquid: "outer_core".into(),
+            inner_core_solid: "inner_core".into(),
+            biome: "mc:plains".into(),
+            ore_block: None,
+            ore_blocks: BTreeMap::new(),
+            biomes: BTreeMap::new(),
+            surface_grass: Some("mc:grass".into()),
+            surface_dirt: Some("mc:dirt".into()),
+            surface_sand: Some("mc:sand".into()),
+        };
+        let pal = PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &cfg).unwrap();
+        let granite_id = model.material_catalog.resolve("granite").unwrap();
+        let mut cool_rock = VoxelMaterial {
+            kind: VoxelKind::Bedrock,
+            material_id: Some(granite_id),
+            formation_id: deeptime_model::StableId(1),
+            ore_grade: 0.0,
+            ore_commodity: None,
+            is_cave: false,
+            temperature_k: 272.0,
+            fallout_kg_m2: 0.0,
+        };
+        // Cool boreal hill keeps grass/dirt instead of stripping to blotchy rock.
+        assert_eq!(
+            apply_surface_cover_voxel(&pal, SurfaceCover::Grass, 0, &cool_rock, 99),
+            blocks.id_of("mc:grass").unwrap()
+        );
+        assert_eq!(
+            apply_surface_cover_voxel(&pal, SurfaceCover::Grass, 3, &cool_rock, 99),
+            blocks.id_of("mc:dirt").unwrap()
+        );
+        // Freezing alpine/polar surface receives snow cover at depth 0.
+        cool_rock.temperature_k = 266.0;
+        assert_eq!(
+            apply_surface_cover_voxel(&pal, SurfaceCover::Snow, 0, &cool_rock, 99),
+            blocks.id_of("snow").unwrap()
+        );
     }
 }

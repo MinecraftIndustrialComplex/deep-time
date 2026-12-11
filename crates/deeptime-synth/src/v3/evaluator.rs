@@ -41,7 +41,7 @@ use super::landscape::{
     RIVER_MAX_DEPTH_BLOCKS, SynthesisConfig, cave_threshold_shift,
 };
 use super::math::{
-    angle_between, cross3, dot3, fbm3, norm3, scale3, sin_cos, splitmix64, sub3, unit3,
+    angle_between, cross3, dot3, norm3, scale3, sin_cos, splitmix64, sub3, unit3,
 };
 use super::minerals::{
     ANCHORED_KIND_MINERAL_BODY, BodyScale, MineralBodySpec, OreCommodity, OreZones, body_depths,
@@ -672,6 +672,17 @@ impl MaterialEvaluator {
         let has_fluid = model.spec.ocean_water_mass_kg > 0.0;
         let widest_slope_support =
             MAX_SLOPE_SUPPORT_SHARE * projection.circumference_units() as f64;
+        // Scale mineral ore bodies separately from landscape wonders so thousands of localized
+        // VMS/porphyry deposits stay discoverable geological ore pods instead of inflating to
+        // 48-block carpets across the seafloor on coarse worlds.
+        let ore_min_units = ((projection.circumference_units() as f64) / 4_096.0)
+            .clamp(2.5, 8.0)
+            .min(policy.wonders.min_footprint_units);
+        let ore_rule = deeptime_model::GeometryScaleRule {
+            isotropic_in_realized_units: policy.wonders.isotropic_in_realized_units,
+            min_footprint_units: ore_min_units,
+            max_apparent_dip_exaggeration: policy.wonders.max_apparent_dip_exaggeration,
+        };
         let mut features = Vec::new();
         for h in &model.anchored_headers {
             let shape_kind = h.kind_id;
@@ -717,7 +728,7 @@ impl MaterialEvaluator {
                 let spec = MineralBodySpec::parse(payload, id, h.footprint_radius_m)?;
                 footprint_m = spec.rx_m.max(spec.ry_m);
                 (
-                    policy.wonders,
+                    ore_rule,
                     FeatureShape::Body {
                         spec,
                         anchor_cell: locate_cell(n, pos),
@@ -768,7 +779,7 @@ impl MaterialEvaluator {
                     )));
                 }
                 (
-                    policy.wonders,
+                    ore_rule,
                     FeatureShape::Ore {
                         grade: payload_f64(payload, "grade", id)?,
                         top_m,
@@ -880,7 +891,8 @@ impl MaterialEvaluator {
                 .map(|c| (plane_f64(elev_buf, c) - at(&w.lake_depth_m, c)) as f32)
                 .collect();
             hi_extra += 3.0 * land_m;
-            lo_extra += (RIVER_MAX_DEPTH_BLOCKS + 3.0) * land_m;
+            // Conservative lower margin covers both incised river channels and graded valley walls.
+            lo_extra += (2.0 * RIVER_MAX_DEPTH_BLOCKS + 5.0) * land_m;
             Some((hi, lo))
         } else {
             None
@@ -1141,9 +1153,35 @@ impl MaterialEvaluator {
         &self.model.fields[&id].buffer
     }
 
+    /// Strictly Nyquist-band-limited sub-cell detail noise (zero for any octave shorter than
+    /// 4 realized blocks, fading smoothly to full strength by 8 blocks).
     fn detail_m(&self, dir: [f64; 3]) -> f64 {
-        let f = self.model.body_params.radius_m / DETAIL_WAVELENGTH_M;
-        DETAIL_AMPLITUDE_M * fbm3(self.detail_seed, scale3(dir, f), DETAIL_OCTAVES)
+        let radius = self.model.body_params.radius_m;
+        let land_m = self.projection.vertical().land_m_per_unit;
+        let mut sum = 0.0;
+        let mut amp = 1.0;
+        let mut norm = 0.0;
+        let mut w = DETAIL_WAVELENGTH_M;
+        for o in 0..DETAIL_OCTAVES {
+            let fade = super::landscape::nyquist_fade(w, self.m_nominal);
+            if fade > 0.0 {
+                let half_blocks = 0.5 * w / self.m_nominal;
+                let slope_w = (0.45 * land_m * half_blocks / DETAIL_AMPLITUDE_M).min(1.0);
+                let s = splitmix64(self.detail_seed.wrapping_add(u64::from(o)));
+                sum += amp
+                    * fade
+                    * slope_w
+                    * super::math::value_noise3(s, scale3(dir, radius / w));
+            }
+            norm += amp;
+            amp *= 0.5;
+            w *= 0.5;
+        }
+        if norm == 0.0 {
+            0.0
+        } else {
+            DETAIL_AMPLITUDE_M * (sum / norm).clamp(-1.0, 1.0)
+        }
     }
 
     /// Continuous elevation (m) under a planet-frame unit direction.
@@ -1561,7 +1599,6 @@ impl MaterialEvaluator {
                 } else {
                     0.0
                 },
-                discharge: b(&w.discharge).max(0.0),
                 evaporite_m: b(&w.evaporite_m).max(0.0),
             };
             // The surface without the amplified relief: what a playa floor flattens to. It keeps
@@ -1573,8 +1610,10 @@ impl MaterialEvaluator {
             if elevation_offset_m != 0.0 {
                 smooth_m += elevation_offset_m;
             }
+            let geo_cell = self.locate(dir);
             let shaped = self.landscape.shape_water(
                 dir,
+                geo_cell,
                 smooth_m,
                 elevation_m,
                 &water,

@@ -281,7 +281,7 @@ fn m7_six_seed_earthlike_coupled_ensemble() {
             out.seed,
             out.v_p50_cm_yr
         );
-        assert_eq!(c.metrics.len(), 12);
+        assert_eq!(c.metrics.len(), 19);
         assert!(
             c.land_fraction > 0.1 && c.land_fraction < 0.6,
             "seed {} land_fraction = {}",

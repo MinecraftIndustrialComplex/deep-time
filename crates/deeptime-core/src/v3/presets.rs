@@ -890,7 +890,7 @@ const EARTH_REFERENCE_SPREADING_PER_MYR: f64 = 0.006;
 /// the kyr-scale [`earth_stream_power`].
 fn earth_macro_stream_power() -> StreamPowerParams {
     StreamPowerParams {
-        erodibility: 1.5e-7,
+        erodibility: 2.5e-7,
         ..earth_stream_power()
     }
 }
@@ -1063,12 +1063,12 @@ fn build_earth(recipe: &RunRecipe, aether: bool) -> DeepTimeResult<PresetTuple> 
         column: silicate_column(&spec, 288.0)?,
         crust: CrustInit {
             scheme: CrustScheme::SilicatePenrose,
-            continental_felsic_m: 20_000.0,
-            continental_mafic_m: 8_000.0,
+            continental_felsic_m: 19_000.0,
+            continental_mafic_m: 8_500.0,
             continental_sediment_m: 1_500.0,
             oceanic_mafic_m: 7_000.0,
             oceanic_sediment_m: 300.0,
-            continent_caps: 5,
+            continent_caps: 7,
             continental_age_myr: 600.0,
             oceanic_age_myr: [10.0, 150.0],
             continental_threshold_m: 5_000.0,

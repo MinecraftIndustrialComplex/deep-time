@@ -22,16 +22,21 @@
 //!
 //! Everything uses [`super::math`] only (D-07).
 
-use super::math::{fbm3, log10, powf, ridged3, scale3, smoothstep, splitmix64, value_noise3};
+use super::math::{
+    angle_between, cross3, dot3, fbm3, log10, norm3, powf, ridged3, scale3, sin, smoothstep,
+    splitmix64, sub3, unit3, value_noise3,
+};
+use super::projection::cell_center_dir;
 use deeptime_model::{FieldBuffer, FieldId, MaterialCatalog, MaterialId, ReadModel};
 
 /// Optional `ReadModel` planes the reference evaluator reads (besides the required
 /// `surface.elevation_m` and the extension channels). A slim client pack must keep every plane of
 /// this list that its source publishes, or it synthesizes a different world.
-pub const SYNTHESIS_OPTIONAL_FIELDS: [&str; 10] = [
+pub const SYNTHESIS_OPTIONAL_FIELDS: [&str; 11] = [
     "surface.rock_id",
     "climate.mean_temp_k",
     "hydrology.discharge_m3_s",
+    "hydrology.downstream_cell",
     "hydrology.ice_thickness_m",
     "hydrology.lake_depth_m",
     "hydrology.evaporite_m",
@@ -51,6 +56,7 @@ const PROCESS_FIELDS: [&str; 5] = [
 ];
 
 pub(super) const DISCHARGE: &str = "hydrology.discharge_m3_s";
+pub(super) const DOWNSTREAM: &str = "hydrology.downstream_cell";
 pub(super) const ICE: &str = "hydrology.ice_thickness_m";
 pub(super) const LAKE: &str = "hydrology.lake_depth_m";
 pub(super) const EVAPORITE: &str = "hydrology.evaporite_m";
@@ -128,7 +134,7 @@ impl SynthesisConfig {
     }
 }
 
-// Amplitudes (m) of the amplification terms before slope caps.
+// Amplitudes (m) of the amplification terms before slope & Nyquist caps.
 const ALPINE_AMP_M: f64 = 1_400.0;
 const ALPINE_WAVELENGTH_M: f64 = 14_000.0;
 const TROUGH_DEPTH_M: f64 = 420.0;
@@ -142,6 +148,16 @@ const SCARP_WAVELENGTH_M: f64 = 9_000.0;
 const TERRACE_STEP_M: f64 = 70.0;
 /// Largest realized slope (blocks up per block across) an amplification octave may reach.
 const MAX_APPARENT_SLOPE: f64 = 1.1;
+/// Minimum wavelength in realized blocks for a procedural term to begin appearing (Nyquist
+/// guard: smooth fade from 4 blocks to 8 blocks, strictly zero below 4 blocks).
+pub(super) const NYQUIST_MIN_BLOCKS: f64 = 4.0;
+pub(super) const NYQUIST_FULL_BLOCKS: f64 = 8.0;
+
+/// Smooth Nyquist band-limit factor in `[0, 1]`, strictly zero when `wavelength_m < 4 * m_nominal`.
+#[inline]
+pub(super) fn nyquist_fade(wavelength_m: f64, m_nominal: f64) -> f64 {
+    smoothstep(NYQUIST_MIN_BLOCKS, NYQUIST_FULL_BLOCKS, wavelength_m / m_nominal)
+}
 
 /// Upper bounds of the amplification offset, for conservative surface envelopes.
 pub(super) const AMP_POS_MAX_M: f64 = 0.5 * ALPINE_AMP_M + GULLY_AMP_M + 0.5 * SCARP_AMP_M;
@@ -218,7 +234,6 @@ pub(super) struct ColumnWater {
     pub lake_presence: f64,
     pub lake_level_m: f64,
     pub lake_depth_m: f64,
-    pub discharge: f64,
     pub evaporite_m: f64,
 }
 
@@ -297,14 +312,42 @@ pub(super) fn cave_threshold_shift(class: CaveClass) -> f64 {
     }
 }
 
+/// One routed river reach connecting macro cell `c` to its downstream receiver `r` with a
+/// strictly monotonic downhill water surface and continuous meander centerline.
+#[derive(Clone, Copy, Debug)]
+struct RiverSegment {
+    p_up: [f64; 3],
+    /// Unit tangent along the reach from `p_up` toward `p_dn`.
+    u_hat: [f64; 3],
+    /// Unit tangent perpendicular to `u_hat` on the sphere (`cross(p_up, u_hat)`).
+    v_hat: [f64; 3],
+    seg_len_m: f64,
+    z_up: f64,
+    z_dn: f64,
+    half_m: f64,
+    depth_m: f64,
+    meander_amp_m: f64,
+    phase1: f64,
+    phase2: f64,
+}
+
+/// Compact O(1)-lookup index of routed river reaches per macro cell.
+#[derive(Default)]
+struct RiverNetwork {
+    segments: Vec<RiverSegment>,
+    /// Start/end range in `cell_indices` for each macro cell `c` (`len == cells + 1` or empty).
+    cell_offsets: Vec<u32>,
+    cell_indices: Vec<u32>,
+}
+
 /// Immutable landscape synthesis state of one evaluator.
 pub(super) struct Landscape {
     pub config: SynthesisConfig,
     pub derived: Option<DerivedPlanes>,
     pub water: WaterPlanes,
+    rivers: RiverNetwork,
     seed: u64,
     radius_m: f64,
-    m_nominal: f64,
     land_m: f64,
     alpine_octaves: u32,
     alpine_cap: f64,
@@ -312,7 +355,6 @@ pub(super) struct Landscape {
     valley_cap: f64,
     gully_cap: f64,
     scarp_cap: f64,
-    river_wavelength_m: f64,
     /// Realized width of one macro cell (blocks).
     cell_blocks: f64,
     pub cell_angle: f64,
@@ -321,11 +363,15 @@ pub(super) struct Landscape {
 }
 
 /// Amplitude factor so an octave of wavelength `wavelength_m` and peak-to-trough `amp_m` stays
-/// under the realized slope cap.
+/// strictly below Nyquist (`>= 4` realized blocks) and under the realized slope cap.
 fn slope_cap(wavelength_m: f64, amp_m: f64, m_nominal: f64, land_m: f64) -> f64 {
+    let nyq = nyquist_fade(wavelength_m, m_nominal);
+    if nyq <= 0.0 {
+        return 0.0;
+    }
     let half_blocks = 0.5 * wavelength_m / m_nominal;
     let amp_blocks = amp_m / land_m;
-    (MAX_APPARENT_SLOPE * half_blocks / amp_blocks).min(1.0)
+    nyq * (MAX_APPARENT_SLOPE * half_blocks / amp_blocks).min(1.0)
 }
 
 /// [`Landscape::realized_ice_m`] for a world where one macro cell of ice-margin distance allows
@@ -485,14 +531,21 @@ impl Landscape {
                         frontier = next;
                     }
                     // The bed climbs from the shore by the cell's macro gradient and, block to
-                    // block, by the sub-cell detail relief. The ice may add the slope cap on top
-                    // of whichever is steeper.
+                    // block, by the band-limited sub-cell detail relief. The ice may add the slope
+                    // cap on top of whichever is steeper.
                     let run_m = MAX_APPARENT_SLOPE * cell_blocks * land_m;
+                    let detail_nyq =
+                        nyquist_fade(super::evaluator::DETAIL_WAVELENGTH_M, m_nominal);
                     let detail_m = super::evaluator::DETAIL_AMPLITUDE_M
+                        * detail_nyq
                         * (std::f64::consts::TAU * m_nominal
                             / super::evaluator::DETAIL_WAVELENGTH_M)
                             .min(1.0);
-                    let rough_gain = MAX_APPARENT_SLOPE * land_m / detail_m;
+                    let rough_gain = if detail_m > 1e-6 {
+                        MAX_APPARENT_SLOPE * land_m / detail_m
+                    } else {
+                        f64::INFINITY
+                    };
                     let gain = (0..cells)
                         .map(|c| {
                             let e = elev(c);
@@ -577,10 +630,32 @@ impl Landscape {
             }
         };
 
-        // Octaves stop where the wavelength falls under three realized blocks.
+        let seed = splitmix64(run_seed ^ 0xA3F1_1A9D_0C0F_FEE5);
+        let rivers = if config.inland_water {
+            build_river_network(
+                model.face_res,
+                radius_m,
+                m_nominal,
+                land_m,
+                cell_m,
+                seed,
+                model.spec.ocean_water_mass_kg > 0.0,
+                neighbours,
+                &elev,
+                water.discharge.as_deref(),
+                plane(DOWNSTREAM),
+                water.ice_m.as_deref(),
+                water.lake_mask.as_deref(),
+            )
+        } else {
+            RiverNetwork::default()
+        };
+
+        // Octaves strictly stop below the Nyquist floor (4 realized blocks); never force an
+        // unresolved octave with `.max(1)`.
         let mut alpine_octaves = 0;
         let mut w = ALPINE_WAVELENGTH_M;
-        while alpine_octaves < 6 && w >= 3.0 * m_nominal {
+        while alpine_octaves < 6 && w >= NYQUIST_MIN_BLOCKS * m_nominal {
             alpine_octaves += 1;
             w *= 0.5;
         }
@@ -588,9 +663,9 @@ impl Landscape {
             config,
             derived,
             water,
-            seed: splitmix64(run_seed ^ 0xA3F1_1A9D_0C0F_FEE5),
+            rivers,
+            seed,
             radius_m,
-            m_nominal,
             land_m,
             alpine_octaves,
             alpine_cap: slope_cap(ALPINE_WAVELENGTH_M, ALPINE_AMP_M, m_nominal, land_m),
@@ -598,7 +673,6 @@ impl Landscape {
             valley_cap: slope_cap(VALLEY_WAVELENGTH_M, VALLEY_DEPTH_M, m_nominal, land_m),
             gully_cap: slope_cap(GULLY_WAVELENGTH_M, GULLY_AMP_M, m_nominal, land_m),
             scarp_cap: slope_cap(SCARP_WAVELENGTH_M, SCARP_AMP_M, m_nominal, land_m),
-            river_wavelength_m: (1.4 * cell_m).max(30_000.0),
             cell_blocks,
             cell_angle: std::f64::consts::FRAC_PI_2 / n,
             halite: catalog
@@ -613,11 +687,15 @@ impl Landscape {
         scale3(dir, self.radius_m / wavelength_m)
     }
 
-    /// Domain-warped direction used for categorical cell selection (about 0.18 cell).
+    /// Domain-warped direction used for categorical cell selection (faded out on very coarse worlds).
     pub fn dithered_dir(&self, dir: [f64; 3]) -> [f64; 3] {
+        let fade = smoothstep(2.0, 6.0, self.cell_blocks);
+        if fade <= 0.0 {
+            return dir;
+        }
         let p = scale3(dir, 2.0 / self.cell_angle);
         let s = self.seed ^ 0xD17E_D17E;
-        let a = 0.18 * self.cell_angle;
+        let a = 0.16 * fade * self.cell_angle;
         [
             dir[0] + a * fbm3(s, p, 2),
             dir[1] + a * fbm3(s.wrapping_add(17), p, 2),
@@ -637,11 +715,11 @@ impl Landscape {
             * (0.3 + 0.7 * p.orogen.max(0.8 * p.glacial))
             * roughness
             * self.alpine_cap;
-        if alpine > 0.0 {
+        if alpine > 0.0 && self.alpine_octaves > 0 {
             let ridge = ridged3(
                 self.seed,
                 self.noise_point(dir, ALPINE_WAVELENGTH_M),
-                self.alpine_octaves.max(1),
+                self.alpine_octaves,
                 1.0 + p.glacial,
             );
             a += ALPINE_AMP_M * alpine * (ridge - 0.5);
@@ -661,21 +739,26 @@ impl Landscape {
         // Fluvial V-valleys and gullies scaled by discharge and slope.
         let fluvial = land * p.fluvial * (0.25 + 0.75 * smoothstep(20.0, 600.0, p.relief_m));
         if fluvial > 0.0 {
-            let n = value_noise3(
-                self.seed ^ 0xF1_0F1A_u64,
-                self.noise_point(dir, VALLEY_WAVELENGTH_M),
-            )
-            .abs();
-            let v = (1.0 - n / 0.22).max(0.0);
-            a -= (VALLEY_DEPTH_M * fluvial * self.valley_cap * v * v).min(0.6 * e_pre.max(0.0));
-            a += GULLY_AMP_M
-                * fluvial
-                * self.gully_cap
-                * fbm3(
-                    self.seed ^ 0x6011_u64,
-                    self.noise_point(dir, GULLY_WAVELENGTH_M),
-                    2,
-                );
+            if self.valley_cap > 0.0 {
+                let n = value_noise3(
+                    self.seed ^ 0xF1_0F1A_u64,
+                    self.noise_point(dir, VALLEY_WAVELENGTH_M),
+                )
+                .abs();
+                let v = (1.0 - n / 0.22).max(0.0);
+                a -= (VALLEY_DEPTH_M * fluvial * self.valley_cap * v * v)
+                    .min(0.6 * e_pre.max(0.0));
+            }
+            if self.gully_cap > 0.0 {
+                a += GULLY_AMP_M
+                    * fluvial
+                    * self.gully_cap
+                    * fbm3(
+                        self.seed ^ 0x6011_u64,
+                        self.noise_point(dir, GULLY_WAVELENGTH_M),
+                        2,
+                    );
+            }
         }
         // Fault-block scarps near rifts, transforms and ridges (also submarine).
         let scarp = p.rift * (land + (1.0 - land) * 0.6) * self.scarp_cap;
@@ -686,8 +769,11 @@ impl Landscape {
             );
             a += SCARP_AMP_M * scarp * (smoothstep(-0.08, 0.08, n) - 0.5);
         }
-        // Caprock terraces where sedimentary cover with an erodibility contrast is dissected.
+        // Caprock terraces where sedimentary cover with an erodibility contrast is dissected
+        // (only when vertical resolution resolves the 70 m bench step without stair-stepping).
+        let terrace_nyq = smoothstep(3.0, 6.0, self.cell_blocks);
         let terrace = land
+            * terrace_nyq
             * smoothstep(50.0, 600.0, p.sediment_m)
             * p.contrast
             * (0.4 + 0.6 * p.fluvial.max(smoothstep(40.0, 600.0, p.relief_m)));
@@ -719,14 +805,15 @@ impl Landscape {
         ice_thickness_m(w, bed_m, run_m, has_fluid)
     }
 
-    /// Shapes the bed and inland fill of one column. `e_pre` is the smooth surface (the macro
-    /// field with landforms, before the amplified relief), `bed_m` the amplified bed with
-    /// landforms, `cenote_level_m` a landform pit-lake level.
-    /// Precedence: glacier, cenote, lake (with its shore), then playa and rivers.
+    /// Shapes the bed and inland fill of one column. `geo_cell` is the geometric macro cell
+    /// containing `dir`, `e_pre` is the smooth surface (the macro field with landforms, before
+    /// amplified relief), `bed_m` the amplified bed with landforms, `cenote_level_m` a landform
+    /// pit-lake level. Precedence: glacier, cenote, lake (with its shore), then playa and rivers.
     #[allow(clippy::too_many_arguments)]
     pub fn shape_water(
         &self,
         dir: [f64; 3],
+        geo_cell: usize,
         e_pre: f64,
         bed_m: f64,
         w: &ColumnWater,
@@ -786,56 +873,278 @@ impl Landscape {
             out.bed_m = bed_m + (e_pre - bed_m) * f;
             out.playa_m = (w.evaporite_m.max(self.land_m)).min(60.0);
         }
-        // Incised, noise-warped rivers with hydraulic-geometry width (Q^0.4) and depth (Q^0.3):
-        // a trunk family at about the macro cell scale and a tributary family at a fifth of it.
-        let ground = out.bed_m;
+        // Routed, meandered, bank-contained river valleys following the simulated drainage graph.
+        // Water levels are monotonic downhill along each reach and incised strictly below the
+        // surrounding smooth valley floor, preventing isolated floating water blocks on hills or
+        // small islands.
+        if self.rivers.cell_offsets.len() <= geo_cell + 1 {
+            return out;
+        }
+        let start = self.rivers.cell_offsets[geo_cell] as usize;
+        let end = self.rivers.cell_offsets[geo_cell + 1] as usize;
+        if start == end || e_pre <= 2.0 * self.land_m {
+            return out;
+        }
         let floor_limit = if has_fluid {
             0.5 * self.land_m
         } else {
             f64::MIN
         };
-        for (wavelength, share, salt) in [
-            (self.river_wavelength_m, 1.0, 0x41BE_u64),
-            (0.2 * self.river_wavelength_m, 0.15, 0x41BF_u64),
-        ] {
-            let q = w.discharge * share;
-            if q <= RIVER_MIN_Q || ground <= 2.0 * self.land_m {
+        let max_valley_cut = (RIVER_MAX_DEPTH_BLOCKS + 2.0) * self.land_m;
+        let mut best_water: Option<(f64, f64, f64)> = None;
+        for &seg_idx in &self.rivers.cell_indices[start..end] {
+            let seg = &self.rivers.segments[seg_idx as usize];
+            let delta = sub3(dir, seg.p_up);
+            let along_m = dot3(delta, seg.u_hat) * self.radius_m;
+            if along_m < -seg.half_m * 3.0 || along_m > seg.seg_len_m + seg.half_m * 3.0 {
                 continue;
             }
-            let p = self.noise_point(dir, wavelength);
-            let warp_seed = self.seed ^ salt.rotate_left(17);
-            let p2 = scale3(p, 2.0);
-            let pw = [
-                p[0] + 0.55 * fbm3(warp_seed, p2, 2),
-                p[1] + 0.55 * fbm3(warp_seed.wrapping_add(1), p2, 2),
-                p[2] + 0.55 * fbm3(warp_seed.wrapping_add(2), p2, 2),
-            ];
-            let n = value_noise3(self.seed ^ salt, pw).abs();
-            // |grad n| is about 1.2 per wavelength, so |n| maps to a distance in metres.
-            let dist_m = n * wavelength / 1.2;
-            let ramp = smoothstep(RIVER_MIN_Q, 2_000.0, q);
-            let half_m = (4.0 * powf(q, 0.4)).max((1.5 + 2.5 * ramp) * self.m_nominal);
-            let t = dist_m / half_m;
-            if t >= 1.0 {
+            let s_clamped = (along_m / seg.seg_len_m).clamp(0.0, 1.0);
+            let end_excess = if along_m < 0.0 {
+                -along_m
+            } else if along_m > seg.seg_len_m {
+                along_m - seg.seg_len_m
+            } else {
+                0.0
+            };
+            let perp_m = dot3(delta, seg.v_hat) * self.radius_m;
+            let env = sin(std::f64::consts::PI * s_clamped);
+            let meander_m = if seg.meander_amp_m > 0.0 {
+                seg.meander_amp_m
+                    * env
+                    * (0.65 * sin(std::f64::consts::TAU * s_clamped + seg.phase1)
+                        + 0.35 * sin(2.0 * std::f64::consts::TAU * s_clamped + seg.phase2))
+            } else {
+                0.0
+            };
+            let lat_m = perp_m - meander_m;
+            let dist_m = (lat_m * lat_m + end_excess * end_excess).sqrt();
+            let valley_m = 3.0 * seg.half_m;
+            if dist_m >= valley_m {
                 continue;
             }
-            let level = ground - self.land_m;
-            let depth_blocks = (0.3 * powf(q, 0.3) / self.land_m)
-                .max(2.0 + 2.0 * ramp)
-                .min(RIVER_MAX_DEPTH_BLOCKS);
-            let depth_m = (depth_blocks * self.land_m).min(level - floor_limit);
-            if level <= floor_limit || depth_m <= 0.0 {
+            let river_surface_m = seg.z_up + (seg.z_dn - seg.z_up) * s_clamped;
+            // Keep the water surface incised strictly below the smooth valley floor and inside
+            // the conservative surface envelope so banks always contain the channel.
+            let level = river_surface_m
+                .min(e_pre - 1.5 * self.land_m)
+                .max(e_pre - max_valley_cut);
+            if level <= floor_limit {
                 continue;
             }
-            out.bed_m = out.bed_m.min(level - depth_m * (1.0 - t * t));
+            let bank_m = level + 1.5 * self.land_m;
+            if dist_m >= seg.half_m {
+                // Smoothly grade flanking terrain down to the riverbank without ever raising it.
+                let k = smoothstep(seg.half_m, valley_m, dist_m);
+                let graded = bank_m + (out.bed_m - bank_m) * k;
+                out.bed_m = out.bed_m.min(graded);
+                continue;
+            }
+            let t = dist_m / seg.half_m;
+            let depth_m = seg.depth_m.min(level - floor_limit);
+            if depth_m <= 0.0 {
+                continue;
+            }
+            let prof = smoothstep(1.0, 0.35, t);
+            if prof * depth_m < 1.25 * self.land_m {
+                continue;
+            }
+            let carved_bed = level - depth_m * prof;
+            if best_water.is_none_or(|(best_t, _, _)| t < best_t) {
+                best_water = Some((t, carved_bed, level));
+            }
+        }
+        if let Some((_, carved_bed, level)) = best_water {
+            out.bed_m = out.bed_m.min(carved_bed);
             if out.bed_m < level {
                 out.fill_m = Some(level);
                 out.kind = Some(InlandWater::River);
                 out.playa_m = 0.0;
             }
-            break;
         }
         out
+    }
+}
+
+/// Builds the compact per-cell routed river reach index from `hydrology.downstream_cell` (or
+/// steepest-descent downhill routing on `elevation` when `downstream_cell` is absent on a test
+/// fixture).
+#[allow(clippy::too_many_arguments)]
+fn build_river_network(
+    face_res: u32,
+    radius_m: f64,
+    m_nominal: f64,
+    land_m: f64,
+    cell_m: f64,
+    seed: u64,
+    has_sea: bool,
+    neighbours: &dyn Fn(usize) -> [usize; 4],
+    elev: &dyn Fn(usize) -> f64,
+    discharge: Option<&[f32]>,
+    downstream_buf: Option<&FieldBuffer>,
+    ice_m: Option<&[f32]>,
+    lake_mask: Option<&[f32]>,
+) -> RiverNetwork {
+    let Some(discharge) = discharge else {
+        return RiverNetwork::default();
+    };
+    let cells = discharge.len();
+    let mut segments = Vec::new();
+    let mut per_cell: Vec<Vec<u32>> = vec![Vec::new(); cells];
+    let min_seg_len = 6.0 * m_nominal;
+    let meander_nyq = nyquist_fade(0.5 * cell_m, m_nominal);
+
+    // Deterministic steepest-descent + flat-plateau BFS fallback when a synthetic fixture omits
+    // `hydrology.downstream_cell`, guaranteeing acyclic continuous drainage to lower ground/coast.
+    let fallback_receivers: Option<Vec<Option<usize>>> = if downstream_buf.is_none() {
+        let mut recv: Vec<Option<usize>> = vec![None; cells];
+        let mut queue = std::collections::VecDeque::new();
+        for c in 0..cells {
+            let z_c = elev(c);
+            if has_sea && z_c <= 0.0 {
+                queue.push_back(c);
+                continue;
+            }
+            let mut best: Option<(f64, usize)> = None;
+            for k in neighbours(c) {
+                let zk = elev(k);
+                if zk < z_c && best.is_none_or(|(bz, _)| zk < bz) {
+                    best = Some((zk, k));
+                }
+            }
+            if let Some((_, k)) = best {
+                recv[c] = Some(k);
+                queue.push_back(c);
+            }
+        }
+        while let Some(c) = queue.pop_front() {
+            let z_c = elev(c);
+            for nb in neighbours(c) {
+                if recv[nb].is_some() || (has_sea && elev(nb) <= 0.0) {
+                    continue;
+                }
+                if (elev(nb) - z_c).abs() <= 1e-6 {
+                    recv[nb] = Some(c);
+                    queue.push_back(nb);
+                }
+            }
+        }
+        Some(recv)
+    } else {
+        None
+    };
+
+    for c in 0..cells {
+        let q = f64::from(discharge[c]);
+        if q < RIVER_MIN_Q {
+            continue;
+        }
+        let z_c = elev(c);
+        if has_sea && z_c <= 2.0 * land_m {
+            continue;
+        }
+        if ice_m.is_some_and(|ice| f64::from(ice[c]) > ICE_MIN_M) {
+            continue;
+        }
+        if lake_mask.is_some_and(|lm| lm[c] > 0.5) {
+            continue;
+        }
+        let receiver = match downstream_buf {
+            Some(buf) => {
+                let raw = plane_value(buf, c);
+                if raw.is_finite() && raw >= 0.0 {
+                    let r = raw.round() as usize;
+                    (r < cells && r != c).then_some(r)
+                } else {
+                    None
+                }
+            }
+            None => fallback_receivers.as_ref().and_then(|v| v[c]),
+        };
+        let Some(r) = receiver else {
+            continue;
+        };
+        let p_up = cell_center_dir(face_res, c);
+        let p_dn = cell_center_dir(face_res, r);
+        let ang = angle_between(p_up, p_dn);
+        let seg_len_m = ang * radius_m;
+        if !(seg_len_m.is_finite() && seg_len_m >= min_seg_len && seg_len_m <= 2.5 * cell_m) {
+            continue;
+        }
+        let z_up = z_c;
+        let z_dn = if has_sea && elev(r) <= 0.0 {
+            0.0
+        } else {
+            elev(r).min(z_up)
+        };
+        // Skip segments whose macro gradient exceeds walkable continuous water descent
+        // (avoids disconnected staircase water cubes on steep coarse-world cliffs).
+        let seg_blocks = seg_len_m / m_nominal;
+        if (z_up - z_dn) > 0.65 * land_m * seg_blocks {
+            continue;
+        }
+        let diff = sub3(p_dn, scale3(p_up, dot3(p_dn, p_up)));
+        if norm3(diff) < 1e-12 {
+            continue;
+        }
+        let u_hat = unit3(diff);
+        let v_hat = unit3(cross3(p_up, u_hat));
+        let ramp = smoothstep(RIVER_MIN_Q, 2_000.0, q);
+        let half_m = (4.0 * powf(q, 0.4))
+            .max((1.5 + 1.5 * ramp) * m_nominal)
+            .min(0.16 * cell_m);
+        if 3.0 * half_m >= 0.75 * seg_len_m {
+            continue;
+        }
+        let depth_blocks = (0.3 * powf(q, 0.3) / land_m)
+            .max(2.0 + 1.5 * ramp)
+            .min(RIVER_MAX_DEPTH_BLOCKS);
+        let depth_m = depth_blocks * land_m;
+        let h1 = splitmix64(seed ^ (c as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let h2 = splitmix64(h1 ^ (r as u64));
+        let phase1 = (h1 >> 11) as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU;
+        let phase2 = (h2 >> 11) as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU;
+        let meander_amp_m = meander_nyq * (0.14 * seg_len_m).min(3.5 * half_m);
+        let seg_idx = segments.len() as u32;
+        segments.push(RiverSegment {
+            p_up,
+            u_hat,
+            v_hat,
+            seg_len_m,
+            z_up,
+            z_dn,
+            half_m,
+            depth_m,
+            meander_amp_m,
+            phase1,
+            phase2,
+        });
+        // Register segment in both endpoint cells and their edge neighbours so meandered valleys
+        // near cell edges are always found in O(1) without seams.
+        let mut touch = [c, r, 0, 0, 0, 0, 0, 0, 0, 0];
+        let nc = neighbours(c);
+        let nr = neighbours(r);
+        touch[2..6].copy_from_slice(&nc);
+        touch[6..10].copy_from_slice(&nr);
+        for k in 0..touch.len() {
+            let cell = touch[k];
+            if !touch[..k].contains(&cell) {
+                per_cell[cell].push(seg_idx);
+            }
+        }
+    }
+
+    let mut cell_offsets = Vec::with_capacity(cells + 1);
+    let mut cell_indices = Vec::new();
+    cell_offsets.push(0u32);
+    for list in per_cell {
+        cell_indices.extend_from_slice(&list);
+        cell_offsets.push(cell_indices.len() as u32);
+    }
+    RiverNetwork {
+        segments,
+        cell_offsets,
+        cell_indices,
     }
 }
 

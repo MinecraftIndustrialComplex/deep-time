@@ -141,8 +141,8 @@ fn assert_completed_run(v: &Value, preset: &str, final_epoch: u64) {
     assert_eq!(v["epoch"], final_epoch);
     assert_eq!(v["planet_id"].as_str().unwrap().len(), 64);
     assert_eq!(v["run_id"].as_str().unwrap().len(), 64);
-    assert_eq!(v["scorecard"]["metrics"].as_array().unwrap().len(), 12);
-    assert_eq!(v["scorecard"]["summary"]["metrics"], 12);
+    assert_eq!(v["scorecard"]["metrics"].as_array().unwrap().len(), 19);
+    assert_eq!(v["scorecard"]["summary"]["metrics"], 19);
     assert_eq!(v["scorecard"]["planet_id"], v["planet_id"]);
     assert_eq!(
         v["conservation"]["all_passed"], true,
@@ -412,7 +412,7 @@ fn v3_fork_branches_from_checkpoint_deterministically() {
     assert_eq!(f1["final_epoch"], 5);
     assert_eq!(f1["milestones"][0], source["milestones"][0]);
     assert_ne!(f1["final_planet_id"], source["planet_id"]);
-    assert_eq!(f1["scorecard"]["metrics"].as_array().unwrap().len(), 12);
+    assert_eq!(f1["scorecard"]["metrics"].as_array().unwrap().len(), 19);
     assert_eq!(f1["conservation"]["all_passed"], true);
     // D-07: the same fork twice is bit-identical.
     assert_eq!(f1["fork_run_id"], f2["fork_run_id"]);
@@ -507,7 +507,7 @@ fn v3_experiment_coupled_preset_runs_and_diffs() {
         assert_eq!(run["type"], "coupled_preset");
         assert_eq!(run["preset"], preset);
         assert_eq!(run["epochs"], epochs);
-        assert_eq!(run["scorecard"]["metrics"].as_array().unwrap().len(), 12);
+        assert_eq!(run["scorecard"]["metrics"].as_array().unwrap().len(), 19);
         assert_eq!(run["conservation"]["all_passed"], true);
         assert!(run["live"].is_object());
         // Each run store is a real container whose root is the reported planet.

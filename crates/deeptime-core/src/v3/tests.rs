@@ -229,7 +229,7 @@ fn standing_coupled_earthlike_run() {
             m.name, m.value, m.unit, m.status
         );
     }
-    assert_eq!(card.metrics.len(), 12);
+    assert_eq!(card.metrics.len(), 19);
     assert!(card.land_fraction > 0.1 && card.land_fraction < 0.6);
     assert!(card.hypsometric_bimodality > 1.0);
     assert!(card.conservation_max_rel_err <= 1e-9);

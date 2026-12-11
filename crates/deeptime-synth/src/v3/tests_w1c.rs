@@ -458,3 +458,79 @@ fn overlapping_volcanoes_combine_by_envelope_not_sum() {
     );
     parity(&doubled, bx.div_euclid(16), bz.div_euclid(16), None);
 }
+
+#[test]
+fn nyquist_band_limit_silences_coarse_world_noise_and_keeps_ore_local() {
+    // At face_size = 512 (circumference = 2048, ~19.5 km/block), 20 km detail noise and
+    // 14-28 km alpine waves fall below the 4-block Nyquist floor and must vanish completely.
+    let p_small = projection(2_048, VerticalBudget::tall_80());
+    let eval_small = MaterialEvaluator::new(specimen(), p_small.clone()).unwrap();
+    let (bx, bz) = p_small.dir_to_block(super::math::unit3([0.35, 0.45, 1.0]));
+    let col = eval_small.evaluate_base_column(bx, bz).unwrap();
+    // Macro elevation equals bilinear field with zero aliased detail jitter.
+    let raw = eval_small.elevation_at_dir(col.dir_unit);
+    assert!(
+        (col.macro_elevation_m - raw).abs() < 1e-9,
+        "coarse world detail must match band-limited elevation_at_dir"
+    );
+    // Ore deposits stay localized on coarse worlds instead of inflating to 48-block carpets.
+    let (ox, oz) = p_small.dir_to_block(super::math::unit3(PROCESS_PORPHYRY_DIR));
+    let center = eval_small.evaluate_base_column(ox, oz).unwrap();
+    let far = eval_small.evaluate_base_column(ox + 20, oz).unwrap();
+    assert!(center.ore.is_some(), "ore body must still exist at its site");
+    assert!(
+        far.ore.is_none() || far.ore.unwrap().stable_id != center.ore.unwrap().stable_id,
+        "ore body must not inflate past 20 blocks radius on a 512-face world"
+    );
+    parity(&eval_small, bx.div_euclid(16), bz.div_euclid(16), None);
+}
+
+#[test]
+fn routed_rivers_are_bank_contained_with_zero_floating_hillside_water() {
+    // Playable 16k circumference (face_size = 4096) with tall overworld vertical budget.
+    let mut vb = VerticalBudget::tall_80();
+    vb.min_y = -256;
+    vb.max_y = 767;
+    vb.sea_level_y = 319;
+    vb.land_m_per_unit = 14.88;
+    vb.ocean_m_per_unit = 30.0;
+    let p_16k = projection(16_384, vb);
+    let eval_16k = MaterialEvaluator::new(specimen(), p_16k.clone()).unwrap();
+    let (bx0, bz0) = p_16k.dir_to_block(super::math::unit3([0.1, -0.2, 1.0]));
+    let mut checked_rivers = 0usize;
+    for dz in -120..=120 {
+        for dx in -120..=120 {
+            let b = eval_16k.evaluate_base_column(bx0 + dx * 3, bz0 + dz * 3).unwrap();
+            if b.inland == Some(InlandWater::River) {
+                checked_rivers += 1;
+                // Water surface must sit strictly incised below the smooth valley floor.
+                let water_m =
+                    super::projection::y_to_elev_m(p_16k.vertical(), b.fill_top_y as f64 + 0.5);
+                assert!(
+                    water_m <= b.macro_elevation_m + p_16k.vertical().land_m_per_unit,
+                    "floating hillside river at ({}, {}): water={water_m:.1} macro={:.1}",
+                    bx0 + dx * 3,
+                    bz0 + dz * 3,
+                    b.macro_elevation_m
+                );
+                // Adjacent block along X must not jump >2 blocks in water level.
+                let nb = eval_16k
+                    .evaluate_base_column(bx0 + dx * 3 + 1, bz0 + dz * 3)
+                    .unwrap();
+                if nb.inland == Some(InlandWater::River) {
+                    assert!(
+                        (b.fill_top_y - nb.fill_top_y).abs() <= 2,
+                        "river water step too steep: {} vs {}",
+                        b.fill_top_y,
+                        nb.fill_top_y
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        checked_rivers > 0,
+        "expected routed river columns on 16k Earth wet basin"
+    );
+    parity(&eval_16k, bx0.div_euclid(16), bz0.div_euclid(16), None);
+}

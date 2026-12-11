@@ -828,3 +828,110 @@ fn sites_and_climate_tables_cover_bodies_landforms_and_blocks() {
         assert_eq!((PLANET.close_registry)(id), OK);
     }
 }
+
+#[test]
+fn orbis_tall_16k_and_small_512_mnc1_roundtrip() {
+    use deeptime_model::{DepthMode, ProjectionKind, ScalePolicy};
+
+    let model = Arc::new(deeptime_synth::v3::process_specimen().unwrap());
+    let mut blocks = RegistryTable::new(KIND_BLOCK_STATE);
+    for name in [
+        "air",
+        "water",
+        "ice",
+        "snow",
+        "basement",
+        "mantle",
+        "outer_core",
+        "inner_core",
+        "mc:grass",
+        "mc:dirt",
+        "mc:sand",
+        "mc:ore",
+    ] {
+        blocks.intern(name).unwrap();
+    }
+    let mut biomes = RegistryTable::new(KIND_BIOME);
+    biomes.insert(0, "mc:plains").unwrap();
+    biomes.insert(1, "mc:ocean").unwrap();
+    biomes.insert(2, "mc:river").unwrap();
+    biomes.insert(3, "mc:desert").unwrap();
+    let mut biome_map = BTreeMap::new();
+    biome_map.insert("ocean".into(), "mc:ocean".into());
+    biome_map.insert("river".into(), "mc:river".into());
+    biome_map.insert("hot_desert".into(), "mc:desert".into());
+    let cfg = PaletteBindings {
+        rocks: BTreeMap::new(),
+        optional_rocks: BTreeMap::new(),
+        default_rock: Some("basement".into()),
+        air: "air".into(),
+        water: "water".into(),
+        ice: "ice".into(),
+        snow: "snow".into(),
+        basement: "basement".into(),
+        mantle: "mantle".into(),
+        outer_core_liquid: "outer_core".into(),
+        inner_core_solid: "inner_core".into(),
+        biome: "mc:plains".into(),
+        ore_block: Some("mc:ore".into()),
+        ore_blocks: BTreeMap::new(),
+        biomes: biome_map,
+        surface_grass: Some("mc:grass".into()),
+        surface_dirt: Some("mc:dirt".into()),
+        surface_sand: Some("mc:sand".into()),
+    };
+    let palette = PinnedPalette::from_registries(&model, 1, &blocks, &biomes, &cfg).unwrap();
+
+    // Test both Orbis's new default playable 16k tall overworld (face_size=4096, height=1024,
+    // 64 sections, min_y=-256, chart sea_level_y=319) and compact 512 test scale (height=384).
+    let configs = [
+        (4096i64, -256i32, 767i32, 319i32, 14.88f64, 30.0f64, 64u16),
+        (512i64, -64i32, 319i32, 127i32, 44.6f64, 65.0f64, 24u16),
+    ];
+    for (face_size, min_y, max_y, sea_y, land_m, ocean_m, expected_sections) in configs {
+        let realization = Realization {
+            realization_version: Realization::CURRENT_VERSION,
+            projection: ProjectionKind::CubeCrossNet,
+            circumference_units: face_size * 4,
+            so3_orientation: [0.0, 0.0, 0.0, 1.0],
+            vertical: VerticalBudget {
+                min_y,
+                max_y,
+                sea_level_y: sea_y,
+                land_m_per_unit: land_m,
+                ocean_m_per_unit: ocean_m,
+                depth_mode: DepthMode::SingleRadialColumn,
+            },
+            scale_policy: ScalePolicy::default(),
+            max_lod_level: 14,
+        };
+        let proj = WorldProjection::new(realization, model.body_params.radius_m).unwrap();
+        let baseline = LiveBaseline::idealized_earthlike(
+            LiveGridSpec::new(16).unwrap(),
+            model.compute_planet_id(),
+        )
+        .unwrap();
+        let live = LiveDynamicsEngine::new(baseline, Vec::new()).unwrap();
+        let registry = PlanetRegistry::new(64 << 20);
+        let key = PlanetGenerationKey::new("orbis", "dim", face_size as u64);
+        registry
+            .register_planet(key.clone(), model.clone(), proj.clone(), live)
+            .unwrap();
+        let view = registry.acquire_view(&key).unwrap();
+        let (bx, bz) = proj.dir_to_block(deeptime_synth::v3::math::unit3(
+            deeptime_synth::v3::fixtures::PROCESS_PORPHYRY_DIR,
+        ));
+        let bytes = encode_chunk_mnc1(&view, &palette, bx.div_euclid(16), bz.div_euclid(16))
+            .unwrap();
+        let decoded = decode_chunk_column(&bytes).unwrap();
+        assert_eq!(decoded.sections.len(), expected_sections as usize);
+        assert_eq!(decoded.header.min_section_y, (min_y / 16) as i16);
+        assert!(
+            decoded
+                .sections
+                .iter()
+                .any(|s| s.0 == DecodedSection::EmptyAir),
+            "sky sections must compact to EmptyAir"
+        );
+    }
+}

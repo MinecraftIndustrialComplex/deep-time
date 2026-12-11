@@ -49,6 +49,13 @@ use std::collections::BTreeMap;
 const LIP_FORMATION_TAG: u8 = 3;
 /// Formation keys `base + k` of the `k`-th overlapping flood-basalt unit in the same epoch.
 const LIP_OVERLAP_TAG_BASE: u8 = 0x30;
+/// Formation keys `base + k` of the `k`-th hotspot-tail basalt unit on a carrier in an epoch.
+const HOTSPOT_TAG_BASE: u8 = 0x70;
+/// Ratio of total crustal magmatic addition (intrusive gabbro root + extrusive basalt flows)
+/// to extrusive lava flux on oceanic/continental hotspots (White et al. 2006 ~5:1).
+const HOTSPOT_INTRUSIVE_MULT: f64 = 5.0;
+/// Characteristic radius (m) of a hotspot volcanic shield & underplate root on the macro mesh.
+const HOTSPOT_ROOT_RADIUS_M: f64 = 220_000.0;
 
 /// Typical flood-basalt pile thickness used to turn an erupted LIP volume into its area (m).
 pub const LIP_PILE_THICKNESS_M: f64 = 1_000.0;
@@ -339,7 +346,7 @@ pub fn features_stage(
                 })?
             };
             *k += 1;
-            super::surface::deposit_unit(
+            super::surface::deposit_mafic_unit(
                 ctx,
                 &mut st.carriers,
                 &mut st.structure,
@@ -460,15 +467,72 @@ pub fn features_stage(
         new_arc_hosts.push(c);
     }
 
-    // ---- Hotspot shields over plume tails (a moving plate builds a chain).
+    // ---- Hotspot shields & crustal seamount chains over plume tails (a moving plate builds a chain).
     let cap_h = max_edifice_height_m(g)?;
     let t_max = ctx.params.plumes.excess_temperature_k[1];
+    let dt_s = (inp.t1 - inp.t0).max(0.0);
+    let mut tail_units: BTreeMap<usize, u8> = BTreeMap::new();
+    let tail_cap_angle = (2.0 * HOTSPOT_ROOT_RADIUS_M / ctx.spec.radius_m).min(0.4);
     for flux in st.mantle.plumes.surface_expression(t1) {
         if !matches!(flux.phase, PlumePhase::Tail | PlumePhase::HeadBurst) {
             continue;
         }
         let c = ctx.mesh.locate(flux.pos_unit)? as usize;
         let host = st.carriers.stable_id[c];
+
+        // Emplace plume-tail basalt (extrusive shield + intrusive underplate root) directly into
+        // the crustal carriers so moving plates physically grow emergent oceanic island chains
+        // (Hawaii/Emperor) and volcanic ridges on the macro elevation mesh.
+        if flux.phase == PlumePhase::Tail && flux.magma_flux_m3_s > 0.0 && dt_s > 0.0 {
+            let (s0, f0, m0) = thicknesses(&st.carriers, c);
+            let crust_m = s0 + f0 + m0;
+            // Lithospheric hydrostatic limit: taper crustal emplacement smoothly as the column
+            // thickens past an oceanic shield root (~24 km) so stagnant lids build realistic
+            // shields rather than unbounded towers.
+            let limit_m = 26_000.0 * (9.806_65 / g.max(0.5)).clamp(0.6, 3.0);
+            let hydro_factor = ((limit_m - (crust_m - 7_000.0).max(0.0)) / limit_m).clamp(0.08, 1.0);
+            let total_vol = flux.magma_flux_m3_s * HOTSPOT_INTRUSIVE_MULT * dt_s * hydro_factor;
+            if total_vol > 0.0 {
+                let mut weighted: Vec<(usize, f64)> = (0..n)
+                    .filter_map(|j| {
+                        let ang = deeptime_kernel::mesh::geodesic_angle(ctx.mesh.pos[j], flux.pos_unit);
+                        if ang <= tail_cap_angle {
+                            let d = ang * ctx.spec.radius_m / HOTSPOT_ROOT_RADIUS_M;
+                            let w = (-d * d).exp() * st.carriers.area_m2[j];
+                            (w > 0.0).then_some((j, w))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if weighted.is_empty() {
+                    weighted.push((c, st.carriers.area_m2[c]));
+                }
+                let w_sum: f64 = weighted.iter().map(|(_, w)| *w).sum();
+                for (j, w) in weighted {
+                    let thick = (total_vol * (w / w_sum)) / st.carriers.area_m2[j];
+                    if thick <= 1e-6 {
+                        continue;
+                    }
+                    let k = tail_units.entry(j).or_insert(0);
+                    let tag = HOTSPOT_TAG_BASE.wrapping_add(*k);
+                    *k = k.wrapping_add(1);
+                    super::surface::deposit_mafic_unit(
+                        ctx,
+                        &mut st.carriers,
+                        &mut st.structure,
+                        j,
+                        ctx.mats.flood_basalt,
+                        thick,
+                        t1,
+                        epoch,
+                        tag,
+                    )?;
+                    volcanic_m3 += thick * st.carriers.area_m2[j];
+                }
+            }
+        }
+
         if st.has_feature("hotspot_shield", host) {
             continue;
         }
@@ -477,14 +541,24 @@ pub fn features_stage(
             continue;
         }
         let p = placement(ctx, st, c, epoch, t1);
+        let base_elev = st.surface.elevation_m[c];
+        // The macro crust + plume swell already carry the broad volcanic plateau/root; the
+        // anchored edifice represents the localized summit shield and caldera standing above it.
+        let subcell_share = if base_elev < -1_500.0 {
+            0.55
+        } else if base_elev < 0.0 {
+            0.35
+        } else {
+            0.22
+        };
         let v = VolcanoEdifice::hotspot_shield(
             &p,
             &plate,
             strength,
-            st.surface.elevation_m[c],
+            base_elev,
             1.0e5,
             1.0e3,
-            0.8 * cap_h * strength,
+            subcell_share * cap_h * strength,
         )?;
         let ev = formation_event(
             ctx,

@@ -672,7 +672,18 @@ impl LandformSpec {
             } => {
                 let r = rho * 1.1;
                 if r < 1.0 {
-                    let cone = |x: f64| height_m * super::math::powf(1.0 - x, exponent);
+                    // Concave stratovolcanoes (`exponent >= 1`) taper smoothly to zero slope at
+                    // the base. Convex shields (`exponent < 1`) would have an unbounded vertical
+                    // cliff at `r -> 1` under `(1 - r)^exponent`, so realize shields with a smooth
+                    // broad-summit / zero-slope-apron profile `(1 - r^2)^1.5`.
+                    let cone = |x: f64| {
+                        if exponent < 1.0 {
+                            let q = (1.0 - x * x).max(0.0);
+                            height_m * q * q.sqrt()
+                        } else {
+                            height_m * super::math::powf(1.0 - x, exponent)
+                        }
+                    };
                     let mut h = if r < crater_r {
                         let t = r / crater_r;
                         cone(crater_r) - crater_depth_m * (1.0 - t * t)
@@ -1036,5 +1047,33 @@ mod tests {
         };
         assert!(close(fitted.raise_m, 2_500.0));
         assert!((depth(&fitted) / depth(&full) - 2_500.0 / 6_000.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shield_volcano_has_no_base_cliff_singularity() {
+        let shield = parse(
+            KIND_VOLCANO,
+            serde_json::json!({
+                "kind": "hotspot_shield",
+                "height_above_basement_m": 4_000.0,
+                "base_radius_m": 60_000.0,
+                "profile_exponent": 0.75,
+                "caldera_diameter_m": 2_000.0,
+            }),
+            60_000.0,
+        );
+        let mut max_drop = 0.0f64;
+        for k in 50..999 {
+            let a = k as f64 / 1_000.0;
+            let b = (k + 1) as f64 / 1_000.0;
+            let drop = (offset(&shield, a, 0.0, false) - offset(&shield, b, 0.0, false)).abs();
+            max_drop = max_drop.max(drop * 1_000.0);
+        }
+        // `(1 - r^2)^1.5` has bounded flank slope ~1.5 * 1.1 * height_m (<= 7,000 m per unit rho),
+        // never the infinite vertical cliff at the base of `(1 - r)^0.75`.
+        assert!(
+            max_drop < 7_500.0,
+            "shield flank slope spike {max_drop} m per unit rho"
+        );
     }
 }
