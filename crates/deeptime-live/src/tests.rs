@@ -562,3 +562,47 @@ fn baseline_restricts_published_wind_in_3d() {
     assert!((mean_e - 10.0).abs() < 0.5, "{mean_e}");
     assert!(max_n < 0.5, "{max_n}");
 }
+
+#[test]
+fn baseline_falls_back_to_zonal_wind_when_catalog_lists_stripped_wind_planes() {
+    // Slim planet-client archives retain the full field_catalog while stripping non-synthesis
+    // wind planes from rm.fields. LiveBaseline::from_read_model must fall back to ZonalClimatology
+    // instead of failing with UnknownField, while still rejecting half-populated wind pairs.
+    let mut rm = read_model(true);
+    let id_e = rm
+        .field_catalog
+        .get_by_name("climate.wind_east_m_s")
+        .unwrap()
+        .id;
+    let id_n = rm
+        .field_catalog
+        .get_by_name("climate.wind_north_m_s")
+        .unwrap()
+        .id;
+    let plane_e = rm.fields.remove(&id_e).unwrap();
+    let grid = LiveGridSpec::new(16).unwrap();
+
+    // Only north wind present => explicit InvalidConfig.
+    assert_eq!(
+        LiveBaseline::from_read_model(&rm, rm.compute_planet_id(), grid)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidConfig
+    );
+
+    // Neither wind plane present (both still registered in catalog) => ZonalClimatology.
+    rm.fields.remove(&id_n).unwrap();
+    let b = LiveBaseline::from_read_model(&rm, rm.compute_planet_id(), grid).unwrap();
+    assert_eq!(b.wind_source, WindSource::ZonalClimatology);
+    assert!(b.wind_east_m_s.iter().all(|v| v.is_finite()));
+    assert!(b.wind_north_m_s.iter().all(|v| v.is_finite()));
+
+    // Only east wind present => explicit InvalidConfig.
+    rm.fields.insert(id_e, plane_e);
+    assert_eq!(
+        LiveBaseline::from_read_model(&rm, rm.compute_planet_id(), grid)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidConfig
+    );
+}

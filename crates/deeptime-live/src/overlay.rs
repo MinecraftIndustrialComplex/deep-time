@@ -497,8 +497,10 @@ impl LiveBaseline {
     /// Conservatively restricts a published `ReadModel` onto the coarse live grid by exact
     /// fine-cell-area weighting. Required planes: `surface.elevation_m`, `climate.mean_temp_k`,
     /// `climate.precip_m_s` (missing => `UnknownField`, never a fabricated value). Wind comes from
-    /// `climate.wind_east_m_s`/`climate.wind_north_m_s` when the catalog registers them,
-    /// otherwise from the documented zonal climatology (recorded in `wind_source`).
+    /// `climate.wind_east_m_s`/`climate.wind_north_m_s` when both planes are present in
+    /// `rm.fields`, otherwise from the documented zonal climatology (recorded in `wind_source`),
+    /// which allows slim `planet-client` packs that keep the full `field_catalog` while stripping
+    /// non-synthesis planes.
     ///
     /// `planet_id` is passed in (the content hash is expensive; callers already hold it).
     pub fn from_read_model(
@@ -544,14 +546,14 @@ impl LiveBaseline {
                 .land_fraction(&p.buffer)
         };
 
-        let have_e = rm
-            .field_catalog
-            .get_by_name("climate.wind_east_m_s")
-            .is_ok();
-        let have_n = rm
-            .field_catalog
-            .get_by_name("climate.wind_north_m_s")
-            .is_ok();
+        let has_plane = |name: &str| {
+            rm.field_catalog
+                .get_by_name(name)
+                .ok()
+                .is_some_and(|d| rm.fields.contains_key(&d.id))
+        };
+        let have_e = has_plane("climate.wind_east_m_s");
+        let have_n = has_plane("climate.wind_north_m_s");
         let (we, wn, wind_source) = match (have_e, have_n) {
             (true, true) => {
                 let pe = plane(rm, "climate.wind_east_m_s")?;
@@ -579,7 +581,7 @@ impl LiveBaseline {
             }
             _ => {
                 return Err(DeepTimeError::invalid_config(
-                    "field catalog registers only one of climate.wind_east_m_s / climate.wind_north_m_s",
+                    "read model publishes only one of climate.wind_east_m_s / climate.wind_north_m_s",
                 ));
             }
         };

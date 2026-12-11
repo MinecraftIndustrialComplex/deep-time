@@ -935,3 +935,84 @@ fn orbis_tall_16k_and_small_512_mnc1_roundtrip() {
         );
     }
 }
+
+#[test]
+fn register_planet_loads_planet_client_archive_with_read_model_overlay() {
+    use deeptime_format::v3::{ContainerProfile, ContainerStore};
+    use deeptime_model::{
+        AdvectionRule, DepthMode, DiffSemantics, FieldDType, FieldDesc, FieldId, FrameClass,
+        ProjectionKind, ScalePolicy, SplitMergeRule,
+    };
+
+    // Simulate a pack-client archive: wind fields remain registered in field_catalog while their
+    // DenseFieldPlanes are stripped from fields, keeping only synthesis planes.
+    let mut model = deeptime_synth::v3::process_specimen().unwrap();
+    for (id, name) in [
+        (7001u32, "climate.wind_east_m_s"),
+        (7002u32, "climate.wind_north_m_s"),
+    ] {
+        if model.field_catalog.get_by_name(name).is_err() {
+            model
+                .field_catalog
+                .register(FieldDesc {
+                    id: FieldId(id),
+                    name: name.to_string(),
+                    dtype: FieldDType::F32,
+                    si_unit: "m/s".to_string(),
+                    frame: FrameClass::Derived,
+                    advection: AdvectionRule::None,
+                    split_merge: SplitMergeRule::NotApplicable,
+                    diff: DiffSemantics::ContinuousSubtract,
+                    owner_stage: "climate".to_string(),
+                })
+                .unwrap();
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "deeptime-planet-client-register-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let store = ContainerStore::create(&tmp).unwrap();
+    store
+        .save_read_model(ContainerProfile::PlanetClient, &model)
+        .unwrap();
+
+    let reg_id = host::create(128 << 20).unwrap();
+    let key = PlanetGenerationKey::new("orbis-client-test", "overworld", 1);
+    let realization = Realization {
+        realization_version: Realization::CURRENT_VERSION,
+        projection: ProjectionKind::CubeCrossNet,
+        circumference_units: 4096 * 4,
+        so3_orientation: [0.0, 0.0, 0.0, 1.0],
+        vertical: VerticalBudget {
+            min_y: -256,
+            max_y: 767,
+            sea_level_y: 319,
+            land_m_per_unit: 14.88,
+            ocean_m_per_unit: 30.0,
+            depth_mode: DepthMode::SingleRadialColumn,
+        },
+        scale_policy: ScalePolicy::default(),
+        max_lod_level: 14,
+    };
+    let load_cfg = serde_json::json!({
+        "archive": tmp,
+        "epoch": model.epoch,
+        "realization": realization,
+        "overlay": {
+            "source": "read_model",
+            "resolution": 16,
+            "tracers": []
+        }
+    })
+    .to_string();
+
+    let token = host::register(reg_id, key.clone(), &load_cfg).unwrap();
+    assert!(token > 0);
+    let view = host::get(reg_id).unwrap().acquire_view(&key).unwrap();
+    assert_eq!(view.pin.base_epoch, model.epoch);
+    host::close(reg_id).unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}
